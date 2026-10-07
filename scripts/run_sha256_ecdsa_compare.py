@@ -600,8 +600,8 @@ def main():
     jobs = list(cases(args.curve, spartan_splits, args.methods, args.targets, sorted(set(args.threads)), sorted(set(args.seeds)),
                       bitz_profiles=args.bitz_profiles, binius_rates=sorted(set(args.binius_rates))))
     for case in jobs:
-        if not case["method"].startswith("binius64"):
-            case["timing"] = args.timing
+        # The isolated Binius64 worker always times its phases from in-process spans.
+        case["timing"] = "spans" if case["method"].startswith("binius64") else args.timing
     (directory / "requested_cases.json").write_text(json.dumps(jobs, indent=2)+"\n")
     complete = True
     for case in jobs:
