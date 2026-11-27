@@ -800,10 +800,20 @@ impl<S: RelationSpec> PreparedRelation<S> {
             let ligerito = selection
                 .resolve(packed_log, prefix.security.ligerito_target_bits)
                 .map_err(ProtocolError::LigeritoConfig)?;
-            lookup::LookupGeometry::new(&prefix.spec, lookup_spec, ligerito.prover())?;
+            let lookup_geometry =
+                lookup::LookupGeometry::new(&prefix.spec, lookup_spec, ligerito.prover())?;
             prefix.security.adopt_ood_round(ligerito.ood_bits())?;
             let geometry = relation_native_geometry(&prefix.spec);
             prefix.security.adopt_native_opening(geometry)?;
+            let multiplicity = lookup_geometry.multiplicity.params;
+            prefix.security.adopt_lookup(&crate::piop::spartan::profile::LookupFacts {
+                lookups: lookup_spec.columns.len() << prefix.spec.gate_vars(),
+                columns: lookup_spec.columns.len(),
+                table_len: 1usize << crate::piop::lookup::LookupTable::log_len(&lookup_spec.table),
+                piop_grinding: prefix.spec.schedule().piop_grinding,
+                multiplicity_shape: (multiplicity.row_vars, multiplicity.col_vars),
+                joint_packed_log: lookup_geometry.joint.packed_log(),
+            })?;
             return Ok(Self {
                 prefix,
                 selection: Some(selection),

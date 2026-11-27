@@ -542,6 +542,64 @@ mod tests {
     }
 
     #[test]
+    fn xor_mul_lookup_security_report_lists_the_lookup_terms() {
+        let layout = XorMulLayout::new(GATE_VARS).unwrap();
+        let prepared = PreparedRelation::new(layout).unwrap();
+        let security = prepared.security();
+        let accounting = &security.accounting;
+        for term in &accounting.terms {
+            eprintln!(
+                "  {:36} {:7.2} bits (grinding {})",
+                term.name, term.bits, term.grinding_bits
+            );
+        }
+        let term = |name: &str| {
+            accounting
+                .terms
+                .iter()
+                .find(|term| term.name == name)
+                .unwrap_or_else(|| panic!("missing term {name}"))
+        };
+        for name in [
+            "lookup:beta-draw",
+            "lookup:gkr-round",
+            "lookup:gkr-batch",
+            "lookup:gkr-fold",
+            "lookup:merge-batch",
+            "lookup:merge-round",
+            "lookup:multiplicity-fold-point",
+            "lookup:multiplicity-gkr-round",
+            "lookup:multiplicity-gkr-close",
+            "lookup:joint-claim-batch",
+            "lookup:joint-sumcheck-round",
+            "lookup:joint-ring-switch",
+            "lookup:joint-padding-check",
+        ] {
+            assert!(term(name).bits >= f64::from(security.lambda), "{name}");
+        }
+        if security.ood.is_some() {
+            assert_eq!(
+                term("lookup:multiplicity-ood-draw").bits,
+                term("step0:ood-draw").bits
+            );
+            term("lookup:joint-ood-batch");
+        }
+        // The β term carries exactly the grinding the protocol runs: q ≥
+        // 2^(b−1), 2^15 lookups into a 2^16-entry table.
+        let modulus_bits = security.projection_min.ilog2() as usize + 1;
+        let beta = crate::piop::lookup::beta_grinding_bits(
+            security.lambda,
+            1 << GATE_VARS,
+            1 << 16,
+            modulus_bits,
+        );
+        assert_eq!(term("lookup:beta-draw").grinding_bits, beta);
+        let raw = (modulus_bits - 1) as f64 - (((1u64 << GATE_VARS) + (1 << 16)) as f64).log2();
+        assert!((term("lookup:beta-draw").bits - raw - f64::from(beta)).abs() < 1e-9);
+        assert!(accounting.controllable_bits() >= f64::from(security.lambda));
+    }
+
+    #[test]
     fn relations_without_lookups_reject_lookup_parts() {
         // A proof with a lookup part is rejected by the virtual/reduced
         // paths' guard: prove_piop refuses lookup relations outright.

@@ -279,6 +279,133 @@ impl IopSecurityParams {
     }
 }
 
+/// The public facts behind a lookup relation's soundness terms
+/// ([`IopSecurityParams::adopt_lookup`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LookupFacts {
+    /// Looked-up values, `k · 2^n`.
+    pub lookups: usize,
+    /// Looked-up columns `k`.
+    pub columns: usize,
+    /// Table entries `2^m`.
+    pub table_len: usize,
+    /// Whether the relation's PIOP grinding boundary wraps the lookup's draws.
+    pub piop_grinding: bool,
+    /// `(row, column)` variables of the multiplicity tensor's BitZ claim.
+    pub multiplicity_shape: (usize, usize),
+    /// `log₂` of the joint opening's virtual packed witness.
+    pub joint_packed_log: usize,
+}
+
+impl IopSecurityParams {
+    /// Accounts for a lookup relation's extra rounds, each `lookup:*` term a
+    /// per-draw error (round-by-round, like the rest of the accounting):
+    ///
+    /// - `lookup:beta-draw`: LogUp's `β`. A false lookup leaves a nonzero
+    ///   rational identity of degree at most `lookups + table_len` after
+    ///   clearing denominators, so `β` satisfies it with probability at most
+    ///   `(lookups + table_len)/q`; its own grinding tops that up to `λ`.
+    /// - `lookup:gkr-round` (cubic sumcheck rounds, `3/q`), `lookup:gkr-batch`
+    ///   (`λ` combining a layer's two claims, `1/q`), `lookup:gkr-fold` (the
+    ///   child coordinate `c`, `1/q`) of both fractional-sum GKRs.
+    /// - `lookup:merge-batch` (`γ` combining Spartan's claim and the `k`
+    ///   column claims, `k/q`) and `lookup:merge-round` (quadratic, `2/q`).
+    /// - `lookup:multiplicity-ood-draw`: Round 0 of the multiplicity
+    ///   commitment, at the relation's Round-0 parameters.
+    /// - `lookup:multiplicity-*`: the multiplicity claim's fold point and GKR
+    ///   forest over `GF(2^128)` (its native schedule, as `bitz/*` is the
+    ///   relation's).
+    /// - `lookup:joint-*`: the joint opening's draws over `GF(2^128)`: the
+    ///   claim batching (`1/|K|`), the sumcheck rounds (`2/|K|`), the ring
+    ///   switch (`1/|K|`), the Round-0 batching (`1/|K|`) and the zero-padding
+    ///   check (`packed_log/|K|`). The joint Ligerito is
+    ///   `step5_3:ligerito-tracked`.
+    ///
+    /// The integer side has no error term: every looked-up and table value is
+    /// below `2^B < q`, so congruence mod `q` is equality, and every count is
+    /// below `2^64 < q`.
+    pub fn adopt_lookup(&mut self, facts: &LookupFacts) -> Result<(), ProfileError> {
+        self.accounting
+            .terms
+            .retain(|term| !term.name.starts_with("lookup:"));
+        let q_log = f64::from(self.projection_min.max(2).ilog2());
+        let modulus_bits = self.projection_min.max(2).ilog2() as usize + 1;
+        let wrap = if facts.piop_grinding {
+            self.initial_grinding_bits.max(self.piop_round_grinding_bits)
+        } else {
+            0
+        };
+        let beta_grinding = crate::piop::lookup::beta_grinding_bits(
+            self.lambda,
+            facts.lookups,
+            facts.table_len,
+            modulus_bits,
+        )
+        .max(wrap);
+        let degree = (facts.lookups.saturating_add(facts.table_len).max(1)) as f64;
+        let mut terms = vec![
+            ("lookup:beta-draw", q_log - degree.log2(), beta_grinding),
+            ("lookup:gkr-round", q_log - 3f64.log2(), wrap),
+            ("lookup:gkr-batch", q_log, wrap),
+            ("lookup:gkr-fold", q_log, wrap),
+            ("lookup:merge-batch", q_log - (facts.columns.max(1) as f64).log2(), wrap),
+            ("lookup:merge-round", q_log - 1.0, wrap),
+        ];
+        if self.ood.is_some() {
+            let round_0 = self
+                .accounting
+                .terms
+                .iter()
+                .find(|term| term.name == "step0:ood-draw")
+                .map(|term| (term.bits - f64::from(term.grinding_bits), term.grinding_bits));
+            if let Some((raw, grinding)) = round_0 {
+                terms.push(("lookup:multiplicity-ood-draw", raw, grinding));
+            }
+        }
+        let (rows, columns) = facts.multiplicity_shape;
+        let schedule = crate::bitz::grinding::Schedule::new(
+            self.native_policy()?,
+            crate::bitz::grinding::Geometry::prefix(rows, columns),
+        )
+        .map_err(|error| ProfileError::NativeOpening(error.to_string()))?;
+        for term in schedule.terms() {
+            use crate::bitz::grinding::Stage;
+            let name = match term.stage {
+                Stage::FoldPoint => "lookup:multiplicity-fold-point",
+                Stage::GkrRound => "lookup:multiplicity-gkr-round",
+                Stage::GkrClose => "lookup:multiplicity-gkr-close",
+                _ => continue,
+            };
+            terms.push((name, term.raw_bits(), term.grinding_bits));
+        }
+        terms.extend([
+            ("lookup:joint-claim-batch", 128.0, 0),
+            ("lookup:joint-sumcheck-round", 127.0, 0),
+            ("lookup:joint-ring-switch", 128.0, 0),
+            (
+                "lookup:joint-padding-check",
+                128.0 - (facts.joint_packed_log.max(1) as f64).log2(),
+                0,
+            ),
+        ]);
+        if self.ood.is_some() {
+            terms.push(("lookup:joint-ood-batch", 128.0, 0));
+        }
+        for (name, raw, grinding_bits) in terms {
+            self.accounting.terms.push(SoundnessTerm {
+                name,
+                bits: raw + f64::from(grinding_bits),
+                grinding_bits,
+                floor: false,
+            });
+        }
+        if !self.design_only {
+            check_targets(self.profile_name, self.lambda, &self.accounting)?;
+        }
+        Ok(())
+    }
+}
+
 /// Compile-time IOP security policy. Zero-sized marker types implement
 /// this; everything runtime lives in [`IopSecurityParams`].
 pub trait IopSecurityProfile: 'static {
