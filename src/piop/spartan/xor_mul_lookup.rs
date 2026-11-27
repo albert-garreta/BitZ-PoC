@@ -358,11 +358,19 @@ mod tests {
             beta_bits,
             lookup.logup.beta_nonce,
         );
+        let joint = &lookup.joint;
         eprintln!(
-            "  lookup part: logup-gkr {} B, merge sumcheck {} B, multiplicity opening {} B",
+            "  lookup part: logup-gkr {} B, merge sumcheck {} B, multiplicity folds+forest {} B; \
+             joint opening (both commitments): sumcheck {} B, ring switch {} B, ligerito {} B, \
+             level-0 paths {} + {} B",
             lookup.logup.payload_elements() * 16,
             lookup.merge.round_polynomials.len() * 48,
-            lookup.opening.to_bytes().len(),
+            lookup.multiplicity_gkr.narg_string.len(),
+            16 * (2 * joint.sumcheck_rounds.len() + 1),
+            16 * joint.ring.s_v.len(),
+            joint.ligerito.size_bytes(),
+            32 * joint.paths[0].len(),
+            32 * joint.paths[1].len(),
         );
     }
 
@@ -409,6 +417,45 @@ mod tests {
         let mut bad = proof.clone();
         bad.lookup_mut().unwrap().logup.beta_nonce ^= 1;
         assert!(verify(&prepared, &commitment, &bad).is_err());
+
+        // The joint opening: the multiplicity folds and forest, the joint
+        // sumcheck, the multiplicity tree's level-0 path, a level-0 row.
+        let mut bad = proof.clone();
+        bad.lookup_mut().unwrap().multiplicity_gkr.narg_string[40] ^= 1;
+        assert!(verify(&prepared, &commitment, &bad).is_err());
+
+        let mut bad = proof.clone();
+        {
+            let joint = &mut bad.lookup_mut().unwrap().joint;
+            joint.sumcheck_rounds[3].swap(0, 1);
+        }
+        assert!(verify(&prepared, &commitment, &bad).is_err());
+
+        let mut bad = proof.clone();
+        bad.lookup_mut().unwrap().joint.paths[1][0][0] ^= 1;
+        assert!(verify(&prepared, &commitment, &bad).is_err());
+
+        let mut bad = proof.clone();
+        {
+            let rows = &mut bad.lookup_mut().unwrap().joint.ligerito.initial_proof.opened_rows;
+            let last = rows[0].len() - 1;
+            rows[0][last] = rows[0][last] + crate::poly::univariate::binary_gf128::Gf128::one();
+        }
+        assert!(verify(&prepared, &commitment, &bad).is_err());
+
+        let mut bad = proof.clone();
+        bad.lookup_mut().unwrap().joint.ligerito.initial_proof.opened_rows[0].pop();
+        assert!(matches!(
+            verify(&prepared, &commitment, &bad),
+            Err(ProtocolError::LookupProofShape)
+        ));
+
+        if proof.lookup().unwrap().multiplicity_ood.is_some() {
+            let mut bad = proof.clone();
+            let round = bad.lookup_mut().unwrap().multiplicity_ood.as_mut().unwrap();
+            round.y = round.y + crate::poly::univariate::binary_gf128::Gf128::one();
+            assert!(verify(&prepared, &commitment, &bad).is_err());
+        }
     }
 
     #[test]

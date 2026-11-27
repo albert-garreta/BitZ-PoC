@@ -596,7 +596,9 @@ pub trait RelationSpec: Sync {
     }
 
     /// Membership lookups the assignment must satisfy ([`lookup`]); none by
-    /// default. Relations that declare them run the direct discharge only.
+    /// default. Relations that declare them run the direct discharge only,
+    /// under a resolved Ligerito selection: the relation's commitment and the
+    /// multiplicities' are opened jointly ([`lookup::LookupGeometry`]).
     fn lookup(&self) -> Option<&LookupSpec> {
         None
     }
@@ -786,6 +788,27 @@ impl<S: RelationSpec> PreparedRelation<S> {
     ) -> Result<Self, ProtocolError> {
         if prefix.spec.gate_vars() < MIN_PRODUCTION_GATE_VARS {
             return Err(ProtocolError::UnauditedBitzParameters);
+        }
+        if let Some(lookup_spec) = prefix.spec.lookup() {
+            // The relation's commitment and the multiplicities' are opened by
+            // one Ligerito at their joint (virtual) size, without ring-switch
+            // grinding.
+            if prefix.security.ring_switch_grinding_bits != 0 {
+                return Err(ProtocolError::UnsupportedProfile);
+            }
+            let packed_log = lookup::LookupGeometry::virtual_packed_log(&prefix.spec, lookup_spec)?;
+            let ligerito = selection
+                .resolve(packed_log, prefix.security.ligerito_target_bits)
+                .map_err(ProtocolError::LigeritoConfig)?;
+            lookup::LookupGeometry::new(&prefix.spec, lookup_spec, ligerito.prover())?;
+            prefix.security.adopt_ood_round(ligerito.ood_bits())?;
+            let geometry = relation_native_geometry(&prefix.spec);
+            prefix.security.adopt_native_opening(geometry)?;
+            return Ok(Self {
+                prefix,
+                selection: Some(selection),
+                opener: Opener::Resolved(ligerito),
+            });
         }
         let p = prefix.params();
         let ligerito = selection
@@ -1042,7 +1065,9 @@ impl Proof {
         &self.prefix.spartan
     }
 
-    /// The BitZ opening proof.
+    /// The BitZ opening proof. For a lookup relation it carries the
+    /// relation's folds and forest and its Round 0; the joint opening is in
+    /// the lookup part.
     pub const fn bitz(&self) -> &BitZOpeningProof {
         &self.bitz
     }
@@ -1175,6 +1200,13 @@ pub fn commit<S: RelationSpec>(
     prepared.prefix.spec.validate_geometry()?;
     validate_bit_rows(&p, &rows)?;
     let pc = prepared.opener.prover()?;
+    if let Some(lookup_spec) = prepared.prefix.spec.lookup() {
+        // Committed at the joint opening's geometry (see `lookup`).
+        let geometry = lookup::LookupGeometry::new(&prepared.prefix.spec, lookup_spec, pc)?;
+        let hint = geometry.commit_main(&p, rows);
+        geometry.validate(0, &hint.commitment)?;
+        return Ok(hint);
+    }
     if let Ok(vc) = prepared.opener.verifier() {
         validate_config_pair(&p, pc, vc)?;
     }
@@ -1211,6 +1243,9 @@ pub fn prove_with_opener<T: Transcript + Send, S: RelationSpec>(
     witness: &S::Witness,
     hint: &FlockCommitHint,
 ) -> Result<Proof, ProtocolError> {
+    if prefix.spec.lookup().is_some() {
+        return bitz_opener::prove_lookup(transcript, prefix, opener, witness, hint);
+    }
     if prefix.spec.map().is_some() {
         return prove_virtual_with_opener(transcript, prefix, opener, witness, hint);
     }
@@ -1247,6 +1282,9 @@ pub fn verify_with_opener<T: Transcript + Send, S: RelationSpec>(
     commitment: &Commitment,
     proof: &Proof,
 ) -> Result<(), ProtocolError> {
+    if prefix.spec.lookup().is_some() {
+        return bitz_opener::verify_lookup(transcript, prefix, opener, commitment, proof);
+    }
     if prefix.spec.map().is_some() {
         return verify_virtual_with_opener(transcript, prefix, opener, commitment, proof);
     }
@@ -2361,6 +2399,11 @@ pub(crate) fn relation_native_geometry<S: RelationSpec>(
 ) -> crate::bitz::grinding::Geometry {
     let derived = spec.opening_layout();
     let committed = spec.committed_layout();
+    // A lookup relation's native schedule is its folds and forest; the joint
+    // opening's sumcheck and ring switch run over GF(2^128) without grinding.
+    if spec.lookup().is_some() {
+        return crate::bitz::grinding::Geometry::prefix(committed.row_vars, committed.col_vars);
+    }
     let direct = spec.map().is_none_or(|map| {
         map.is_identity() && derived == committed && map.cols() == committed.cells()
     });

@@ -209,7 +209,9 @@ impl IopSecurityParams {
         mut geometry: crate::bitz::grinding::Geometry,
     ) -> Result<(), ProfileError> {
         use crate::bitz::grinding::Schedule;
-        geometry.ood = self.ood.is_some();
+        // Round 0 is batched at the ring switch; a schedule without one (a
+        // lookup relation's folds and forest) leaves it to the joint opening.
+        geometry.ood = self.ood.is_some() && geometry.ring;
         let schedule = Schedule::new(self.native_policy()?, geometry)
             .map_err(|error| ProfileError::NativeOpening(error.to_string()))?;
         self.accounting.terms.retain(|term| {

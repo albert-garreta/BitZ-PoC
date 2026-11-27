@@ -38,6 +38,8 @@ use super::{
 
 /// The session tag of the forked BitZ transcript.
 const SESSION: &[u8] = b"bitz/bitz-opener/v1";
+/// The session tag of a lookup relation's joint discharge.
+const LOOKUP_SESSION: &[u8] = b"bitz/bitz-opener/lookup-joint/v1";
 
 /// Which Ligerito ladder the BitZ opener commits and opens under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,11 +197,6 @@ impl BitZOpener {
         &self.pcs
     }
 
-    /// `log₂` of the packed message: the Round-0 point's arity.
-    pub(crate) fn packed_vars(&self) -> usize {
-        self.packed_vars
-    }
-
     /// The opener configuration the statement binding covers: a resolved
     /// selection as [`super::PreparedRelation::with_ligerito`] carries it
     /// (its policy digest bound after the statement, before Round 0; its
@@ -229,7 +226,7 @@ impl BitZOpener {
     }
 
     /// The parameters under the runtime prime (their gate: the fold bound).
-    pub(crate) fn params(&self, q: u128) -> Result<BitZParams, ProtocolError> {
+    fn params(&self, q: u128) -> Result<BitZParams, ProtocolError> {
         BitZParams::new(self.shape, q, bitz_generator())
             .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ parameters: {error:?}")))
     }
@@ -396,7 +393,7 @@ pub(crate) fn modulus_u128(prime: &field::FpCtx<2>) -> u128 {
 
 /// The bitified functional as BitZ's claim: dense row weights, the column
 /// table, the adjusted target.
-fn linear_claim(
+pub(crate) fn linear_claim(
     params: &BitZParams,
     opening: &bitify::BitifiedClaim,
     table: &bitify::BlockTable,
@@ -456,6 +453,10 @@ pub(super) fn prove_direct<T: Transcript + Send, S: RelationSpec>(
     if spec.map().is_some() {
         return Err(ProtocolError::UnsupportedDischarge);
     }
+    // Lookup relations open jointly with their multiplicities ([`prove_lookup`]).
+    if spec.lookup().is_some() {
+        return Err(ProtocolError::UnsupportedLookup);
+    }
     spec.check_witness(witness)?;
     validate_bit_rows(&prefix.params(), hint.rows())?;
     validate_commitment(&prefix.params(), &hint.commitment, pcs.prover_config())?;
@@ -465,28 +466,7 @@ pub(super) fn prove_direct<T: Transcript + Send, S: RelationSpec>(
     let (binding, ood) = bind_prover_statement(transcript, prefix, configuration, hint)?;
     transcript.absorb_slice(SESSION);
     transcript.absorb_slice(digest);
-    let (proved, lookup) = match spec.lookup() {
-        None => (prove_piop(transcript, prefix, witness, &binding)?, None),
-        Some(lookup_spec) => {
-            let grinding = spec
-                .schedule()
-                .piop_grinding
-                .then(|| piop_wrap_bits(&prefix.security));
-            prove_piop_with(transcript, prefix, witness, &binding, |t, prime, claim| {
-                lookup::prove_phase(
-                    t,
-                    spec,
-                    lookup_spec,
-                    &prefix.security,
-                    grinding,
-                    witness,
-                    prime,
-                    claim,
-                )
-                .map(|(claim, proved)| (claim, Some(proved)))
-            })?
-        }
-    };
+    let proved = prove_piop(transcript, prefix, witness, &binding)?;
     let prime = &proved.prime;
 
     let _step5 = tracing::info_span!("step5:open_prove").entered();
@@ -508,18 +488,80 @@ pub(super) fn prove_direct<T: Transcript + Send, S: RelationSpec>(
             ood.as_ref().map(|claim| (claim.point.as_slice(), claim.y)),
         )
         .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ prove: {error:?}")))?;
-    let mut proof = Proof::from_parts(
+    Ok(Proof::from_parts(
         proved.messages,
         None,
         BitZOpeningProof {
             transcript: state.finish(),
             ood: ood.map(|claim| claim.round),
         },
-    );
-    if let Some(lookup) = lookup {
-        proof = proof.with_lookup(lookup::prove_opening(transcript, lookup, prime)?);
+    ))
+}
+
+/// The direct discharge of a lookup relation: the multiplicities are
+/// committed after the prime ([`lookup::prove_phase`]), and the relation's
+/// claim and the multiplicity claim are opened jointly
+/// ([`lookup::prove_opening`]). The opener is the relation's resolved
+/// selection at the joint size ([`super::PreparedRelation::with_ligerito`]).
+pub(super) fn prove_lookup<T: Transcript + Send, S: RelationSpec>(
+    transcript: &mut T,
+    prefix: &PreparedRelationPrefix<S>,
+    configuration: &Opener,
+    witness: &S::Witness,
+    hint: &FlockCommitHint,
+) -> Result<Proof, ProtocolError> {
+    let spec = prefix.layout();
+    let lookup_spec = spec.lookup().ok_or(ProtocolError::UnsupportedLookup)?;
+    if spec.map().is_some() {
+        return Err(ProtocolError::UnsupportedDischarge);
     }
-    Ok(proof)
+    let resolved = configuration.resolved().ok_or(ProtocolError::UnsupportedLookup)?;
+    let geometry = lookup::LookupGeometry::new(spec, lookup_spec, resolved.prover())?;
+    spec.check_witness(witness)?;
+    validate_bit_rows(&prefix.params(), hint.rows())?;
+    geometry.validate(0, &hint.commitment)?;
+    let (binding, ood) = bind_prover_statement(transcript, prefix, configuration, hint)?;
+    transcript.absorb_slice(LOOKUP_SESSION);
+    transcript.absorb_slice(&resolved.digest());
+    let grinding = spec
+        .schedule()
+        .piop_grinding
+        .then(|| piop_wrap_bits(&prefix.security));
+    let (proved, lookup) = prove_piop_with(transcript, prefix, witness, &binding, |t, prime, claim| {
+        lookup::prove_phase(
+            t,
+            spec,
+            lookup_spec,
+            &geometry,
+            &prefix.security,
+            grinding,
+            witness,
+            prime,
+            claim,
+        )
+    })?;
+    let _step5 = tracing::info_span!("step5:open_prove").entered();
+    let main_ood = ood.opening_claim(transcript, hint);
+    let (main_gkr, lookup_proof) = lookup::prove_opening(
+        transcript,
+        &geometry,
+        resolved,
+        &prefix.security,
+        &prefix.params(),
+        hint,
+        main_ood.as_ref(),
+        &proved,
+        lookup,
+    )?;
+    Ok(Proof::from_parts(
+        proved.messages,
+        None,
+        BitZOpeningProof {
+            transcript: main_gkr,
+            ood: main_ood.map(|claim| claim.round),
+        },
+    )
+    .with_lookup(lookup_proof))
 }
 
 /// Verifies a BitZ-discharged proof.
@@ -557,6 +599,12 @@ pub(super) fn verify_direct<T: Transcript + Send, S: RelationSpec>(
     if prefix.layout().map().is_some() {
         return Err(ProtocolError::UnsupportedDischarge);
     }
+    if prefix.layout().lookup().is_some() {
+        return Err(ProtocolError::UnsupportedLookup);
+    }
+    if proof.lookup().is_some() {
+        return Err(ProtocolError::LookupProofShape);
+    }
     check_proof_kernel(prefix.layout().kernel(), &proof.prefix.spartan)?;
     let binding_config = configuration.binding_config()?;
     validate_commitment(&prefix.params(), commitment, &binding_config)?;
@@ -569,36 +617,7 @@ pub(super) fn verify_direct<T: Transcript + Send, S: RelationSpec>(
     )?;
     transcript.absorb_slice(SESSION);
     transcript.absorb_slice(digest);
-    let spec = prefix.layout();
-    let (verified, lookup) = match (spec.lookup(), proof.lookup()) {
-        (None, None) => (verify_piop(transcript, prefix, &binding, proof.prefix())?, None),
-        (Some(lookup_spec), Some(lookup_proof)) => {
-            let grinding = spec
-                .schedule()
-                .piop_grinding
-                .then(|| piop_wrap_bits(&prefix.security));
-            verify_piop_with(
-                transcript,
-                prefix,
-                &binding,
-                proof.prefix(),
-                |t, prime, claim| {
-                    lookup::verify_phase(
-                        t,
-                        spec,
-                        lookup_spec,
-                        &prefix.security,
-                        grinding,
-                        lookup_proof,
-                        prime,
-                        claim,
-                    )
-                    .map(|(claim, verified)| (claim, Some(verified)))
-                },
-            )?
-        }
-        _ => return Err(ProtocolError::LookupProofShape),
-    };
+    let verified = verify_piop(transcript, prefix, &binding, proof.prefix())?;
     let prime = &verified.prime;
 
     let _step5 = tracing::info_span!("step5:open_verify").entered();
@@ -624,10 +643,78 @@ pub(super) fn verify_direct<T: Transcript + Send, S: RelationSpec>(
             ood.as_ref().map(|claim| (claim.point.as_slice(), claim.y)),
         )
         .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ verify: {error:?}")))?;
-    if let (Some(verified_lookup), Some(lookup_proof)) = (lookup, proof.lookup()) {
-        lookup::verify_opening(transcript, verified_lookup, lookup_proof, prime)?;
-    }
     Ok(())
+}
+
+/// [`prove_lookup`]'s verifier.
+pub(super) fn verify_lookup<T: Transcript + Send, S: RelationSpec>(
+    transcript: &mut T,
+    prefix: &PreparedRelationPrefix<S>,
+    configuration: &Opener,
+    commitment: &Commitment,
+    proof: &Proof,
+) -> Result<(), ProtocolError> {
+    let spec = prefix.layout();
+    let lookup_spec = spec.lookup().ok_or(ProtocolError::UnsupportedLookup)?;
+    if spec.map().is_some() {
+        return Err(ProtocolError::UnsupportedDischarge);
+    }
+    let lookup_proof = proof.lookup().ok_or(ProtocolError::LookupProofShape)?;
+    if proof.reduction.is_some() {
+        return Err(ProtocolError::LookupProofShape);
+    }
+    check_proof_kernel(spec.kernel(), &proof.prefix.spartan)?;
+    let resolved = configuration.resolved().ok_or(ProtocolError::UnsupportedLookup)?;
+    let geometry = lookup::LookupGeometry::new(spec, lookup_spec, resolved.prover())?;
+    geometry.validate(0, commitment)?;
+    let (binding, ood) = bind_verifier_statement(
+        transcript,
+        prefix,
+        configuration,
+        commitment,
+        proof.bitz().ood(),
+    )?;
+    transcript.absorb_slice(LOOKUP_SESSION);
+    transcript.absorb_slice(&resolved.digest());
+    let grinding = spec
+        .schedule()
+        .piop_grinding
+        .then(|| piop_wrap_bits(&prefix.security));
+    let (verified, lookup) =
+        verify_piop_with(transcript, prefix, &binding, proof.prefix(), |t, prime, claim| {
+            lookup::verify_phase(
+                t,
+                spec,
+                lookup_spec,
+                &geometry,
+                &prefix.security,
+                grinding,
+                lookup_proof,
+                prime,
+                claim,
+            )
+        })?;
+    let _step5 = tracing::info_span!("step5:open_verify").entered();
+    let main_ood = ood
+        .opening_claim(
+            transcript,
+            packed_variables(&prefix.params())?,
+            proof.bitz().ood(),
+        )
+        .map_err(ProtocolError::Bitz)?;
+    lookup::verify_opening(
+        transcript,
+        &geometry,
+        resolved,
+        &prefix.security,
+        &prefix.params(),
+        &commitment.root,
+        &proof.bitz().transcript,
+        main_ood.as_ref(),
+        &verified,
+        lookup,
+        lookup_proof,
+    )
 }
 
 /// The session tag of the standalone opening's fork.
@@ -636,7 +723,7 @@ const STANDALONE_SESSION: &[u8] = b"bitz/bitz-opener/standalone/v1";
 impl BitZOpener {
     /// Round 0 at the ladder's own target (`None` for a unique-decoding
     /// ladder), as the crate's standalone opener runs it.
-    pub(crate) fn standalone_ood(&self) -> Option<crate::ligerito_flock::OodRoundParams> {
+    fn standalone_ood(&self) -> Option<crate::ligerito_flock::OodRoundParams> {
         crate::ligerito_flock::ood_round_params(
             &self.security,
             self.packed_vars,
