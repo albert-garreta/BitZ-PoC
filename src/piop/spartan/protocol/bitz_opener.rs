@@ -31,9 +31,9 @@ use super::{
     ClaimFrame, Opener, PreparedRelation, PreparedRelationPrefix, Proof, ProtocolError,
     ReductionProof, RelationSpec, bind_claim_frame, bind_prover_statement, bind_verifier_statement,
     bitify, bitz_generator, check_proof_kernel, grind_and_absorb_in_domain, instantiate_profile,
-    packed_variables, prove_piop, sample_mod_q, step50_accepts_lift, step50_integer_lift,
-    step50_reduce, validate_bit_rows, validate_commitment, verify_and_absorb_in_domain,
-    verify_piop,
+    lookup, packed_variables, piop_wrap_bits, prove_piop, prove_piop_with, sample_mod_q,
+    step50_accepts_lift, step50_integer_lift, step50_reduce, validate_bit_rows,
+    validate_commitment, verify_and_absorb_in_domain, verify_piop, verify_piop_with,
 };
 
 /// The session tag of the forked BitZ transcript.
@@ -195,6 +195,11 @@ impl BitZOpener {
         &self.pcs
     }
 
+    /// `log₂` of the packed message: the Round-0 point's arity.
+    pub(crate) fn packed_vars(&self) -> usize {
+        self.packed_vars
+    }
+
     /// The opener configuration the statement binding covers: a resolved
     /// selection as [`super::PreparedRelation::with_ligerito`] carries it
     /// (its policy digest bound after the statement, before Round 0; its
@@ -224,7 +229,7 @@ impl BitZOpener {
     }
 
     /// The parameters under the runtime prime (their gate: the fold bound).
-    fn params(&self, q: u128) -> Result<BitZParams, ProtocolError> {
+    pub(crate) fn params(&self, q: u128) -> Result<BitZParams, ProtocolError> {
         BitZParams::new(self.shape, q, bitz_generator())
             .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ parameters: {error:?}")))
     }
@@ -460,7 +465,28 @@ pub(super) fn prove_direct<T: Transcript + Send, S: RelationSpec>(
     let (binding, ood) = bind_prover_statement(transcript, prefix, configuration, hint)?;
     transcript.absorb_slice(SESSION);
     transcript.absorb_slice(digest);
-    let proved = prove_piop(transcript, prefix, witness, &binding)?;
+    let (proved, lookup) = match spec.lookup() {
+        None => (prove_piop(transcript, prefix, witness, &binding)?, None),
+        Some(lookup_spec) => {
+            let grinding = spec
+                .schedule()
+                .piop_grinding
+                .then(|| piop_wrap_bits(&prefix.security));
+            prove_piop_with(transcript, prefix, witness, &binding, |t, prime, claim| {
+                lookup::prove_phase(
+                    t,
+                    spec,
+                    lookup_spec,
+                    &prefix.security,
+                    grinding,
+                    witness,
+                    prime,
+                    claim,
+                )
+                .map(|(claim, proved)| (claim, Some(proved)))
+            })?
+        }
+    };
     let prime = &proved.prime;
 
     let _step5 = tracing::info_span!("step5:open_prove").entered();
@@ -482,14 +508,18 @@ pub(super) fn prove_direct<T: Transcript + Send, S: RelationSpec>(
             ood.as_ref().map(|claim| (claim.point.as_slice(), claim.y)),
         )
         .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ prove: {error:?}")))?;
-    Ok(Proof::from_parts(
+    let mut proof = Proof::from_parts(
         proved.messages,
         None,
         BitZOpeningProof {
             transcript: state.finish(),
             ood: ood.map(|claim| claim.round),
         },
-    ))
+    );
+    if let Some(lookup) = lookup {
+        proof = proof.with_lookup(lookup::prove_opening(transcript, lookup, prime)?);
+    }
+    Ok(proof)
 }
 
 /// Verifies a BitZ-discharged proof.
@@ -539,7 +569,36 @@ pub(super) fn verify_direct<T: Transcript + Send, S: RelationSpec>(
     )?;
     transcript.absorb_slice(SESSION);
     transcript.absorb_slice(digest);
-    let verified = verify_piop(transcript, prefix, &binding, proof.prefix())?;
+    let spec = prefix.layout();
+    let (verified, lookup) = match (spec.lookup(), proof.lookup()) {
+        (None, None) => (verify_piop(transcript, prefix, &binding, proof.prefix())?, None),
+        (Some(lookup_spec), Some(lookup_proof)) => {
+            let grinding = spec
+                .schedule()
+                .piop_grinding
+                .then(|| piop_wrap_bits(&prefix.security));
+            verify_piop_with(
+                transcript,
+                prefix,
+                &binding,
+                proof.prefix(),
+                |t, prime, claim| {
+                    lookup::verify_phase(
+                        t,
+                        spec,
+                        lookup_spec,
+                        &prefix.security,
+                        grinding,
+                        lookup_proof,
+                        prime,
+                        claim,
+                    )
+                    .map(|(claim, verified)| (claim, Some(verified)))
+                },
+            )?
+        }
+        _ => return Err(ProtocolError::LookupProofShape),
+    };
     let prime = &verified.prime;
 
     let _step5 = tracing::info_span!("step5:open_verify").entered();
@@ -564,7 +623,11 @@ pub(super) fn verify_direct<T: Transcript + Send, S: RelationSpec>(
             state,
             ood.as_ref().map(|claim| (claim.point.as_slice(), claim.y)),
         )
-        .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ verify: {error:?}")))
+        .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ verify: {error:?}")))?;
+    if let (Some(verified_lookup), Some(lookup_proof)) = (lookup, proof.lookup()) {
+        lookup::verify_opening(transcript, verified_lookup, lookup_proof, prime)?;
+    }
+    Ok(())
 }
 
 /// The session tag of the standalone opening's fork.
@@ -573,7 +636,7 @@ const STANDALONE_SESSION: &[u8] = b"bitz/bitz-opener/standalone/v1";
 impl BitZOpener {
     /// Round 0 at the ladder's own target (`None` for a unique-decoding
     /// ladder), as the crate's standalone opener runs it.
-    fn standalone_ood(&self) -> Option<crate::ligerito_flock::OodRoundParams> {
+    pub(crate) fn standalone_ood(&self) -> Option<crate::ligerito_flock::OodRoundParams> {
         crate::ligerito_flock::ood_round_params(
             &self.security,
             self.packed_vars,
