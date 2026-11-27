@@ -435,6 +435,65 @@ mod tests {
         ));
     }
 
+    /// A malicious prover holding a witness with `c ≠ a ⊕ b` at one gate
+    /// completes a proof instead of refusing; the verifier must reject it.
+    #[test]
+    fn xor_mul_lookup_verifier_rejects_forged_off_table_proofs() {
+        use crate::piop::{lookup::LookupError, spartan::protocol::lookup::cheat};
+
+        let _env = crate::utils::QUAD_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let layout = XorMulLayout::new(GATE_VARS).unwrap();
+        let values = |bad_gate: Option<u16>| {
+            (0..1000u16).map(move |i| {
+                let (a, b) = (i as u8, (7 * i + 3) as u8);
+                let c = if Some(i) == bad_gate { a ^ b ^ 0x40 } else { a ^ b };
+                (a, b, c, u16::from(a) * u16::from(b))
+            })
+        };
+        let bad = XorMulWitness::from_values(&layout, values(Some(57))).unwrap();
+        let honest = XorMulWitness::from_values(&layout, values(None)).unwrap();
+        let honest_assignment = layout.lookup_assignment(&honest).unwrap();
+        let prepared = PreparedRelation::new(layout).unwrap();
+
+        // 1. The off-table value is left out of the multiplicities; LogUp runs
+        //    on the committed columns. The two fraction trees disagree.
+        {
+            let _cheat = cheat::drop_off_table();
+            let (commitment, proof) = prove(&prepared, &bad);
+            let proof = proof.expect("the cheating prover completes its proof");
+            assert!(matches!(
+                verify(&prepared, &commitment, &proof),
+                Err(ProtocolError::Lookup(LookupError::RootMismatch))
+            ));
+        }
+
+        // 2. LogUp and the claim merge run on the honest assignment (c = a ⊕ b
+        //    everywhere), so every lookup check passes; the commitment holds
+        //    the bad witness, and the opening of the merged claim fails.
+        {
+            let _cheat = cheat::substitute_assignment(honest_assignment);
+            let (commitment, proof) = prove(&prepared, &bad);
+            let proof = proof.expect("the cheating prover completes its proof");
+            let error = verify(&prepared, &commitment, &proof).unwrap_err();
+            assert!(
+                !matches!(
+                    error,
+                    ProtocolError::Lookup(_) | ProtocolError::LookupProofShape
+                ),
+                "the lookup checks pass and the opening rejects, got {error:?}"
+            );
+        }
+
+        // The same bad witness with no deviation: the honest prover refuses.
+        let (_, proof) = prove(&prepared, &bad);
+        assert!(matches!(
+            proof,
+            Err(ProtocolError::Lookup(LookupError::ValueNotInTable { column: 0, row: 57 }))
+        ));
+    }
+
     #[test]
     fn relations_without_lookups_reject_lookup_parts() {
         // A proof with a lookup part is rejected by the virtual/reduced

@@ -395,6 +395,8 @@ pub(crate) fn prove_phase<T: Transcript + Send, S: RelationSpec>(
     let selector_vars = spec.block_table().selector_vars();
     let value_bits = lookup.value_bits(spec)?;
     let assignment = spec.lookup_assignment(witness)?;
+    #[cfg(test)]
+    let assignment = cheat::assignment().unwrap_or(assignment);
     if assignment.len() != 1usize << (gate_vars + selector_vars) {
         return Err(ProtocolError::InvalidLookupSpec);
     }
@@ -414,6 +416,13 @@ pub(crate) fn prove_phase<T: Transcript + Send, S: RelationSpec>(
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<_, _>>()?;
+    #[cfg(test)]
+    let counts = if cheat::drops_off_table() {
+        cheat::in_table_counts(&lookup.table, &columns)
+    } else {
+        multiplicities(&lookup.table, &columns)?
+    };
+    #[cfg(not(test))]
     let counts = multiplicities(&lookup.table, &columns)?;
 
     // Step 1: the multiplicity commitment and its Round 0.
@@ -822,5 +831,61 @@ pub(crate) fn verify_opening<T: Transcript + Send>(
 impl From<LookupError> for ProtocolError {
     fn from(value: LookupError) -> Self {
         Self::Lookup(value)
+    }
+}
+
+/// Test-only deviations of the prover, for building forged proofs the
+/// verifier must reject. Thread-local, reset when the guard drops.
+#[cfg(test)]
+pub(crate) mod cheat {
+    use std::cell::{Cell, RefCell};
+
+    use super::{LookupTable, Table};
+
+    thread_local! {
+        static DROP_OFF_TABLE: Cell<bool> = const { Cell::new(false) };
+        static ASSIGNMENT: RefCell<Option<Vec<u128>>> = const { RefCell::new(None) };
+    }
+
+    /// Resets every deviation on drop.
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DROP_OFF_TABLE.with(|flag| flag.set(false));
+            ASSIGNMENT.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    /// The prover counts only the values that are in the table and silently
+    /// skips the others, instead of refusing the witness.
+    pub(crate) fn drop_off_table() -> Guard {
+        DROP_OFF_TABLE.with(|flag| flag.set(true));
+        Guard
+    }
+
+    /// The prover runs LogUp and the claim merge on `assignment` instead of
+    /// the committed witness's.
+    pub(crate) fn substitute_assignment(assignment: Vec<u128>) -> Guard {
+        ASSIGNMENT.with(|slot| *slot.borrow_mut() = Some(assignment));
+        Guard
+    }
+
+    pub(super) fn drops_off_table() -> bool {
+        DROP_OFF_TABLE.with(Cell::get)
+    }
+
+    pub(super) fn assignment() -> Option<Vec<u128>> {
+        ASSIGNMENT.with(|slot| slot.borrow().clone())
+    }
+
+    pub(super) fn in_table_counts(table: &Table, columns: &[Vec<u128>]) -> Vec<u64> {
+        let mut counts = vec![0u64; 1usize << table.log_len()];
+        for value in columns.iter().flatten() {
+            if let Some(index) = table.index_of(*value) {
+                counts[index] += 1;
+            }
+        }
+        counts
     }
 }
