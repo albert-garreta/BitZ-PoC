@@ -35,7 +35,7 @@
 //! `i < k`; the `2^κ − k` padding columns (`κ = ⌈log₂ k⌉`) are `(0, 1)`. The
 //! leaf point is `(ρ_x, ρ_i)`, low coordinates first.
 
-use field::RingOps;
+use field::{BatchMulAcc, RingOps};
 
 use crate::{
     piop::spartan::{
@@ -49,7 +49,7 @@ use crate::{
 
 use super::{
     LookupError,
-    gkr::{FractionalGkrProof, eq_table, prove_fractional_sum, verify_fractional_sum},
+    gkr::{FractionalGkrProof, accumulate, eq_table, prove_fractional_sum, verify_fractional_sum},
     table::LookupTable,
 };
 
@@ -210,30 +210,49 @@ pub fn prove_logup<F: SpartanField, T: LookupTable>(
     let beta: F = squeeze_field(transcript, cfg)?;
 
     // Witness side.
+    let witness_scope = tracing::info_span!("lookup:witness_gkr").entered();
     let leaves = 1usize << statement.witness_depth();
-    let mut numerators = vec![F::zero_with_cfg(cfg); leaves];
-    let mut denominators = vec![F::one_with_cfg(cfg); leaves];
-    for (i, column) in columns.iter().enumerate() {
-        let offset = i << n;
-        for (x, value) in column.iter().enumerate() {
-            numerators[offset + x] = cfg.one();
-            denominators[offset + x] = cfg.sub(&beta, &F::from_with_cfg(*value, cfg));
+    let real = statement.lookups();
+    let numerators: Vec<F> = (0..leaves)
+        .map(|leaf| if leaf < real { cfg.one() } else { cfg.zero() })
+        .collect();
+    let leaf_denominator = |leaf: usize| -> F {
+        if leaf < real {
+            cfg.sub(&beta, &F::from_with_cfg(columns[leaf >> n][leaf & ((1 << n) - 1)], cfg))
+        } else {
+            cfg.one()
         }
-    }
+    };
+    #[cfg(feature = "parallel")]
+    let denominators: Vec<F> = {
+        use rayon::prelude::*;
+        (0..leaves).into_par_iter().map(leaf_denominator).collect()
+    };
+    #[cfg(not(feature = "parallel"))]
+    let denominators: Vec<F> = (0..leaves).map(leaf_denominator).collect();
     let (witness, witness_leaf) =
         prove_fractional_sum(transcript, numerators, denominators, cfg)?;
+    let column_scope = tracing::info_span!("lookup:column_evaluations").entered();
     let column_point = witness_leaf.point[..n].to_vec();
+    let column_eq = eq_table(&column_point, cfg);
     let column_evaluations: Vec<F> = columns
         .iter()
         .map(|column| {
-            let values: Vec<F> = column.iter().map(|v| F::from_with_cfg(*v, cfg)).collect();
-            super::gkr::evaluate_mle(&values, &column_point, cfg)
+            let [sum] = accumulate::<F, 1>(column.len(), cfg, |acc, x| {
+                if column[x] != 0 {
+                    cfg.mul_acc(&mut acc[0], &column_eq[x], &F::from_with_cfg(column[x], cfg));
+                }
+            });
+            sum
         })
         .collect();
+    drop(column_scope);
     absorb_spartan_message(transcript, COLUMNS_TAG, &[]);
     absorb_field_elements(transcript, &column_evaluations, cfg);
+    drop(witness_scope);
 
     // Table side.
+    let _table_scope = tracing::info_span!("lookup:table_gkr").entered();
     let table_len = 1usize << statement.table.log_len();
     let numerators: Vec<F> = multiplicities
         .iter()

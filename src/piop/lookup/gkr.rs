@@ -31,8 +31,13 @@
 //!
 //! Every round uses the crate's coefficient-form [`SumcheckProof`] transcript
 //! schedule (absorb the full round polynomial, then draw the challenge).
+//!
+//! The prover splits the eq factor off each round ([`layer_sumcheck`]): it
+//! sums two evaluations of a quadratic per pair, with delayed reduction, and
+//! never builds or folds an eq table of the layer. The witness tree's
+//! leaves have unit numerators, which the last transition exploits.
 
-use field::{FieldOps, RingOps};
+use field::{BatchMulAcc, FieldOps, MergeAccumulator, Reduce, RingOps};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -48,8 +53,7 @@ use crate::{
 use super::LookupError;
 
 /// Below this many pairs a round runs sequentially.
-#[cfg(feature = "parallel")]
-const PARALLEL_PAIRS: usize = 1 << 12;
+pub(crate) const PARALLEL_PAIRS: usize = 1 << 12;
 
 /// One layer transition of a fractional-sum GKR proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,10 +105,16 @@ pub fn eq_table<F: SpartanField>(point: &[F], cfg: &F::Config) -> Vec<F> {
         let one_minus = cfg.sub(&cfg.one(), coordinate);
         table.resize(len * 2, cfg.zero());
         let (low, high) = table.split_at_mut(len);
-        for (lo, hi) in low.iter_mut().zip(high.iter_mut()) {
+        let step = |(lo, hi): (&mut F, &mut F)| {
             *hi = cfg.mul(lo, coordinate);
             *lo = cfg.mul(lo, &one_minus);
+        };
+        #[cfg(feature = "parallel")]
+        if len >= PARALLEL_PAIRS {
+            low.par_iter_mut().zip(high.par_iter_mut()).for_each(step);
+            continue;
         }
+        low.iter_mut().zip(high.iter_mut()).for_each(step);
     }
     table
 }
@@ -112,71 +122,91 @@ pub fn eq_table<F: SpartanField>(point: &[F], cfg: &F::Config) -> Vec<F> {
 /// `Σ_x eq(point, x) · values[x]` for a table of `2^point.len()` entries.
 pub fn evaluate_mle<F: SpartanField>(values: &[F], point: &[F], cfg: &F::Config) -> F {
     debug_assert_eq!(values.len(), 1usize << point.len());
-    // Fold the lowest coordinate first.
-    let mut current = values.to_vec();
-    for coordinate in point {
-        let half = current.len() / 2;
-        for j in 0..half {
-            let (a, b) = (current[2 * j], current[2 * j + 1]);
-            current[j] = cfg.add(&a, &cfg.mul(coordinate, &cfg.sub(&b, &a)));
+    let eq = eq_table(point, cfg);
+    let [sum] = accumulate::<F, 1>(values.len(), cfg, |acc, x| {
+        cfg.mul_acc(&mut acc[0], &eq[x], &values[x]);
+    });
+    sum
+}
+
+/// The delayed-reduction accumulator of the field's products.
+type Acc<F> = <<F as SpartanField>::Config as BatchMulAcc<F>>::Accumulator;
+
+/// `N` sums of products over `0..len`, each reduced once: `contribution(acc,
+/// j)` adds index `j`'s products with [`BatchMulAcc::mul_acc`]. Parallel
+/// above [`PARALLEL_PAIRS`].
+pub(crate) fn accumulate<F: SpartanField, const N: usize>(
+    len: usize,
+    cfg: &F::Config,
+    contribution: impl Fn(&mut [Acc<F>; N], usize) + Sync,
+) -> [F; N] {
+    let zero = || -> [Acc<F>; N] { std::array::from_fn(|_| Acc::<F>::zero()) };
+    #[cfg(feature = "parallel")]
+    if len >= PARALLEL_PAIRS {
+        let sums = (0..len)
+            .into_par_iter()
+            .fold(zero, |mut acc, j| {
+                contribution(&mut acc, j);
+                acc
+            })
+            .reduce(zero, |mut left, right| {
+                for (l, r) in left.iter_mut().zip(&right) {
+                    l.merge_assign(r);
+                }
+                left
+            });
+        return sums.map(|acc| cfg.reduce(acc));
+    }
+    let mut acc = zero();
+    for j in 0..len {
+        contribution(&mut acc, j);
+    }
+    acc.map(|acc| cfg.reduce(acc))
+}
+
+/// `a·b + c·d` with one reduction.
+#[inline(always)]
+fn cross_product<F: SpartanField>(a: &F, b: &F, c: &F, d: &F, cfg: &F::Config) -> F {
+    let mut acc = Acc::<F>::zero();
+    cfg.mul_acc(&mut acc, a, b);
+    cfg.mul_acc(&mut acc, c, d);
+    cfg.reduce(acc)
+}
+
+/// Inverses of every nonzero value (`None` for zero), with one field
+/// inversion (Montgomery's trick).
+fn invert_all<F: SpartanField>(values: &[F], cfg: &F::Config) -> Vec<Option<F>> {
+    let mut prefix = Vec::with_capacity(values.len());
+    let mut running = cfg.one();
+    for value in values {
+        prefix.push(running);
+        if !F::is_zero(value) {
+            running = cfg.mul(&running, value);
         }
-        current.truncate(half);
     }
-    current[0]
-}
-
-/// Field constants the cubic interpolation needs.
-struct Cubic<F> {
-    half: F,
-    third: F,
-    sixth: F,
-}
-
-impl<F: SpartanField> Cubic<F> {
-    fn new(cfg: &F::Config) -> Result<Self, LookupError> {
-        let invert = |value: u64| -> Result<F, LookupError> {
-            let element = F::from_with_cfg(value, cfg);
-            let inverse = cfg.inverse_ct(&element);
-            if !inverse.validity().declassify() {
-                return Err(LookupError::FieldTooSmall);
-            }
-            Ok(*inverse.value())
-        };
-        Ok(Self {
-            half: invert(2)?,
-            third: invert(3)?,
-            sixth: invert(6)?,
-        })
+    let inverse = cfg.inverse_ct(&running);
+    let mut inverse = *inverse.value();
+    let mut out = vec![None; values.len()];
+    for (j, value) in values.iter().enumerate().rev() {
+        if F::is_zero(value) {
+            continue;
+        }
+        out[j] = Some(cfg.mul(&inverse, &prefix[j]));
+        inverse = cfg.mul(&inverse, value);
     }
-
-    /// Coefficients `[c0, c1, c2, c3]` of the cubic through `(t, e_t)`,
-    /// `t = 0..3`.
-    fn coefficients(&self, e: [F; 4], cfg: &F::Config) -> [F; 4] {
-        let d1 = cfg.sub(&e[1], &e[0]);
-        let d2 = cfg.add(&cfg.sub(&e[2], &cfg.add(&e[1], &e[1])), &e[0]);
-        // d3 = e3 − 3 e2 + 3 e1 − e0
-        let three = |v: &F| cfg.add(&cfg.add(v, v), v);
-        let d3 = cfg.sub(
-            &cfg.add(&cfg.sub(&e[3], &three(&e[2])), &three(&e[1])),
-            &e[0],
-        );
-        let d2_half = cfg.mul(&d2, &self.half);
-        let d3_half = cfg.mul(&d3, &self.half);
-        let c1 = cfg.add(&cfg.sub(&d1, &d2_half), &cfg.mul(&d3, &self.third));
-        let c2 = cfg.sub(&d2_half, &d3_half);
-        let c3 = cfg.mul(&d3, &self.sixth);
-        [e[0], c1, c2, c3]
-    }
+    out
 }
 
 /// The layers of a fraction tree, leaves last: `layers[k]` has `2^k` nodes.
+/// With `unit_numerators` (every leaf numerator is one) the leaves' parents
+/// add their children's denominators.
 struct FractionTree<F> {
     numerators: Vec<Vec<F>>,
     denominators: Vec<Vec<F>>,
 }
 
 impl<F: SpartanField> FractionTree<F> {
-    fn build(numerators: Vec<F>, denominators: Vec<F>, cfg: &F::Config) -> Self {
+    fn build(numerators: Vec<F>, denominators: Vec<F>, unit_numerators: bool, cfg: &F::Config) -> Self {
         let depth = numerators.len().trailing_zeros() as usize;
         let mut nums = vec![Vec::new(); depth + 1];
         let mut dens = vec![Vec::new(); depth + 1];
@@ -184,14 +214,16 @@ impl<F: SpartanField> FractionTree<F> {
         dens[depth] = denominators;
         for k in (0..depth).rev() {
             let half = 1usize << k;
+            let unit = unit_numerators && k + 1 == depth;
             let (child_p, child_q) = (&nums[k + 1], &dens[k + 1]);
             let combine = |x: usize| -> (F, F) {
-                let (pl, pr) = (child_p[x], child_p[x + half]);
                 let (ql, qr) = (child_q[x], child_q[x + half]);
-                (
-                    cfg.add(&cfg.mul(&pl, &qr), &cfg.mul(&pr, &ql)),
-                    cfg.mul(&ql, &qr),
-                )
+                let p = if unit {
+                    cfg.add(&ql, &qr)
+                } else {
+                    cross_product(&child_p[x], &qr, &child_p[x + half], &ql, cfg)
+                };
+                (p, cfg.mul(&ql, &qr))
             };
             #[cfg(feature = "parallel")]
             let (p, q): (Vec<F>, Vec<F>) = if half >= PARALLEL_PAIRS {
@@ -209,63 +241,6 @@ impl<F: SpartanField> FractionTree<F> {
             denominators: dens,
         }
     }
-}
-
-/// The four round-polynomial evaluations at `t = 0, 2, 3` of one pair (the
-/// `t = 1` value follows from the running claim).
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn pair_terms<F: SpartanField>(
-    tables: [&[F]; 5],
-    j: usize,
-    lambda: &F,
-    cfg: &F::Config,
-) -> [F; 3] {
-    // tables: eq, pl, pr, ql, qr
-    let mut at = [[F::zero_with_cfg(cfg); 5]; 3];
-    for (slot, table) in tables.iter().enumerate() {
-        let a = table[2 * j];
-        let b = table[2 * j + 1];
-        let diff = cfg.sub(&b, &a);
-        let two = cfg.add(&b, &diff);
-        at[0][slot] = a;
-        at[1][slot] = two;
-        at[2][slot] = cfg.add(&two, &diff);
-    }
-    at.map(|v| {
-        let [eq, pl, pr, ql, qr] = v;
-        let qlqr = cfg.mul(&ql, &qr);
-        let inner = cfg.add(
-            &cfg.add(&cfg.mul(&pl, &qr), &cfg.mul(&pr, &ql)),
-            &cfg.mul(lambda, &qlqr),
-        );
-        cfg.mul(&eq, &inner)
-    })
-}
-
-fn round_evaluations<F: SpartanField>(
-    tables: [&[F]; 5],
-    lambda: &F,
-    cfg: &F::Config,
-) -> [F; 3] {
-    let pairs = tables[0].len() / 2;
-    let zero = F::zero_with_cfg(cfg);
-    let add3 = |x: [F; 3], y: [F; 3]| -> [F; 3] {
-        [cfg.add(&x[0], &y[0]), cfg.add(&x[1], &y[1]), cfg.add(&x[2], &y[2])]
-    };
-    #[cfg(feature = "parallel")]
-    if pairs >= PARALLEL_PAIRS {
-        return (0..pairs)
-            .into_par_iter()
-            .fold(
-                || [zero; 3],
-                |acc, j| add3(acc, pair_terms(tables, j, lambda, cfg)),
-            )
-            .reduce(|| [zero; 3], add3);
-    }
-    (0..pairs).fold([zero; 3], |acc, j| {
-        add3(acc, pair_terms(tables, j, lambda, cfg))
-    })
 }
 
 fn fold_in_place<F: SpartanField>(table: &mut Vec<F>, challenge: &F, cfg: &F::Config) {
@@ -286,6 +261,129 @@ fn fold_in_place<F: SpartanField>(table: &mut Vec<F>, challenge: &F, cfg: &F::Co
     table.truncate(half);
 }
 
+/// `eq(ρ_{>j+1}, ·)` from `eq(ρ_{>j}, ·)`: sum out the lowest coordinate.
+fn shrink_eq<F: SpartanField>(table: &mut Vec<F>, cfg: &F::Config) {
+    let half = table.len() / 2;
+    for j in 0..half {
+        table[j] = cfg.add(&table[2 * j], &table[2 * j + 1]);
+    }
+    table.truncate(half);
+}
+
+/// The sumcheck of one layer transition (`k = ρ.len() ≥ 1` cubic rounds) of
+///
+/// ```text
+///   Σ_x eq(ρ, x) · h(x),    h = p_L q_R + p_R q_L + λ q_L q_R,
+/// ```
+///
+/// with the eq factor split off. Round `j`'s polynomial is
+/// `C_j · eq(ρ_j, t) · g_j(t)`, where `C_j = eq(ρ_{<j}, s_{<j})` is a scalar
+/// and `g_j(t) = Σ_{x'} eq(ρ_{>j}, x') · h(s_{<j}, t, x')` is quadratic. The
+/// prover sums `g_j(0)` and the leading coefficient `g_j(∞)` and derives
+/// `g_j(1)` from the running claim `C_j · ((1 − ρ_j) g_j(0) + ρ_j g_j(1))`
+/// (summing it too when `ρ_j = 0`); the polynomial it sends is the same as
+/// a direct evaluation of the cubic would give. With `unit_numerators`
+/// (`p_L = p_R = 1`, the witness tree's leaves) `h = q_L + q_R + λ q_L q_R`.
+#[allow(clippy::type_complexity)]
+pub(super) fn layer_sumcheck<F: SpartanField>(
+    transcript: &mut impl Transcript,
+    rho: &[F],
+    lambda: &F,
+    claim: F,
+    children: [Vec<F>; 4],
+    unit_numerators: bool,
+    cfg: &F::Config,
+) -> Result<(SumcheckProof<F, 4>, Vec<F>, [F; 4]), LookupError> {
+    let k = rho.len();
+    let [mut pl, mut pr, mut ql, mut qr] = children;
+    let inverses = invert_all(rho, cfg);
+    let mut eq_rest = eq_table(&rho[1..], cfg);
+    let mut scale = cfg.one();
+    let mut reduced = claim;
+    let mut rounds = Vec::with_capacity(k);
+    let mut point = Vec::with_capacity(k);
+    for j in 0..k {
+        let pairs = eq_rest.len();
+        let direct_one = inverses[j].is_none();
+        // [A(0), B(0), A(∞), B(∞), A(1), B(1)] with h = A + λ B.
+        let sums: [F; 6] = if unit_numerators {
+            accumulate::<F, 6>(pairs, cfg, |acc, i| {
+                let e = &eq_rest[i];
+                let (ql0, ql1, qr0, qr1) = (ql[2 * i], ql[2 * i + 1], qr[2 * i], qr[2 * i + 1]);
+                let (dql, dqr) = (cfg.sub(&ql1, &ql0), cfg.sub(&qr1, &qr0));
+                cfg.mul_acc(&mut acc[0], e, &cfg.add(&ql0, &qr0));
+                cfg.mul_acc(&mut acc[1], e, &cfg.mul(&ql0, &qr0));
+                cfg.mul_acc(&mut acc[3], e, &cfg.mul(&dql, &dqr));
+                if direct_one {
+                    cfg.mul_acc(&mut acc[4], e, &cfg.add(&ql1, &qr1));
+                    cfg.mul_acc(&mut acc[5], e, &cfg.mul(&ql1, &qr1));
+                }
+            })
+        } else {
+            accumulate::<F, 6>(pairs, cfg, |acc, i| {
+                let e = &eq_rest[i];
+                let (pl0, pl1, pr0, pr1) = (pl[2 * i], pl[2 * i + 1], pr[2 * i], pr[2 * i + 1]);
+                let (ql0, ql1, qr0, qr1) = (ql[2 * i], ql[2 * i + 1], qr[2 * i], qr[2 * i + 1]);
+                let (dpl, dpr) = (cfg.sub(&pl1, &pl0), cfg.sub(&pr1, &pr0));
+                let (dql, dqr) = (cfg.sub(&ql1, &ql0), cfg.sub(&qr1, &qr0));
+                let cross = |a: &F, b: &F, c: &F, d: &F| cross_product(a, b, c, d, cfg);
+                cfg.mul_acc(&mut acc[0], e, &cross(&pl0, &qr0, &pr0, &ql0));
+                cfg.mul_acc(&mut acc[1], e, &cfg.mul(&ql0, &qr0));
+                cfg.mul_acc(&mut acc[2], e, &cross(&dpl, &dqr, &dpr, &dql));
+                cfg.mul_acc(&mut acc[3], e, &cfg.mul(&dql, &dqr));
+                if direct_one {
+                    cfg.mul_acc(&mut acc[4], e, &cross(&pl1, &qr1, &pr1, &ql1));
+                    cfg.mul_acc(&mut acc[5], e, &cfg.mul(&ql1, &qr1));
+                }
+            })
+        };
+        let combine = |a: &F, b: &F| cfg.add(a, &cfg.mul(lambda, b));
+        let g0 = combine(&sums[0], &sums[1]);
+        let g2 = combine(&sums[2], &sums[3]);
+        let one_minus_rho = cfg.sub(&cfg.one(), &rho[j]);
+        let g_at_one = match &inverses[j] {
+            Some(inverse) => cfg.mul(&cfg.sub(&reduced, &cfg.mul(&one_minus_rho, &g0)), inverse),
+            None => combine(&sums[4], &sums[5]),
+        };
+        let g1 = cfg.sub(&cfg.sub(&g_at_one, &g0), &g2);
+        // eq(ρ_j, t) = e0 + e1 t.
+        let (e0, e1) = (one_minus_rho, cfg.sub(&cfg.add(&rho[j], &rho[j]), &cfg.one()));
+        let coefficients = [
+            cfg.mul(&scale, &cfg.mul(&e0, &g0)),
+            cfg.mul(&scale, &cfg.add(&cfg.mul(&e0, &g1), &cfg.mul(&e1, &g0))),
+            cfg.mul(&scale, &cfg.add(&cfg.mul(&e0, &g2), &cfg.mul(&e1, &g1))),
+            cfg.mul(&scale, &cfg.mul(&e1, &g2)),
+        ];
+        absorb_field_elements(transcript, &coefficients, cfg);
+        let challenge: F = squeeze_field(transcript, cfg)?;
+        reduced = cfg.add(&g0, &cfg.mul(&challenge, &cfg.add(&g1, &cfg.mul(&challenge, &g2))));
+        scale = cfg.mul(&scale, &cfg.add(&e0, &cfg.mul(&e1, &challenge)));
+        fold_in_place(&mut ql, &challenge, cfg);
+        fold_in_place(&mut qr, &challenge, cfg);
+        if !unit_numerators {
+            fold_in_place(&mut pl, &challenge, cfg);
+            fold_in_place(&mut pr, &challenge, cfg);
+        }
+        if j + 1 < k {
+            shrink_eq(&mut eq_rest, cfg);
+        }
+        rounds.push(coefficients);
+        point.push(challenge);
+    }
+    let children = if unit_numerators {
+        [cfg.one(), cfg.one(), ql[0], qr[0]]
+    } else {
+        [pl[0], pr[0], ql[0], qr[0]]
+    };
+    Ok((
+        SumcheckProof {
+            round_polynomials: rounds,
+        },
+        point,
+        children,
+    ))
+}
+
 /// Proves the root of the fraction tree with the given leaves (a power of
 /// two of them). Absorbs the root, then runs every layer transition.
 pub fn prove_fractional_sum<F: SpartanField>(
@@ -301,8 +399,13 @@ pub fn prove_fractional_sum<F: SpartanField>(
     if depth == 0 {
         return Err(LookupError::InvalidShape);
     }
-    let cubic = Cubic::new(cfg)?;
-    let tree = FractionTree::build(numerators, denominators, cfg);
+    let one = cfg.one();
+    let unit_numerators = numerators.iter().all(|p| *p == one);
+    let tree = {
+        let _scope = tracing::info_span!("lookup:gkr_tree").entered();
+        FractionTree::build(numerators, denominators, unit_numerators, cfg)
+    };
+    let _scope = tracing::info_span!("lookup:gkr_layers").entered();
     let root = [tree.numerators[0][0], tree.denominators[0][0]];
     absorb_field_elements(transcript, &root, cfg);
 
@@ -324,39 +427,19 @@ pub fn prove_fractional_sum<F: SpartanField>(
             )
         } else {
             let lambda: F = squeeze_field(transcript, cfg)?;
-            let mut claim = cfg.add(&claim_p, &cfg.mul(&lambda, &claim_q));
-            let mut eq = eq_table(&point, cfg);
-            let mut pl = child_p[..half].to_vec();
-            let mut pr = child_p[half..].to_vec();
-            let mut ql = child_q[..half].to_vec();
-            let mut qr = child_q[half..].to_vec();
-            let mut rounds = Vec::with_capacity(k);
-            let mut s = Vec::with_capacity(k);
-            for _ in 0..k {
-                let [e0, e2, e3] = round_evaluations([&eq, &pl, &pr, &ql, &qr], &lambda, cfg);
-                let e1 = cfg.sub(&claim, &e0);
-                let coefficients = cubic.coefficients([e0, e1, e2, e3], cfg);
-                absorb_field_elements(transcript, &coefficients, cfg);
-                let challenge: F = squeeze_field(transcript, cfg)?;
-                claim = coefficients
-                    .iter()
-                    .rev()
-                    .fold(F::zero_with_cfg(cfg), |acc, c| {
-                        cfg.add(&cfg.mul(&acc, &challenge), c)
-                    });
-                for table in [&mut eq, &mut pl, &mut pr, &mut ql, &mut qr] {
-                    fold_in_place(table, &challenge, cfg);
-                }
-                rounds.push(coefficients);
-                s.push(challenge);
-            }
-            (
-                SumcheckProof {
-                    round_polynomials: rounds,
-                },
-                s,
-                [pl[0], pr[0], ql[0], qr[0]],
-            )
+            let claim = cfg.add(&claim_p, &cfg.mul(&lambda, &claim_q));
+            let unit = unit_numerators && k + 1 == depth;
+            let tables = if unit {
+                [Vec::new(), Vec::new(), child_q[..half].to_vec(), child_q[half..].to_vec()]
+            } else {
+                [
+                    child_p[..half].to_vec(),
+                    child_p[half..].to_vec(),
+                    child_q[..half].to_vec(),
+                    child_q[half..].to_vec(),
+                ]
+            };
+            layer_sumcheck(transcript, &point, &lambda, claim, tables, unit, cfg)?
         };
         absorb_field_elements(transcript, &children, cfg);
         let c: F = squeeze_field(transcript, cfg)?;

@@ -21,7 +21,9 @@
 //! 3. **Claim merge.** One quadratic sumcheck over the assignment reduces
 //!    Spartan's terminal claim `s · z̃(r) = v` and the column claims (linear
 //!    forms of `z̃(ρ_x, code)`) to one scaled claim `W̃(r'') · z̃(r'') = v''`
-//!    that bitification and the relation's opening consume unchanged.
+//!    that bitification and the relation's opening consume unchanged. Its
+//!    weight is a sum of two tensors, so the selector variables are bound
+//!    first, from per-block sums ([`prove_merge`]).
 //! 4. **Multiplicity opening.** After the relation's opening, a second BitZ
 //!    opening proves `μ̃(ρ_t)` modulo `q` against the multiplicity
 //!    commitment.
@@ -29,7 +31,7 @@
 //! Every challenge of steps 2–3 sits behind the PIOP grinding boundary of
 //! the relation's profile, exactly like Spartan's.
 
-use field::RingOps;
+use field::{BatchMulAcc, MergeAccumulator, Reduce, RingOps};
 use flock_core::pcs::commit::Commitment;
 
 use crate::{
@@ -42,7 +44,9 @@ use crate::{
     piop::{
         lookup::{
             ExplicitTable, LogupProof, LookupError, LookupStatement, LookupTable, RangeTable,
-            XorTable, beta_grinding_bits, gkr::eq_table, multiplicities, prove_logup,
+            XorTable, beta_grinding_bits,
+            gkr::{PARALLEL_PAIRS, accumulate, eq_table},
+            multiplicities, prove_logup,
             verify_logup,
         },
         spartan::{
@@ -400,22 +404,32 @@ pub(crate) fn prove_phase<T: Transcript + Send, S: RelationSpec>(
     if assignment.len() != 1usize << (gate_vars + selector_vars) {
         return Err(ProtocolError::InvalidLookupSpec);
     }
+    let columns_scope = tracing::info_span!("step3:lookup_columns").entered();
     let columns: Vec<Vec<u128>> = lookup
         .columns
         .iter()
         .map(|column| {
-            (0..1usize << gate_vars)
-                .map(|x| {
-                    column.terms.iter().try_fold(0u128, |acc, &(code, coefficient)| {
-                        coefficient
-                            .checked_mul(assignment[(code << gate_vars) | x])
-                            .and_then(|term| acc.checked_add(term))
-                            .ok_or(ProtocolError::InvalidLookupSpec)
-                    })
+            let value = |x: usize| {
+                column.terms.iter().try_fold(0u128, |acc, &(code, coefficient)| {
+                    coefficient
+                        .checked_mul(assignment[(code << gate_vars) | x])
+                        .and_then(|term| acc.checked_add(term))
+                        .ok_or(ProtocolError::InvalidLookupSpec)
                 })
-                .collect::<Result<Vec<_>, _>>()
+            };
+            #[cfg(feature = "parallel")]
+            {
+                use rayon::prelude::*;
+                (0..1usize << gate_vars)
+                    .into_par_iter()
+                    .map(value)
+                    .collect::<Result<Vec<_>, _>>()
+            }
+            #[cfg(not(feature = "parallel"))]
+            (0..1usize << gate_vars).map(value).collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<_, _>>()?;
+    drop(columns_scope);
     #[cfg(test)]
     let counts = if cheat::drops_off_table() {
         cheat::in_table_counts(&lookup.table, &columns)
@@ -510,34 +524,28 @@ fn prove_logup_and_merge(
     ),
     ProtocolError,
 > {
-    let (logup, claims) = prove_logup::<F, Table>(transcript, statement, columns, counts, prime)?;
+    let (logup, claims) = {
+        let _scope = tracing::info_span!("step3:lookup_logup").entered();
+        prove_logup::<F, Table>(transcript, statement, columns, counts, prime)?
+    };
 
     // Step 3: merge.
+    let _scope = tracing::info_span!("step3:lookup_merge").entered();
     absorb_spartan_message(transcript, MERGE_TAG, &[]);
     let gamma: F = squeeze_field(transcript, prime)?;
     let gate_vars = statement.column_vars;
     let block_weights = lookup.block_weights(&gamma, selector_vars, prime);
-    let eq_rho = eq_table(&claims.column_point, prime);
-    let mut weights = eq_table(terminal.point(), prime);
-    for weight in &mut weights {
-        *weight = prime.mul(weight, terminal.scale());
-    }
-    for (code, block_weight) in block_weights.iter().enumerate() {
-        if F::is_zero(block_weight) {
-            continue;
-        }
-        let offset = code << gate_vars;
-        for (x, eq) in eq_rho.iter().enumerate() {
-            let term = prime.mul(block_weight, eq);
-            weights[offset + x] = prime.add(&weights[offset + x], &term);
-        }
-    }
     let claim = merged_claim_value(terminal, &claims.column_evaluations, &gamma, prime);
-    let z: Vec<F> = assignment
-        .iter()
-        .map(|value| F::from_with_cfg(*value, prime))
-        .collect();
-    let (merge, point, final_claim) = prove_quadratic(transcript, weights, z, claim, prime)?;
+    let (merge, point, final_claim) = prove_merge(
+        transcript,
+        terminal,
+        &claims.column_point,
+        &block_weights,
+        assignment,
+        selector_vars,
+        claim,
+        prime,
+    )?;
     let scale = merged_weight(
         terminal,
         &claims.column_point,
@@ -590,57 +598,199 @@ fn merged_weight(
     Ok(prime.add(&spartan, &lookup))
 }
 
-/// A quadratic sumcheck of `Σ_y w(y) z(y) = claim`, low variable first;
-/// returns the proof, the point and `w̃(point) · z̃(point)`.
-fn prove_quadratic(
+/// The delayed-reduction accumulator of field-by-integer products.
+type IntAcc = <FieldConfig as BatchMulAcc<F, u128>>::Accumulator;
+
+/// `(Σ_x left[x]·values[x], Σ_x right[x]·values[x])` over small integers.
+fn integer_dots(values: &[u128], left: &[F], right: &[F], prime: &FieldConfig) -> [F; 2] {
+    let zero = || [IntAcc::zero(), IntAcc::zero()];
+    let add = |acc: &mut [IntAcc; 2], x: usize| {
+        let value = values[x];
+        if value != 0 {
+            prime.mul_acc(&mut acc[0], &left[x], &value);
+            prime.mul_acc(&mut acc[1], &right[x], &value);
+        }
+    };
+    #[cfg(feature = "parallel")]
+    if values.len() >= PARALLEL_PAIRS {
+        use rayon::prelude::*;
+        let sums = (0..values.len())
+            .into_par_iter()
+            .fold(zero, |mut acc, x| {
+                add(&mut acc, x);
+                acc
+            })
+            .reduce(zero, |mut a, b| {
+                a[0].merge_assign(&b[0]);
+                a[1].merge_assign(&b[1]);
+                a
+            });
+        return sums.map(|acc| prime.reduce(acc));
+    }
+    let mut acc = zero();
+    for x in 0..values.len() {
+        add(&mut acc, x);
+    }
+    acc.map(|acc| prime.reduce(acc))
+}
+
+/// `out[x] = f(x)` for `x < len`, in parallel above [`PARALLEL_PAIRS`].
+fn tabulate(len: usize, f: impl Fn(usize) -> F + Sync + Send) -> Vec<F> {
+    #[cfg(feature = "parallel")]
+    if len >= PARALLEL_PAIRS {
+        use rayon::prelude::*;
+        return (0..len).into_par_iter().map(f).collect();
+    }
+    (0..len).map(f).collect()
+}
+
+/// One round of a quadratic sumcheck of `Σ_y Σ_m a_m(y) b_m(y)` over the
+/// lowest variable of the `(a_m, b_m)` tables: absorbs the round polynomial
+/// `[c0, c1, c2]`, draws the challenge, folds every table, updates `claim`.
+fn quadratic_round(
     transcript: &mut impl Transcript,
-    mut w: Vec<F>,
-    mut z: Vec<F>,
+    tables: &mut [(&mut Vec<F>, &mut Vec<F>)],
+    claim: &mut F,
+    half: &F,
+    prime: &FieldConfig,
+) -> Result<([F; 3], F), ProtocolError> {
+    let pairs = tables[0].0.len() / 2;
+    let [e0, e2] = {
+        let views: Vec<(&[F], &[F])> = tables.iter().map(|(a, b)| (&a[..], &b[..])).collect();
+        accumulate::<F, 2>(pairs, prime, |acc, j| {
+            for (a, b) in &views {
+                let (a0, a1, b0, b1) = (a[2 * j], a[2 * j + 1], b[2 * j], b[2 * j + 1]);
+                prime.mul_acc(&mut acc[0], &a0, &b0);
+                let a2 = prime.sub(&prime.add(&a1, &a1), &a0);
+                let b2 = prime.sub(&prime.add(&b1, &b1), &b0);
+                prime.mul_acc(&mut acc[1], &a2, &b2);
+            }
+        })
+    };
+    let e1 = prime.sub(claim, &e0);
+    // c2 = (e2 − 2 e1 + e0) / 2, c1 = e1 − e0 − c2.
+    let c2 = prime.mul(&prime.add(&prime.sub(&e2, &prime.add(&e1, &e1)), &e0), half);
+    let c1 = prime.sub(&prime.sub(&e1, &e0), &c2);
+    let coefficients = [e0, c1, c2];
+    absorb_field_elements(transcript, &coefficients, prime);
+    let r: F = squeeze_field(transcript, prime)?;
+    *claim = prime.add(&prime.mul(&prime.add(&prime.mul(&c2, &r), &c1), &r), &e0);
+    for (a, b) in tables.iter_mut() {
+        for table in [&mut **a, &mut **b] {
+            let folded = tabulate(pairs, |j| {
+                let (x, y) = (table[2 * j], table[2 * j + 1]);
+                prime.add(&x, &prime.mul(&r, &prime.sub(&y, &x)))
+            });
+            *table = folded;
+        }
+    }
+    Ok((coefficients, r))
+}
+
+/// The claim-merge sumcheck of `Σ_{x, code} W(x, code) · z(x, code) = claim`,
+/// where `W = s · eq(r, (x, code)) + eq(ρ_x, x) · w(code)` is Spartan's scaled
+/// terminal weight plus the γ-combined column weights.
+///
+/// `W` is a sum of two tensors, so the selector variables go first: they need
+/// only the per-block sums `Σ_x eq(r_x, x) z(x, code)` and
+/// `Σ_x eq(ρ_x, x) z(x, code)` (two passes over the nonzero blocks, products
+/// of field elements with small integers). After the selector point `σ` is
+/// bound, the gate variables run on `(α eq(r_x, ·) + β eq(ρ_x, ·)) · z̃(·, σ)`
+/// with `α = s · eq(r_sel, σ)` and `β = w̃(σ)`. Rounds: selector coordinates
+/// then gate coordinates, low first in each; the returned point is
+/// `(gate, selector)`, the assignment's own order.
+#[allow(clippy::too_many_arguments)]
+fn prove_merge(
+    transcript: &mut impl Transcript,
+    terminal: &ScaledMleEvaluationClaim<F>,
+    column_point: &[F],
+    block_weights: &[F],
+    assignment: &[u128],
+    selector_vars: usize,
     mut claim: F,
     prime: &FieldConfig,
 ) -> Result<(SumcheckProof<F, 3>, Vec<F>, F), ProtocolError> {
-    let rounds = w.len().trailing_zeros() as usize;
-    let two = F::from_with_cfg(2u64, prime);
+    let gate_vars = column_point.len();
+    let gates = 1usize << gate_vars;
+    let blocks = 1usize << selector_vars;
+    if terminal.point().len() != gate_vars + selector_vars
+        || assignment.len() != gates * blocks
+        || block_weights.len() != blocks
+    {
+        return Err(ProtocolError::InvalidLookupSpec);
+    }
     let half = {
-        let inverse = field::FieldOps::inverse_ct(prime, &two);
+        let inverse = field::FieldOps::inverse_ct(prime, &F::from_with_cfg(2u64, prime));
         *inverse.value()
     };
-    let mut proof = Vec::with_capacity(rounds);
-    let mut point = Vec::with_capacity(rounds);
-    for _ in 0..rounds {
-        let pairs = w.len() / 2;
-        let (mut e0, mut e2) = (prime.zero(), prime.zero());
-        for j in 0..pairs {
-            let (w0, w1, z0, z1) = (w[2 * j], w[2 * j + 1], z[2 * j], z[2 * j + 1]);
-            e0 = prime.add(&e0, &prime.mul(&w0, &z0));
-            let w2 = prime.sub(&prime.add(&w1, &w1), &w0);
-            let z2 = prime.sub(&prime.add(&z1, &z1), &z0);
-            e2 = prime.add(&e2, &prime.mul(&w2, &z2));
-        }
-        let e1 = prime.sub(&claim, &e0);
-        // c2 = (e2 − 2 e1 + e0) / 2, c1 = e1 − e0 − c2.
-        let c2 = prime.mul(&prime.add(&prime.sub(&e2, &prime.add(&e1, &e1)), &e0), &half);
-        let c1 = prime.sub(&prime.sub(&e1, &e0), &c2);
-        let coefficients = [e0, c1, c2];
-        absorb_field_elements(transcript, &coefficients, prime);
-        let r: F = squeeze_field(transcript, prime)?;
-        claim = prime.add(&prime.mul(&prime.add(&prime.mul(&c2, &r), &c1), &r), &e0);
-        for table in [&mut w, &mut z] {
-            for j in 0..pairs {
-                let (a, b) = (table[2 * j], table[2 * j + 1]);
-                table[j] = prime.add(&a, &prime.mul(&r, &prime.sub(&b, &a)));
-            }
-            table.truncate(pairs);
-        }
-        proof.push(coefficients);
-        point.push(r);
+    let (r_gate, r_selector) = terminal.point().split_at(gate_vars);
+    let eq_r = eq_table(r_gate, prime);
+    let eq_rho = eq_table(column_point, prime);
+    let block = |code: usize| &assignment[code * gates..(code + 1) * gates];
+    let nonzero: Vec<usize> = (0..blocks)
+        .filter(|&code| block(code).iter().any(|value| *value != 0))
+        .collect();
+
+    // Selector rounds on (s · eq(r_sel, ·), Z_r) + (w, Z_ρ).
+    let mut z_r = vec![prime.zero(); blocks];
+    let mut z_rho = vec![prime.zero(); blocks];
+    for &code in &nonzero {
+        [z_r[code], z_rho[code]] = integer_dots(block(code), &eq_r, &eq_rho, prime);
     }
+    let mut spartan_weights: Vec<F> = eq_table(r_selector, prime)
+        .iter()
+        .map(|e| prime.mul(e, terminal.scale()))
+        .collect();
+    let mut column_weights = block_weights.to_vec();
+    let mut rounds = Vec::with_capacity(gate_vars + selector_vars);
+    let mut selector_point = Vec::with_capacity(selector_vars);
+    for _ in 0..selector_vars {
+        let (coefficients, r) = quadratic_round(
+            transcript,
+            &mut [
+                (&mut spartan_weights, &mut z_r),
+                (&mut column_weights, &mut z_rho),
+            ],
+            &mut claim,
+            &half,
+            prime,
+        )?;
+        rounds.push(coefficients);
+        selector_point.push(r);
+    }
+    let (alpha, beta) = (spartan_weights[0], column_weights[0]);
+
+    // Gate rounds on (α eq(r_x, ·) + β eq(ρ_x, ·), z̃(·, σ)).
+    let selector_eq = eq_table(&selector_point, prime);
+    let mut z = tabulate(gates, |x| {
+        let mut acc = IntAcc::zero();
+        for &code in &nonzero {
+            let value = assignment[code * gates + x];
+            if value != 0 {
+                prime.mul_acc(&mut acc, &selector_eq[code], &value);
+            }
+        }
+        prime.reduce(acc)
+    });
+    let mut w = tabulate(gates, |x| {
+        prime.add(&prime.mul(&alpha, &eq_r[x]), &prime.mul(&beta, &eq_rho[x]))
+    });
+    drop((eq_r, eq_rho));
+    let mut gate_point = Vec::with_capacity(gate_vars);
+    for _ in 0..gate_vars {
+        let (coefficients, r) =
+            quadratic_round(transcript, &mut [(&mut w, &mut z)], &mut claim, &half, prime)?;
+        rounds.push(coefficients);
+        gate_point.push(r);
+    }
+    let final_claim = prime.mul(&w[0], &z[0]);
+    gate_point.extend(selector_point);
     Ok((
         SumcheckProof {
-            round_polynomials: proof,
+            round_polynomials: rounds,
         },
-        point,
-        claim,
+        gate_point,
+        final_claim,
     ))
 }
 
@@ -739,13 +889,19 @@ fn verify_logup_and_merge(
     let block_weights = lookup.block_weights(&gamma, selector_vars, prime);
     let claim = merged_claim_value(terminal, &claims.column_evaluations, &gamma, prime);
     let rounds = gate_vars + selector_vars;
-    let (point, final_claim) = proof.merge.verify_with_round_boundary(
+    let (challenges, final_claim) = proof.merge.verify_with_round_boundary(
         transcript,
         claim,
         rounds,
         prime,
         &mut UngrindedRoundBoundary,
     )?;
+    // Selector rounds come first; the claim's point is (gate, selector).
+    let point: Vec<F> = challenges[selector_vars..]
+        .iter()
+        .chain(&challenges[..selector_vars])
+        .copied()
+        .collect();
     let scale = merged_weight(
         terminal,
         &claims.column_point,
