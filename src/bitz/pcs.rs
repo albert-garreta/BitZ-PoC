@@ -955,7 +955,7 @@ fn bind_inner_product_statement(
     transcript.public_message(INNER_PRODUCT_STATEMENT_LABEL);
     transcript.public_message(root);
     transcript.public_message(pcs);
-    transcript.public_message(claim);
+    claim.absorb_into(transcript);
 }
 
 fn bind_sum_statement(

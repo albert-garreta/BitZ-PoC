@@ -172,7 +172,7 @@ impl BitZProver {
         // prover can choose its row weights after seeing that challenge.
         transcript.public_message(&root.0);
         transcript.public_message(&self.params);
-        transcript.public_message(claim);
+        claim.absorb_into(transcript);
 
         // Steps 3 and 4: integer column folds, then GKR to a factored bit claim.
         // The forest's nibble rows come first: the folds read them too.
@@ -251,7 +251,7 @@ impl BitZVerifier {
     ) -> Result<(), VerifyError> {
         transcript.public_message(&com.0);
         transcript.public_message(&self.params);
-        transcript.public_message(claim);
+        claim.absorb_into(&mut transcript);
 
         let started = std::time::Instant::now();
         let shape = *self.params.shape();
