@@ -89,11 +89,17 @@ impl Tables {
         let side_len = (1usize << (low_bits - 1)) * self.len;
         let chunk_len = PARALLEL_MIN_LANES.min(side_len);
         let weights = [Gf::one() - rho, rho];
+        // A chunk is whole tables (`chunk_len` is a multiple of `len`).
+        let nibble_sums = self.nibble_sums;
         cfg_chunks_mut!(self.data, chunk_len)
             .enumerate()
             .for_each(|(i, values)| {
                 let side = (i * chunk_len / side_len) & 1;
-                kernels::scale_in_place(values, &weights[side]);
+                if nibble_sums {
+                    kernels::scale_nibble_tables(values, &weights[side]);
+                } else {
+                    kernels::scale_in_place(values, &weights[side]);
+                }
             });
     }
 }

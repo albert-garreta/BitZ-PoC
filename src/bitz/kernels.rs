@@ -250,6 +250,11 @@ pub(crate) use backend::jit_fold_group;
 /// Multiply every value by the same scalar.
 pub(crate) use backend::scale_in_place;
 
+/// [`scale_in_place`] over consecutive 256-entry tables that are each
+/// nibble-additive (`T[x | y << 4] = T[x] + T[y << 4] + T[0]`, as an outer
+/// sum is): 31 multiplications per table instead of 256.
+pub(crate) use backend::scale_nibble_tables;
+
 /// `out[x | y << 4] = lo[x] + hi[y]`: the 256-entry outer sum of two
 /// 16-entry tables, every slot written once, in index order.
 pub(crate) use backend::outer_sum_256;
@@ -567,6 +572,24 @@ pub(crate) mod generic {
     pub(crate) fn scale_in_place(values: &mut [Gf], scalar: &Gf) {
         for value in values {
             *value = *value * *scalar;
+        }
+    }
+
+    /// `w·T[x | y << 4] = w·T[x] + w·(T[y << 4] + T[0])`: the sixteen
+    /// products of the low row and fifteen of the high column, then their
+    /// outer sum.
+    pub(crate) fn scale_nibble_tables(values: &mut [Gf], scalar: &Gf) {
+        assert_eq!(values.len() % 256, 0);
+        for table in values.chunks_exact_mut(256) {
+            let lo: [Gf; 16] = std::array::from_fn(|x| table[x] * *scalar);
+            let hi: [Gf; 16] = std::array::from_fn(|y| {
+                if y == 0 { Gf::zero() } else { (table[y << 4] + table[0]) * *scalar }
+            });
+            for (row, &h) in table.chunks_exact_mut(16).zip(&hi) {
+                for (slot, &l) in row.iter_mut().zip(&lo) {
+                    *slot = l + h;
+                }
+            }
         }
     }
 
@@ -1393,6 +1416,34 @@ pub(crate) mod neon {
         }
     }
 
+    /// Per table, the sixteen products of the low row stay in registers;
+    /// row `y` is read for its `T[y << 4]` (rows after `y` are still
+    /// unscaled), and its sixteen entries are written once.
+    pub(crate) fn scale_nibble_tables(values: &mut [Gf], scalar: &Gf) {
+        assert_eq!(values.len() % 256, 0);
+        // SAFETY: as `neon::pmull_lo`; every index is below `values.len()`,
+        // a multiple of 256.
+        unsafe {
+            let (rl, rh) = prep_fixed(scalar);
+            let g = vdupq_n_u64(0x87);
+            let z = vdupq_n_u64(0);
+            for table in values.chunks_exact_mut(256) {
+                let t0 = ld(table.get_unchecked(0));
+                let lo: [uint64x2_t; 16] =
+                    std::array::from_fn(|x| mul_fixed(ld(table.get_unchecked(x)), rl, rh, g, z));
+                for (x, &l) in lo.iter().enumerate() {
+                    st(table.get_unchecked_mut(x), l);
+                }
+                for y in 1..16 {
+                    let h = mul_fixed(veorq_u64(ld(table.get_unchecked(16 * y)), t0), rl, rh, g, z);
+                    for (x, &l) in lo.iter().enumerate() {
+                        st(table.get_unchecked_mut(16 * y + x), veorq_u64(l, h));
+                    }
+                }
+            }
+        }
+    }
+
     /// The sixteen `lo` entries stay in registers; each `hi` entry is
     /// added to all of them and the row stored, four entries (one 64-byte
     /// line) after another.
@@ -2034,6 +2085,27 @@ mod tests {
                 generic::scale_in_place(&mut portable, &scalar);
                 assert_eq!(portable, want, "portable n {n}");
             }
+        }
+    }
+
+    #[test]
+    fn nibble_tables_scale_like_every_entry() {
+        for scalar in [Gf::zero(), Gf::one(), elements(1, 151)[0]] {
+            // Three tables, each the outer sum of two random nibble tables.
+            let mut values = Vec::new();
+            for seed in [152u64, 154, 156] {
+                let lo = elements(16, seed);
+                let hi = elements(16, seed + 1);
+                values.extend((0..256).map(|a| lo[a & 15] + hi[a >> 4]));
+            }
+            let mut want = values.clone();
+            generic::scale_in_place(&mut want, &scalar);
+            let mut got = values.clone();
+            scale_nibble_tables(&mut got, &scalar);
+            assert_eq!(got, want, "scalar {scalar:?}");
+            let mut portable = values.clone();
+            generic::scale_nibble_tables(&mut portable, &scalar);
+            assert_eq!(portable, want, "portable scalar {scalar:?}");
         }
     }
 
