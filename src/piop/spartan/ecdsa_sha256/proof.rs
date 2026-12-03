@@ -141,7 +141,9 @@ fn derive_initial_challenges<T: Transcript>(
     nonce: Option<u64>,
 ) -> Result<InitialSpartanChallenges> {
     let grinding_nonce = boundary(t, INITIAL_GRINDING_DOMAIN, security.initial, nonce)?;
-    let modulus = sample_prime_in_interval(t, 1u128 << 112, (1u128 << 113) - 1).map_err(error)?;
+    let bits = prepared.modulus_bits();
+    let modulus =
+        sample_prime_in_interval(t, 1u128 << (bits - 1), (1u128 << bits) - 1).map_err(error)?;
     absorb_spartan_message(t, b"q", &modulus.to_le_bytes());
     let field_config =
         F::make_cfg(&Uint::from(modulus)).map_err(|_| error("invalid sampled modulus"))?;

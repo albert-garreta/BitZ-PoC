@@ -31,9 +31,11 @@ pub mod forest;
 pub mod gkr;
 pub(crate) mod grinding;
 pub(crate) mod kernels;
+pub mod logarithmic;
 pub mod params;
 pub mod pcs;
 pub mod reduce;
+pub mod split;
 pub mod sumcheck;
 pub mod transcript;
 pub mod virt;
@@ -145,7 +147,7 @@ impl BitZProver {
         pcs: &Pcs,
         hint: &FlockCommitHint,
         transcript: &mut ProverState,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
     ) -> Result<(), ProveError> {
         let shape = *self.params.shape();
         let rows = hint.rows();
@@ -221,7 +223,7 @@ impl BitZVerifier {
         pcs: &Pcs,
         com: Root,
         mut transcript: VerifierState<'_>,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
     ) -> Result<(), VerifyError> {
         transcript.public_message(&com.0);
         transcript.public_message(&self.params);
@@ -255,6 +257,37 @@ impl BitZVerifier {
     }
 }
 
+/// Proof-size accounting: `(stage, narg, hints)`, the bytes a prover had
+/// written when each stage ended, recorded only while
+/// [`record_size_marks`] is on (diagnostic only).
+static SIZE_MARKS: std::sync::Mutex<Option<Vec<(&'static str, usize, usize)>>> =
+    std::sync::Mutex::new(None);
+
+/// Starts (`true`, dropping earlier marks) or stops recording size marks.
+pub fn record_size_marks(on: bool) {
+    if let Ok(mut marks) = SIZE_MARKS.lock() {
+        *marks = on.then(Vec::new);
+    }
+}
+
+/// The size marks recorded so far; recording stays on.
+pub fn take_size_marks() -> Vec<(&'static str, usize, usize)> {
+    SIZE_MARKS
+        .lock()
+        .ok()
+        .and_then(|mut marks| marks.as_mut().map(std::mem::take))
+        .unwrap_or_default()
+}
+
+pub(crate) fn size_mark(stage: &'static str, transcript: &ProverState) {
+    if let Ok(mut marks) = SIZE_MARKS.lock()
+        && let Some(marks) = marks.as_mut()
+    {
+        let (narg, hints) = transcript.written();
+        marks.push((stage, narg, hints));
+    }
+}
+
 /// Phase timing to stderr when `BITZ_TRACE` is set (diagnostic only), with
 /// the minor page faults taken since the previous trace line: fresh pages
 /// cost ≈ 0.5 µs each (≈ 30 ms per GB) on this platform and do not
@@ -274,6 +307,18 @@ pub(crate) fn trace(label: &str, started: std::time::Instant) {
             "bitz: {label:<24} {elapsed:>9.1?}  {:>6.1} MB faulted",
             delta as f64 * 16.0 / 1024.0
         );
+    }
+}
+
+/// Records a phase the caller timed itself, as [`trace`] records its own.
+pub(crate) fn record_phase(label: &str, elapsed: std::time::Duration) {
+    if let Ok(mut phases) = PHASES.lock() {
+        if let Some(recorded) = phases.as_mut() {
+            recorded.push((label.trim().to_string(), elapsed));
+        }
+    }
+    if std::env::var_os("BITZ_TRACE").is_some() {
+        eprintln!("bitz: {label:<24} {elapsed:>9.1?}");
     }
 }
 

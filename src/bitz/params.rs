@@ -122,17 +122,36 @@ pub enum ParamsError {
 
 /// The shape, the modulus and the generator. Their `BitZParams<Q>` carries
 /// `Q` in the type; here it is a value, encoded identically.
+///
+/// `row_bound` bounds the row weights the folds exponentiate: `q` itself
+/// (their scheme), or less when the row weights are halves of residues
+/// ([`super::split`]) — then the fold bound is `k_1 (row_bound − 1)` and
+/// `q` may exceed what one fold can carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitZParams {
     shape: Shape,
     q: u128,
     generator: Gf,
+    row_bound: u128,
 }
 
 impl BitZParams {
     /// Runs the parameter gates, including the field crate's probable-prime
     /// check. `q` must be an odd prime below `2^126`.
     pub fn new(shape: Shape, q: u128, generator: Gf) -> Result<Self, ParamsError> {
+        Self::with_row_bound(shape, q, generator, q)
+    }
+
+    /// [`Self::new`] with row weights below `row_bound` (`2 ≤ row_bound ≤
+    /// q`): the fold bound `(row_bound − 1)(2^t + 1) < 2^128 − 1` replaces
+    /// `q`'s, so a modulus wider than one fold carries takes its row
+    /// weights in halves ([`super::split`]).
+    pub fn with_row_bound(
+        shape: Shape,
+        q: u128,
+        generator: Gf,
+        row_bound: u128,
+    ) -> Result<Self, ParamsError> {
         if q < 3
             || q & 1 == 0
             || q >= (1u128 << 126)
@@ -140,7 +159,7 @@ impl BitZParams {
         {
             return Err(ParamsError::InvalidModulus);
         }
-        if !shape.supports_modulus_bound(q) {
+        if row_bound < 2 || row_bound > q || !shape.supports_modulus_bound(row_bound) {
             return Err(ParamsError::FoldBoundExceeded);
         }
         if !is_generator(generator) {
@@ -150,6 +169,7 @@ impl BitZParams {
             shape,
             q,
             generator,
+            row_bound,
         })
     }
 
@@ -165,21 +185,31 @@ impl BitZParams {
         self.generator
     }
 
-    /// The largest fold the verifier may accept, `k_1 (Q - 1)`.
+    /// The bound on the row weights: `q`, or the halves' bound.
+    pub fn row_bound(&self) -> u128 {
+        self.row_bound
+    }
+
+    /// The largest fold the verifier may accept, `k_1 (row_bound − 1)`
+    /// (their `k_1 (Q − 1)` when the row weights are residues).
     pub fn fold_bound(&self) -> u128 {
-        (self.shape.rows() as u128) * (self.q - 1)
+        (self.shape.rows() as u128) * (self.row_bound - 1)
     }
 }
 
 /// Their 48-byte frame: `log_rows`, `log_columns` (u64 LE), `Q` (u128 LE),
-/// the generator (16 bytes).
+/// the generator (16 bytes); then the row bound (u128 LE) when it is not
+/// `Q`.
 impl Encoding<[u8]> for BitZParams {
     fn encode(&self) -> impl AsRef<[u8]> {
-        let mut frame = [0u8; 48];
-        frame[..8].copy_from_slice(&(self.shape.log_rows() as u64).to_le_bytes());
-        frame[8..16].copy_from_slice(&(self.shape.log_columns() as u64).to_le_bytes());
-        frame[16..32].copy_from_slice(&self.q.to_le_bytes());
-        frame[32..].copy_from_slice(&gf_to_bytes(self.generator));
+        let mut frame = Vec::with_capacity(64);
+        frame.extend_from_slice(&(self.shape.log_rows() as u64).to_le_bytes());
+        frame.extend_from_slice(&(self.shape.log_columns() as u64).to_le_bytes());
+        frame.extend_from_slice(&self.q.to_le_bytes());
+        frame.extend_from_slice(&gf_to_bytes(self.generator));
+        if self.row_bound != self.q {
+            frame.extend_from_slice(&self.row_bound.to_le_bytes());
+        }
         frame
     }
 }
@@ -238,7 +268,7 @@ impl LinearClaim {
             return Err(ClaimError::ColumnWeightCountMismatch);
         }
         let q = params.q();
-        if self.row_weights.iter().any(|&weight| weight >= q) {
+        if self.row_weights.iter().any(|&weight| weight >= params.row_bound()) {
             return Err(ClaimError::RowWeightOutOfRange);
         }
         if self.column_weights.iter().any(|&weight| weight >= q) {

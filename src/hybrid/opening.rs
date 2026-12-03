@@ -211,7 +211,7 @@ pub(super) fn ood_parameters(
                     "Round 0 exceeds the derived grinding cap".into(),
                 ));
             }
-            Ok((bits, OodRoundParams { grinding_bits }))
+            Ok((bits, OodRoundParams { grinding_bits, extension: false }))
         })
         .transpose()
 }

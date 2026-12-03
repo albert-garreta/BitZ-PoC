@@ -116,9 +116,10 @@ impl Sha256EcdsaSecurity {
             });
             Ok(bits)
         };
-        let q_inv = 2f64.powi(-112);
-        let divisors = prepared.local.defect_bits / 112;
-        let bad_prime = f64::from(divisors) * 2f64.powf(-log2_prime_count_lower_bound(113));
+        let bits = prepared.modulus_bits();
+        let q_inv = 2f64.powi(1 - bits as i32);
+        let divisors = prepared.local.defect_bits / (bits - 1);
+        let bad_prime = f64::from(divisors) * 2f64.powf(-log2_prime_count_lower_bound(bits));
         // The maximum all-row arity keeps the two benchmark modes on one schedule.
         let max_outer = (256 * prepared.compressions() + prepared.local.rows())
             .next_power_of_two()
@@ -149,6 +150,11 @@ impl Sha256EcdsaSecurity {
         } else {
             crate::bitz::grinding::Geometry::opening(&prepared.h_layout, &prepared.f_layout, false)
         };
+        // A split modulus folds the claim on the block-diagonal doubling of
+        // its grid ([`crate::bitz::split`]): one more row and column variable.
+        if prepared.split_modulus {
+            geometry.integer = geometry.integer.map(|(rows, columns)| (rows + 1, columns + 1));
+        }
         geometry.ood = ligerito.ood_bits().is_some();
         let policy = crate::bitz::grinding::Policy::new(Some(prepared.lambda), 0, 0).map_err(error)?;
         let native = crate::bitz::grinding::Schedule::new(policy, geometry).map_err(error)?;
@@ -173,6 +179,7 @@ impl Sha256EcdsaSecurity {
                 });
                 Ok(OodRoundParams {
                     grinding_bits: work,
+                    extension: ligerito.extension(),
                 })
             })
             .transpose()?;

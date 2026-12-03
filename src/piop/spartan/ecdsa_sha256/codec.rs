@@ -38,6 +38,72 @@ impl Sha256EcdsaProof {
         w.into_vec()
     }
 
+    /// Bytes of each part of [`Self::to_bytes`], in its order (diagnostic
+    /// only): the header (magic, modulus, two nonces), each sumcheck with its
+    /// claims, each nonce list, and the opening with its length prefix.
+    pub fn size_parts(&self) -> Vec<(&'static str, usize)> {
+        let field = field::FpCtx::from_prime_u128(self.modulus);
+        let part = |write: &dyn Fn(&mut Writer)| {
+            let mut w = Writer::new();
+            write(&mut w);
+            w.into_vec().len()
+        };
+        let outer = part(&|w| {
+            write_rounds(w, &self.outer.sumcheck, &field);
+            for x in [
+                &self.outer.az_mle_claim,
+                &self.outer.bz_mle_claim,
+                &self.outer.cz_mle_claim,
+            ] {
+                w.u128(u128::from(field.to_integer(x)));
+            }
+        });
+        vec![
+            ("header", MAGIC.len() + 16 + 8 + 8),
+            ("outer sumcheck", outer),
+            ("outer nonces", part(&|w| write_nonces(w, &self.outer_nonces))),
+            ("inner sumcheck", part(&|w| write_rounds(w, &self.inner, &field))),
+            ("inner nonces", part(&|w| write_nonces(w, &self.inner_nonces))),
+            ("opening", 8 + self.opening.to_bytes().len()),
+        ]
+    }
+
+    /// [`Self::to_bytes`]'s length by part (diagnostic only): Spartan's parts
+    /// of [`Self::size_parts`], then the opening's length prefix and stream
+    /// lengths, its narg string by prover stage, the Ligerito proof's parts
+    /// and Round 0. `marks` are the size marks recorded while proving
+    /// ([`crate::bitz::record_size_marks`]); `extension` says whether the
+    /// Ligerito values are over GF(2^256). The parts sum to the encoded
+    /// length; `None` if the marks or the Ligerito proof do not fit it.
+    pub fn size_breakdown(
+        &self,
+        extension: bool,
+        marks: &[(&'static str, usize, usize)],
+    ) -> Option<Vec<(String, usize)>> {
+        let mut parts: Vec<(String, usize)> = self
+            .size_parts()
+            .into_iter()
+            .filter(|&(part, _)| part != "opening")
+            .map(|(part, bytes)| (format!("spartan:{part}"), bytes))
+            .collect();
+        let transcript = &self.opening.transcript;
+        let narg = transcript.narg_string.len();
+        let hints = &transcript.hints;
+        parts.push(("opening:framing".into(), 8 + 16));
+        let mut previous = 0;
+        for &(stage, written, _) in marks {
+            parts.push((format!("narg:{stage}"), written.checked_sub(previous)?));
+            previous = written;
+        }
+        parts.push(("narg:rest".into(), narg.checked_sub(previous)?));
+        for (part, bytes) in crate::bitz::pcs::ligerito_hint_parts(hints, extension)? {
+            parts.push((format!("ligerito:{part}"), bytes));
+        }
+        let round0 = self.opening.to_bytes().len().checked_sub(16 + narg + hints.len())?;
+        parts.push(("opening:round-0 OOD".into(), round0));
+        Some(parts)
+    }
+
     /// The encoded modulus is only a decoding context. Verification independently
     /// re-derives it from the bound commitment, relation and public statement.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
@@ -46,7 +112,7 @@ impl Sha256EcdsaProof {
             return Err(error("invalid proof version"));
         }
         let q = r.u128().map_err(error)?;
-        if !((1u128 << 112)..(1u128 << 113)).contains(&q) {
+        if !super::relation::MODULUS_RANGE.contains(&q) {
             return Err(error("invalid encoded modulus"));
         }
         let cfg = F::make_cfg(&Uint::from(q)).map_err(|_| error("invalid encoded field"))?;
