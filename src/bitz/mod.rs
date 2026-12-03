@@ -63,6 +63,17 @@ impl FixedBasePow {
         self.0
             .pow_public(&field::Uint::<2>::from_words([exp as u64, (exp >> 64) as u64]))
     }
+
+    /// [`Self::pow`] for a caller whose exponents are below `2^112`: the same
+    /// power for every exponent, with two multiplications fewer below the
+    /// bound.
+    #[inline]
+    pub fn pow_below_2_112(&self, exp: u128) -> Gf {
+        self.0.pow_public_below_2_112(&field::Uint::<2>::from_words([
+            exp as u64,
+            (exp >> 64) as u64,
+        ]))
+    }
 }
 
 /// The comb window: `FixedBasePow` covers the full 128-bit exponent range
@@ -251,7 +262,7 @@ impl BitZVerifier {
     ) -> Result<(), VerifyError> {
         transcript.public_message(&com.0);
         transcript.public_message(&self.params);
-        let row_images = fold::row_images_alongside(self.comb(), claim, || {
+        let row_images = fold::row_images_alongside(self.comb(), claim, self.params.q(), || {
             claim.absorb_into(&mut transcript)
         });
 

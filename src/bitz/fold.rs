@@ -9,7 +9,7 @@ use crate::cfg_into_iter;
 use crate::utils::parallel::{wide_from, wide_if};
 
 use super::forest::NibbleRows;
-use super::params::{ClaimError, LinearClaim, Shape};
+use super::params::{BitZParams, ClaimError, LinearClaim, Shape};
 use super::transcript::{ProverState, VerifierState};
 use super::{BitZProver, BitZVerifier};
 use crate::ligerito::mle_eval;
@@ -175,8 +175,16 @@ pub fn column_images(comb: &FixedBasePow, folds: &[u128]) -> Vec<Gf> {
     cfg_into_iter!(folds, 64).map(|&fold| comb.pow(fold)).collect()
 }
 
-/// `y_i = g^{w_i}`, one per row.
-pub fn row_images(comb: &FixedBasePow, exponents: &[u128]) -> Vec<Gf> {
+/// `y_i = g^{w_i}`, one per row. The exponents are residues modulo `q`, so
+/// for a `q` of at most 112 bits (the reference shapes from 2^24 bits on) the
+/// comb leaves out its two top digits, which would select the identity. An
+/// exponent of `2^112` or more gets the same power, only slower.
+pub fn row_images(comb: &FixedBasePow, exponents: &[u128], q: u128) -> Vec<Gf> {
+    if q >> 112 == 0 {
+        return cfg_into_iter!(exponents, 256)
+            .map(|&exponent| comb.pow_below_2_112(exponent))
+            .collect();
+    }
     cfg_into_iter!(exponents, 256)
         .map(|&exponent| comb.pow(exponent))
         .collect()
@@ -200,6 +208,7 @@ const ROW_IMAGES_ALONGSIDE_MIN: usize = 1 << 11;
 pub(crate) fn row_images_alongside(
     comb: &FixedBasePow,
     claim: &LinearClaim,
+    q: u128,
     absorb: impl FnOnce(),
 ) -> Option<Vec<Gf>> {
     let exponents = claim.row_exponents();
@@ -209,7 +218,7 @@ pub(crate) fn row_images_alongside(
     }
     let mut images = None;
     rayon::in_place_scope(|scope| {
-        scope.spawn(|_| images = Some(row_images(comb, exponents)));
+        scope.spawn(|_| images = Some(row_images(comb, exponents, q)));
         absorb();
     });
     images
@@ -220,6 +229,7 @@ pub(crate) fn row_images_alongside(
 pub(crate) fn row_images_alongside(
     _comb: &FixedBasePow,
     _claim: &LinearClaim,
+    _q: u128,
     absorb: impl FnOnce(),
 ) -> Option<Vec<Gf>> {
     absorb();
@@ -265,7 +275,7 @@ fn weighted_sum_mod(weights: &[u128], folds: &[u128], q: u128) -> u128 {
 }
 
 fn finish(
-    shape: &Shape,
+    params: &BitZParams,
     comb: &FixedBasePow,
     claim: &LinearClaim,
     folds: Vec<u128>,
@@ -273,9 +283,9 @@ fn finish(
     early_row_images: Option<Vec<Gf>>,
 ) -> Fold {
     let images = column_images(comb, &folds);
-    let row_images =
-        early_row_images.unwrap_or_else(|| row_images(comb, claim.row_exponents()));
-    assert_eq!(images.len(), shape.columns());
+    let row_images = early_row_images
+        .unwrap_or_else(|| row_images(comb, claim.row_exponents(), params.q()));
+    assert_eq!(images.len(), params.shape().columns());
     let e0 = mle_eval(&images, &zeta);
     Fold {
         folds,
@@ -324,7 +334,7 @@ impl BitZProver {
         }
         let zeta = transcript.native_vector(super::grinding::Stage::FoldPoint, shape.log_columns());
         let started = std::time::Instant::now();
-        let fold = finish(shape, self.comb(), claim, folds, zeta, None);
+        let fold = finish(self.params(), self.comb(), claim, folds, zeta, None);
         super::trace("  images", started);
         Ok(fold)
     }
@@ -362,7 +372,7 @@ impl BitZVerifier {
         }
         let zeta = transcript.native_vector(super::grinding::Stage::FoldPoint, shape.log_columns())
             .map_err(|_| ReceiveError::MalformedProof)?;
-        Ok(finish(shape, self.comb(), claim, folds, zeta, row_images))
+        Ok(finish(self.params(), self.comb(), claim, folds, zeta, row_images))
     }
 }
 
@@ -464,6 +474,68 @@ mod tests {
             value |= u128::from(*d) << (64 * i);
         }
         value
+    }
+
+    /// The comb's short product is the power for every exponent: below
+    /// `2^112`, where it leaves out the two top digits (with the highest
+    /// digits it keeps zero, partly set and full), and above, where it
+    /// takes the full product. The row images do not depend on which of the
+    /// two the modulus selects.
+    #[test]
+    fn short_comb_product_is_the_power() {
+        use super::{FixedBasePow, Gf, row_images};
+        let generator: Gf = crate::pcs::smallest_generator().into();
+        let comb = FixedBasePow::new(generator, 128, WINDOW);
+        let power = |exponent: u128| {
+            let (mut acc, mut base, mut e) = (Gf::ONE, generator, exponent);
+            while e != 0 {
+                if e & 1 == 1 {
+                    acc = acc * base;
+                }
+                base = base * base;
+                e >>= 1;
+            }
+            acc
+        };
+        let mut state = 0x243F_6A88_85A3_08D3u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut exponents: Vec<u128> = vec![
+            0,
+            1,
+            255,
+            1 << 63,
+            1 << 64,
+            1 << 103,
+            1 << 104,
+            (1 << 110) - 1,
+            1 << 111,
+            (1 << 112) - 1,
+            1 << 112,
+            1 << 120,
+            1 << 127,
+            u128::MAX,
+        ];
+        for bits in [61u32, 96, 104, 105, 110, 112, 113, 128] {
+            for _ in 0..16 {
+                let wide = u128::from(next()) << 64 | u128::from(next());
+                exponents.push(wide >> (128 - bits));
+            }
+        }
+        let powers: Vec<Gf> = exponents.iter().map(|&e| power(e)).collect();
+        for (&exponent, &expected) in exponents.iter().zip(&powers) {
+            assert_eq!(comb.pow(exponent), expected, "full, {exponent:#x}");
+            assert_eq!(comb.pow_below_2_112(exponent), expected, "short, {exponent:#x}");
+        }
+        // A modulus of at most 112 bits selects the short product, a larger
+        // one the full product; here the exponents are not all below either.
+        for q in [(1u128 << 61) - 1, (1 << 112) - 1, 1 << 112, u128::MAX] {
+            assert_eq!(row_images(&comb, &exponents, q), powers, "q {q:#x}");
+        }
     }
 
     #[test]

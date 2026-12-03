@@ -276,6 +276,37 @@ impl<C: RingOps, const E: usize> FixedBasePow<C, E> {
         }
         value
     }
+    /// [`Self::pow_public`], for a caller whose exponents are below `2^112`
+    /// (the residues of a modulus of at most 112 bits): with byte windows the
+    /// two top digits of such an exponent select the identity, and the product
+    /// leaves them out, 13 multiplications in place of 15. An exponent that is
+    /// not below `2^112` takes `pow_public`, so the result is the same power
+    /// for every exponent; the bound is the caller's promise that this test
+    /// goes one way.
+    pub fn pow_public_below_2_112(&self, exponent: &Uint<E>) -> C::Elem {
+        let PowerTable::Public { rows, window, .. } = &self.table else {
+            return self.pow_public(exponent);
+        };
+        if E != 2 || *window != 8 || exponent.0[1] >> 48 != 0 {
+            return self.pow_public(exponent);
+        }
+        // The products of the 7 lowest digit pairs, as in `pow_public`, then
+        // a balanced tree over them in which the seventh moves up as it is.
+        let mut products = [self.field.one(); 7];
+        for (i, product) in products.iter_mut().enumerate() {
+            let word = exponent.0[i / 4];
+            let shift = (i % 4) * 16;
+            let low = ((word >> shift) & 255) as usize;
+            let high = ((word >> (shift + 8)) & 255) as usize;
+            *product = self.field.mul(&rows[2 * i][low], &rows[2 * i + 1][high]);
+        }
+        let first = self.field.mul(&products[0], &products[1]);
+        let second = self.field.mul(&products[2], &products[3]);
+        let third = self.field.mul(&products[4], &products[5]);
+        let low = self.field.mul(&first, &second);
+        let high = self.field.mul(&third, &products[6]);
+        self.field.mul(&low, &high)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
