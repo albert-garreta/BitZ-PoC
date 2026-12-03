@@ -2266,9 +2266,14 @@ fn transpose_forward_ntt_sparse(
                 let bsh = 1usize << s; // pairing distance
                 let block_size = bsh << 1;
                 let nblocks = (1usize << k) / block_size;
+                // global block index = ((w<<k) + jb*block_size) >> (s+1). The
+                // window's blocks are consecutive, so their twiddles are walked
+                // (one XOR each) instead of each being a span sum over up to
+                // `layer` basis elements, which cost more than the window's
+                // butterflies at the deepest steps.
+                let mut twiddles = ntt.layer_twiddles(layer, w << (k - s - 1), true);
                 for jb in 0..nblocks {
-                    // global block index = ((w<<k) + jb*block_size) >> (s+1).
-                    let t = ntt.twiddle(layer, (w << (k - s - 1)) + jb);
+                    let t = twiddles.take();
                     let base = jb * block_size;
                     for r in 0..bsh {
                         let a = buf[base + r];
