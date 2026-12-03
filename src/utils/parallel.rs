@@ -417,6 +417,8 @@ pub mod wide_from {
     /// one thread, and the move would only add its hand-off (14 µs on the
     /// 0.21 ms commitment of `2^20` bits).
     pub const COMMIT_POOL_BITS: usize = 21;
-    /// The ring switch, by the committed bits.
-    pub const RING_SWITCH_BITS: usize = 28;
+    /// The ring switch, by the committed bits: at `n = 27` it took 1.04 to
+    /// 1.20 ms wide against 1.28 to 1.35 narrow; at `n = 26` the two
+    /// measured alike (0.74 ms wide, 0.71 to 0.78 narrow).
+    pub const RING_SWITCH_BITS: usize = 27;
 }
