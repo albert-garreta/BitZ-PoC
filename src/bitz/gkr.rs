@@ -99,7 +99,7 @@ fn weighing_pays(slots: usize, columns: usize) -> bool {
 /// all 18 cores, where they are memory-bound, they lost 6 %. Measured on an
 /// Apple M5 Pro (6 performance and 12 slower cores); a wrong value costs
 /// speed only.
-const WEIGH_FIRST_ROUND_MAX_THREADS: usize = 4;
+pub(crate) const WEIGH_FIRST_ROUND_MAX_THREADS: usize = 4;
 
 /// Whether the first round of a layer should weigh its left half, by the
 /// width of the pool it runs in.
@@ -271,8 +271,17 @@ pub(crate) fn prove_dense_rounds(
     // Once the weights are out, the left half holds its values times a
     // scalar; this is the inverse of that scalar.
     let mut left_scale: Option<Gf> = None;
+    // Two rounds per pass ([`kernels::double`]): the challenge drawn before
+    // `pending` while both wait to be folded, whether the round at hand was
+    // sent by the window before it, and the windows of this layer so far.
+    let mut older: Option<Gf> = None;
+    let mut sent = false;
+    let mut windows = 0usize;
 
     for (round, z) in point.into_iter().enumerate().skip(first) {
+        if std::mem::take(&mut sent) {
+            continue;
+        }
         let remaining = total - 1 - round;
         let h = 1usize << remaining;
         let in_tree = s > 0 && remaining >= s;
@@ -303,6 +312,58 @@ pub(crate) fn prove_dense_rounds(
             weighted = false;
         }
 
+        // This round and the next in one pass over a large table: both
+        // in-tree with an in-tree round after them (whose pass folds the two
+        // challenges), neither sending its value at one (that needs a ninth
+        // node sum), a fold pending, and the left half carrying the column
+        // weights or taking them in this pass (by the fused round's rule,
+        // [`weighing_pays`]).
+        if let Some(rho) = pending
+            && s > 0
+            && remaining >= s + 2
+            && z != Gf::zero()
+            && external[remaining - 1] != Gf::zero()
+            && (weighted || may_weigh && weighing_pays(h, eq_c.len()))
+            && kernels::double::opens(mle_l.len(), windows)
+        {
+            let z_next = external[remaining - 1];
+            // Both rounds' eq weight without its two top factors.
+            let eq_y = eq_table(&external[s..remaining - 1]);
+            let weights = kernels::Weights {
+                eq_c: &eq_c,
+                eq_y: &eq_y,
+            };
+            let left = if weighted {
+                kernels::Left::Weighted
+            } else {
+                kernels::Left::Weigh
+            };
+            weighted = true;
+            let folds = match older.take() {
+                Some(ra) => kernels::double::Pending::Two(ra, rho),
+                None => kernels::double::Pending::One(rho),
+            };
+            let grid = kernels::double::window_pass(mle_l, mle_r, folds, weights, left);
+            // Both challenges stay pending over the `2h` folded entries.
+            mle_l = &mut mle_l[..2 * h];
+            mle_r = &mut mle_r[..2 * h];
+            let (sum_endpoint, sum_inf) = grid.this_round(z_next);
+            ps.prover_message(&[factor * sum_endpoint, factor * sum_inf]);
+            let r: Gf = ps.native_scalar(super::grinding::Stage::GkrRound);
+            next_point.push_back(r);
+            factor = factor * eq_factor(r, z);
+            let (sum_endpoint, sum_inf) = grid.next_round(r);
+            ps.prover_message(&[factor * sum_endpoint, factor * sum_inf]);
+            let r_next: Gf = ps.native_scalar(super::grinding::Stage::GkrRound);
+            next_point.push_back(r_next);
+            factor = factor * eq_factor(r_next, z_next);
+            older = Some(r);
+            pending = Some(r_next);
+            sent = true;
+            windows += 1;
+            continue;
+        }
+
         // At z = 0 the incoming claim determines the value at zero, so send
         // the value at one. Otherwise send the value at zero as usual.
         let send_one = z == Gf::zero();
@@ -322,6 +383,13 @@ pub(crate) fn prove_dense_rounds(
         };
 
         let (sum_endpoint, sum_inf) = match pending.take() {
+            // The two challenges of the window before: both folds in this
+            // pass, in-tree, on the window's weighted left half.
+            Some(rb) if older.is_some() => {
+                debug_assert!(weighted && in_tree && mle_l.len() == 8 * h);
+                let ra = older.take().expect("a window's first challenge");
+                kernels::double::fold2_round(mle_l, mle_r, ra, rb, weights, send_one)
+            }
             Some(rho) => {
                 debug_assert_eq!(mle_l.len(), 4 * h);
                 let (q01_l, q23_l) = mle_l.split_at_mut(2 * h);
@@ -367,6 +435,7 @@ pub(crate) fn prove_dense_rounds(
         factor = factor * eq_factor(r, z);
     }
     debug_assert!(!weighted, "the column rounds take the weights out");
+    debug_assert!(older.is_none(), "the pass after a window folds both of its challenges");
 
     if let Some(rho) = pending {
         mle_l[0] = mle_l[0] + rho * (mle_l[1] - mle_l[0]);

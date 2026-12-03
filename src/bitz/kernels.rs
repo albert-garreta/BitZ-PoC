@@ -21,6 +21,8 @@ use crate::cfg_into_iter;
 use field::Gf128 as Gf;
 use crate::utils::wide_mul::WideMulAcc;
 
+pub(crate) mod double;
+
 /// The longest run one task handles when a round has a single row (the
 /// flat rounds and the `s = 0` layers).
 const MAX_TASK: usize = 1 << 12;
@@ -401,7 +403,7 @@ pub(crate) mod generic {
     }
 
     #[inline(always)]
-    fn fold(rho: Gf, v0: Gf, v1: Gf) -> Gf {
+    pub(super) fn fold(rho: Gf, v0: Gf, v1: Gf) -> Gf {
         v0 + rho * (v1 - v0)
     }
 
@@ -766,10 +768,10 @@ pub(crate) mod neon {
     };
 
     /// An unreduced 256-bit accumulator.
-    type Acc = (uint64x2_t, uint64x2_t);
+    pub(super) type Acc = (uint64x2_t, uint64x2_t);
 
     #[inline(always)]
-    unsafe fn acc_zero() -> Acc {
+    pub(super) unsafe fn acc_zero() -> Acc {
         // SAFETY: a plain NEON constant.
         unsafe {
             let z = vdupq_n_u64(0);
@@ -778,7 +780,7 @@ pub(crate) mod neon {
     }
 
     #[inline(always)]
-    unsafe fn acc_add(a: &mut Acc, p: (uint64x2_t, uint64x2_t)) {
+    pub(super) unsafe fn acc_add(a: &mut Acc, p: (uint64x2_t, uint64x2_t)) {
         // SAFETY: plain NEON XORs.
         unsafe {
             a.0 = veorq_u64(a.0, p.0);
@@ -787,7 +789,7 @@ pub(crate) mod neon {
     }
 
     #[inline(always)]
-    unsafe fn to_elt(a: Acc) -> Gf {
+    pub(super) unsafe fn to_elt(a: Acc) -> Gf {
         // SAFETY: as `neon::pmull_lo`; `out` is a valid 16-byte word pair.
         unsafe {
             let r = reduce_256(a.0, a.1);
@@ -798,7 +800,7 @@ pub(crate) mod neon {
     }
 
     #[inline(always)]
-    unsafe fn st(x: &mut Gf, v: uint64x2_t) {
+    pub(super) unsafe fn st(x: &mut Gf, v: uint64x2_t) {
         // SAFETY: `out` is a valid 16-byte word pair.
         unsafe {
             let mut out = [0u64; 2];
@@ -820,7 +822,12 @@ pub(crate) mod neon {
     /// Reduced multiply on register-resident vectors: 4-PMULL schoolbook
     /// to the raw 3-limb product, two `fold_x64` stages (6 PMULLs).
     #[inline(always)]
-    unsafe fn mul_red(a: uint64x2_t, b: uint64x2_t, g: uint64x2_t, z: uint64x2_t) -> uint64x2_t {
+    pub(super) unsafe fn mul_red(
+        a: uint64x2_t,
+        b: uint64x2_t,
+        g: uint64x2_t,
+        z: uint64x2_t,
+    ) -> uint64x2_t {
         // SAFETY: as `neon::pmull_lo`.
         unsafe {
             let t00 = pmull_lo(a, b);
@@ -850,7 +857,7 @@ pub(crate) mod neon {
 
     /// `v0 + rho·(v1 − v0)` with `rho` preprocessed.
     #[inline(always)]
-    unsafe fn fold1(
+    pub(super) unsafe fn fold1(
         rl: uint64x2_t,
         rh: uint64x2_t,
         g: uint64x2_t,
@@ -1881,7 +1888,7 @@ mod tests {
         w.iter().map(generic::ColWeight::new).collect()
     }
 
-    fn elements(n: usize, seed: u64) -> Vec<Gf> {
+    pub(super) fn elements(n: usize, seed: u64) -> Vec<Gf> {
         let mut state = seed | 1;
         (0..n)
             .map(|_| {
