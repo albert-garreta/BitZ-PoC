@@ -240,6 +240,59 @@ pub(crate) fn commit_rs_flock_from_rows(
     })
 }
 
+/// The least packed message, in elements, that [`pack_message`] copies with
+/// one column per task. Measured on an Apple M5 Pro (6 performance and 12
+/// slower cores): the copy on the calling thread takes 0.14 ms at 2^17
+/// elements, 0.15 ms at 2^19 and 0.65 ms at 2^21. One column per task
+/// saves 0.04 to 0.08 ms of that on six threads below 2^20 elements, but
+/// costs 0.13 to 0.18 ms on 18 threads at 2^18 and 2^19, where waking the
+/// pool outweighs the copy; at 2^21 it saves 0.07 to 0.24 ms on both. A
+/// wrong value costs speed only.
+#[cfg(feature = "parallel")]
+const PARALLEL_MESSAGE_MIN: usize = 1 << 20;
+
+/// The packed message of per-column bit rows: column `c` contributes
+/// `hi_count` elements, the first `2·hi_count` words of its row in pairs
+/// (`lo = row[2i]`, `hi = row[2i + 1]`), so the message is those words
+/// concatenated. Each column's block is written straight into the new
+/// buffer, one column per task for a large message, so that the copy and
+/// the first touch of the buffer's pages are spread over the pool.
+#[allow(clippy::arithmetic_side_effects)]
+fn pack_message(columns: &[Vec<u64>], hi_count: usize) -> Vec<Gf128> {
+    assert!(
+        columns.iter().all(|row| row.len() >= 2 * hi_count),
+        "a row holds fewer than 2·hi_count words"
+    );
+    let len = columns.len() * hi_count;
+    let mut p_msg: Vec<Gf128> = Vec::with_capacity(len);
+    let spare = &mut p_msg.spare_capacity_mut()[..len];
+    let fill = |(block, row): (&mut [core::mem::MaybeUninit<Gf128>], &Vec<u64>)| {
+        for (slot, pair) in block.iter_mut().zip(row.chunks_exact(2)) {
+            slot.write(Gf128 {
+                lo: pair[0],
+                hi: pair[1],
+            });
+        }
+    };
+    #[cfg(feature = "parallel")]
+    if len >= PARALLEL_MESSAGE_MIN {
+        spare
+            .par_chunks_mut(hi_count)
+            .zip(columns.par_iter())
+            .for_each(fill);
+    } else {
+        spare.chunks_mut(hi_count).zip(columns).for_each(fill);
+    }
+    #[cfg(not(feature = "parallel"))]
+    spare.chunks_mut(hi_count).zip(columns).for_each(fill);
+    // SAFETY: all `len` slots were written above: `spare` is cut into
+    // `columns.len()` blocks of `hi_count` slots, one per row, and each
+    // block is filled from the row's first `2·hi_count` words, which the
+    // assertion at the top guarantees are there. `Gf128` is plain data.
+    unsafe { p_msg.set_len(len) };
+    p_msg
+}
+
 #[allow(clippy::arithmetic_side_effects)]
 fn commit_rs_flock_from_rows_in_pool(
     p: &IntegerMatrixLayout,
@@ -252,15 +305,7 @@ fn commit_rs_flock_from_rows_in_pool(
     let t_w = row_bit_vars(p);
     assert!(t_w >= LOG_PACKING, "packing needs t + log2(W) >= 7");
     let hi_count = 1usize << (t_w - LOG_PACKING);
-    let mut p_msg = Vec::with_capacity(hi_count << p.col_vars);
-    for row in rows.iter().take(p.cols()) {
-        for i_hi in 0..hi_count {
-            p_msg.push(Gf128 {
-                lo: row[2 * i_hi],
-                hi: row[2 * i_hi + 1],
-            });
-        }
-    }
+    let p_msg = pack_message(&rows[..rows.len().min(p.cols())], hi_count);
 
     let m_p = packed_vars(p);
     assert!(
@@ -1833,6 +1878,40 @@ mod support_tests {
             assert_eq!((fa + fb), a + b, "add mismatch at {i}");
         }
         assert_eq!(LOG_PACKING, flock_core::pcs::pack::LOG_PACKING);
+    }
+    /// The packed message is each row's first `2·hi_count` words in pairs,
+    /// column after column, whether the columns are copied on the calling
+    /// thread or one per task (the last shape, 2^20 elements).
+    #[test]
+    fn packed_message_is_the_rows_in_pairs() {
+        let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15);
+        let shapes = [
+            (1, 1, 0),
+            (3, 4, 2),
+            (64, 16, 0),
+            (512, 128, 3),
+            (1024, 256, 0),
+            (1024, 1024, 1),
+        ];
+        for (cols, hi_count, extra) in shapes {
+            let rows: Vec<Vec<u64>> = (0..cols)
+                .map(|_| (0..2 * hi_count + extra).map(|_| rng.next_u64()).collect())
+                .collect();
+            let mut expected = Vec::new();
+            for row in &rows {
+                for i in 0..hi_count {
+                    expected.push(Gf128 {
+                        lo: row[2 * i],
+                        hi: row[2 * i + 1],
+                    });
+                }
+            }
+            assert_eq!(
+                pack_message(&rows, hi_count),
+                expected,
+                "cols {cols} hi_count {hi_count}"
+            );
+        }
     }
     #[test]
     fn zinc_zero_bit_pow_nonce_is_canonical() {
