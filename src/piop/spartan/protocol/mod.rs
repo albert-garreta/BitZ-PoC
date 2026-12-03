@@ -761,6 +761,7 @@ impl<S: RelationSpec> PreparedRelation<S> {
             .resolve(packed_variables(&p)?, prefix.security.ligerito_target_bits)
             .map_err(ProtocolError::LigeritoConfig)?;
         prefix.security.adopt_ood_round(ligerito.ood_bits())?;
+        prefix.security.adopt_ligerito_field(ligerito.extension());
         let geometry = relation_native_geometry(&prefix.spec);
         prefix.security.adopt_native_opening(geometry)?;
         validate_config_pair(&p, ligerito.prover(), ligerito.verifier())?;

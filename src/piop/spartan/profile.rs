@@ -232,6 +232,23 @@ impl IopSecurityParams {
         Ok(())
     }
 
+    /// Accounts for the opener's challenge field once the Ligerito selection
+    /// is resolved: with every Ligerito challenge in GF(2^256) (the `ext:`
+    /// profiles) the flock-internal sumcheck messages carry `~3/2^256`, so
+    /// the GF(2^128) floor term becomes the GF(2^256) one. Reporting only:
+    /// no transcript binds the accounting terms.
+    pub(crate) fn adopt_ligerito_field(&mut self, extension: bool) {
+        const GF128: &str = "step5_3:gf128-floor-untracked";
+        const GF256: &str = "step5_3:gf256-floor-untracked";
+        let (name, field_bits) = if extension { (GF256, 256.0) } else { (GF128, 128.0) };
+        for term in &mut self.accounting.terms {
+            if term.name == GF128 || term.name == GF256 {
+                term.name = name;
+                term.bits = field_bits - 3f64.log2();
+            }
+        }
+    }
+
     /// Number of nonces embedded in the native opening's authenticated stream.
     pub fn native_grinding_nonce_count(&self) -> usize {
         self.native_schedule.map_or(0, |schedule| {
