@@ -1102,12 +1102,28 @@ pub(crate) mod neon {
 
     /// The weight is the fixed operand of both products of a term (four
     /// PMULLs each, no operand shuffles), which stay in their unreduced
-    /// `(t_lo, t_mid)` form in the buckets.
+    /// `(t_lo, t_mid)` form in the buckets. The endpoint corner is the same
+    /// for the whole round, so each choice has its own loop.
     pub(crate) fn jit_bucket_group(
         tab_o: [&[Gf]; 2],
         pat: &[[u8; 64]; 4],
         eq_t: &[ColWeight],
         send_one: bool,
+        bk: &mut SumBuckets,
+    ) {
+        if send_one {
+            bucket_group::<true>(tab_o, pat, eq_t, bk)
+        } else {
+            bucket_group::<false>(tab_o, pat, eq_t, bk)
+        }
+    }
+
+    /// [`jit_bucket_group`] for a fixed endpoint corner (`SEND_ONE`: E_hi).
+    #[inline(always)]
+    fn bucket_group<const SEND_ONE: bool>(
+        tab_o: [&[Gf]; 2],
+        pat: &[[u8; 64]; 4],
+        eq_t: &[ColWeight],
         bk: &mut SumBuckets,
     ) {
         assert_eq!(eq_t.len(), 64);
@@ -1125,7 +1141,7 @@ pub(crate) mod neon {
                 let o_lo = ld(tab_o[0].get_unchecked(pat[2][m] as usize));
                 let o_hi = ld(tab_o[1].get_unchecked(pat[3][m] as usize));
                 let (wl, wh) = eq_t.get_unchecked(m).load();
-                let (a_end, o_end) = if send_one { (a_hi, o_hi) } else { (a_lo, o_lo) };
+                let (a_end, o_end) = if SEND_ONE { (a_hi, o_hi) } else { (a_lo, o_lo) };
                 bucket_add(end, a_end, fixed_parts(o_end, wl, wh));
                 let d = fixed_parts(veorq_u64(o_hi, o_lo), wl, wh);
                 bucket_add(inf_lo, a_lo, d);
@@ -1166,6 +1182,8 @@ pub(crate) mod neon {
         }
     }
 
+    /// The endpoint corner is the same for the whole round, so each choice
+    /// has its own loop.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn jit_fold_group<const PRE_SCALED: bool, const WEIGH_LEFT: bool>(
         tab: [&[Gf]; 8],
@@ -1173,6 +1191,26 @@ pub(crate) mod neon {
         rho: &Gf,
         eq_t: &[ColWeight],
         send_one: bool,
+        out_l: [&mut [MaybeUninit<Gf>]; 2],
+        out_r: [&mut [MaybeUninit<Gf>]; 2],
+        sums: &mut Sums,
+    ) {
+        if send_one {
+            fold_group::<PRE_SCALED, WEIGH_LEFT, true>(tab, pat, rho, eq_t, out_l, out_r, sums)
+        } else {
+            fold_group::<PRE_SCALED, WEIGH_LEFT, false>(tab, pat, rho, eq_t, out_l, out_r, sums)
+        }
+    }
+
+    /// [`jit_fold_group`] for a fixed endpoint corner (`SEND_ONE`: the
+    /// folded pair's second entry).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn fold_group<const PRE_SCALED: bool, const WEIGH_LEFT: bool, const SEND_ONE: bool>(
+        tab: [&[Gf]; 8],
+        pat: &[[u8; 64]; 8],
+        rho: &Gf,
+        eq_t: &[ColWeight],
         out_l: [&mut [MaybeUninit<Gf>]; 2],
         out_r: [&mut [MaybeUninit<Gf>]; 2],
         sums: &mut Sums,
@@ -1213,9 +1251,9 @@ pub(crate) mod neon {
                         st_uninit(out_r0.get_unchecked_mut(c), fr0);
                         st_uninit(out_r1.get_unchecked_mut(c), fr1);
                         if WEIGH_LEFT {
-                            slot_weighted(fl0, fl1, fr0, fr1, send_one, $end, $inf);
+                            slot_weighted(fl0, fl1, fr0, fr1, SEND_ONE, $end, $inf);
                         } else {
-                            slot_fixed(wm, fl0, fl1, fr0, fr1, send_one, g, z, $end, $inf);
+                            slot_fixed(wm, fl0, fl1, fr0, fr1, SEND_ONE, g, z, $end, $inf);
                         }
                     }
                 }};
