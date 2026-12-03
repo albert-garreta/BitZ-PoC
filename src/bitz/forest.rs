@@ -1238,7 +1238,6 @@ impl<'a> Forest<'a> {
         let t = self.t;
         let s = self.s;
         let kk = j - 1;
-        let tables = self.fold_table(ell, kk, challenges);
         let nb = 1usize << (ell + kk);
         debug_assert!(nb <= 4, "the pair buckets need nb ≤ 4");
         let y_bits = t - ell - 1 - j;
@@ -1249,13 +1248,17 @@ impl<'a> Forest<'a> {
         // two terms ([`Forest::bit_row_pair`]).
         let paired = nb == 1 && rows >= 2;
         let tasks = if paired { rows / 2 } else { rows };
+        // Before any fold each position's table is read by one row alone,
+        // which then builds its four itself ([`Forest::bit_row`]): no pass
+        // writing them all first.
+        let tables = (kk > 0 || paired).then(|| self.fold_table(ell, kk, challenges));
         let rows_nib = self.nibbles();
         let selectors = rows_nib.map(|_| BitSelectors::new(ell, j, paired));
         let nib = rows_nib.zip(selectors.as_ref());
         let task = |i: usize, buckets: &mut Buckets| {
             if paired {
                 self.bit_row_pair(
-                    &tables,
+                    tables.as_ref().expect("the paired rows read the tables"),
                     ell,
                     kk,
                     2 * i,
@@ -1268,7 +1271,16 @@ impl<'a> Forest<'a> {
                 )
             } else {
                 let (end, inf) = self.bit_row(
-                    &tables, ell, kk, nb, i, y_bits, &eq_t, send_one, buckets, nib,
+                    tables.as_ref(),
+                    ell,
+                    kk,
+                    nb,
+                    i,
+                    y_bits,
+                    &eq_t,
+                    send_one,
+                    buckets,
+                    nib,
                 );
                 let w = eq_y[i];
                 (end * w, inf * w)
@@ -1386,11 +1398,12 @@ impl<'a> Forest<'a> {
     }
 
     /// One row of [`Forest::bit_round`]: bucket the row's columns, then
-    /// contract with the four corner tables.
+    /// contract with the four corner tables, read from `tables` or, before
+    /// any fold (`None`), built here ([`Forest::leaf_products`]).
     #[allow(clippy::too_many_arguments)]
     fn bit_row(
         &self,
-        tables: &Tables,
+        tables: Option<&Tables>,
         ell: usize,
         kk: usize,
         nb: usize,
@@ -1481,8 +1494,17 @@ impl<'a> Forest<'a> {
             }
         }
         let q = |corner: usize| (corner_p(corner) << low_bits) | corner_y(corner);
-        let (t_e_lo, t_e_hi) = (tables.at(q(0)), tables.at(q(1)));
-        let (t_o_lo, t_o_hi) = (tables.at(q(2)), tables.at(q(3)));
+        let mut built = [[Gf::zero(); 16]; 4];
+        let [t_e_lo, t_e_hi, t_o_lo, t_o_hi]: [&[Gf]; 4] = match tables {
+            Some(tables) => std::array::from_fn(|corner| tables.at(q(corner))),
+            None => {
+                debug_assert_eq!(kk, 0);
+                for (corner, table) in built.iter_mut().enumerate() {
+                    self.leaf_products(ell, q(corner), &mut table[..entries]);
+                }
+                std::array::from_fn(|corner| &built[corner][..entries])
+            }
+        };
         let ll = kernels::contract(t_e_lo, t_o_lo, &bk.ll[..pairs]);
         let hh = kernels::contract(t_e_hi, t_o_hi, &bk.hh[..pairs]);
         let end = if send_one { hh } else { ll };
@@ -1493,6 +1515,22 @@ impl<'a> Forest<'a> {
             + kernels::contract(t_e_lo, t_o_hi, &bk.lh[..pairs])
             + ll;
         (end, inf)
+    }
+
+    /// Position `q`'s table of level `ell` before any fold, as
+    /// [`Forest::fold_table`] has it, into `out` (`2^{2^ell}` entries): entry
+    /// `sub` is `Π_{u ∈ sub} A(q + u·2^{t−ell})`.
+    #[inline]
+    fn leaf_products(&self, ell: usize, q: usize, out: &mut [Gf]) {
+        debug_assert_eq!(out.len(), 1usize << (1usize << ell));
+        out[0] = Gf::one();
+        for u in 0..(1usize << ell) {
+            let a = self.images[q | (u << (self.t - ell))];
+            let lim = 1usize << u;
+            for sub in 0..lim {
+                out[sub | lim] = out[sub] * a;
+            }
+        }
     }
 }
 
@@ -1523,11 +1561,10 @@ impl Buckets {
 
     fn reset(&mut self, nb: usize) {
         if nb == 4 {
-            // Width 4 uses the pair histograms in full: four fills of a
-            // constant size with the zero constant, which compile to block
-            // clears (16 KB in all) where the prefix fills below are a
-            // store loop per entry. Every row of the levels' last bit
-            // round comes through here.
+            // Width 4 uses the pair histograms in full, and they lie side
+            // by side: four fills of a constant size with the zero
+            // constant, which compile to one 16 KB block clear. Every row
+            // of the levels' last bit round comes through here.
             self.ll = [Gf::ZERO; 256];
             self.lh = [Gf::ZERO; 256];
             self.hl = [Gf::ZERO; 256];
@@ -2243,6 +2280,62 @@ mod tests {
         *state ^= *state >> 7;
         *state ^= *state << 17;
         Gf::new(*state, state.rotate_left(29))
+    }
+
+    /// A row of a bit round before any fold builds its four corner tables
+    /// itself; the sums are the ones the tables of the pass give, on both
+    /// index paths, for every row and either endpoint (the buckets reused
+    /// from row to row).
+    #[test]
+    fn built_corner_tables_match_the_fold_tables() {
+        for (t, s) in [(4usize, 0usize), (4, 6), (5, 6), (6, 3), (7, 7), (9, 8)] {
+            let (packed, images) = random_grid(t, s, (t * 613 + s) as u64);
+            let mut state = 0x0B17_0C0A ^ (t * 17 + s) as u64;
+            for nibble in [false, true] {
+                let mode = PatternMode {
+                    nibble,
+                    nibble_from: 0,
+                };
+                let forest = Forest::new(t, s, &packed, &images).with_patterns(mode);
+                for ell in 1..=2usize {
+                    let (j, kk) = (1usize, 0usize);
+                    let nb = 1usize << ell;
+                    let y_bits = t - ell - 1 - j;
+                    let external: Vec<Gf> = (0..t - ell - 1 + s)
+                        .map(|_| random_gf(&mut state))
+                        .collect();
+                    let eq_t = transposed_eq(&eq_table(&external[..s]));
+                    let tables = forest.fold_table(ell, kk, &[]);
+                    let rows_nib = forest.nibbles();
+                    let selectors = rows_nib.map(|_| BitSelectors::new(ell, j, false));
+                    let nib = rows_nib.zip(selectors.as_ref());
+                    let mut bk = Buckets::new();
+                    for y in 0..1usize << y_bits {
+                        for send_one in [false, true] {
+                            let want = forest.bit_row(
+                                Some(&tables),
+                                ell,
+                                kk,
+                                nb,
+                                y,
+                                y_bits,
+                                &eq_t,
+                                send_one,
+                                &mut bk,
+                                nib,
+                            );
+                            let got = forest.bit_row(
+                                None, ell, kk, nb, y, y_bits, &eq_t, send_one, &mut bk, nib,
+                            );
+                            assert_eq!(
+                                got, want,
+                                "t={t} s={s} nibble={nibble} ell={ell} y={y} send_one={send_one}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Every bit round's two sums of levels 0 and 1 — either endpoint, any
