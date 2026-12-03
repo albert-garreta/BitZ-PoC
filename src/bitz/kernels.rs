@@ -3,12 +3,13 @@
 //! first two dense rounds that read their entries through the per-position
 //! value tables instead of a materialised layer.
 //!
-//! NEON kernels on aarch64 (register-resident 256-bit accumulators, the
+//! NEON kernels on aarch64 (register-resident unreduced accumulators, the
 //! pass-fixed fold multiplier preprocessed, two independent chains per
-//! loop), generic field arithmetic elsewhere. Both compute the same field
-//! elements: only exact operations are reordered — the unreduced carryless
-//! products are XOR-combined and reduced once per accumulator, and
-//! reduction is `F₂`-linear — so every transcript byte is unchanged.
+//! loop where the registers allow), generic field arithmetic elsewhere.
+//! Both compute the same field elements: only exact operations are
+//! reordered — the unreduced carryless products are XOR-combined and
+//! reduced once per accumulator, and reduction is `F₂`-linear — so every
+//! transcript byte is unchanged.
 
 #[cfg(test)]
 use std::mem::MaybeUninit;
@@ -111,6 +112,46 @@ pub(crate) fn round_sums(
     total(partials)
 }
 
+/// [`round_sums`] that also leaves the left half multiplied by the column
+/// weights: `lo_l[i]` and `hi_l[i]` become `eq_c[c]·lo_l[i]` and
+/// `eq_c[c]·hi_l[i]`, `c` the column of entry `i`, so that the rounds after
+/// it take a weighted left half ([`Left::Weighted`]). A slot forms
+/// `eq_c[c]·l_end` and `eq_c[c]·(l_hi − l_lo)` anyway, and the other
+/// weighted value is their sum, so the stores are the only extra work.
+pub(crate) fn round_sums_weigh(
+    lo_l: &mut [Gf],
+    hi_l: &mut [Gf],
+    lo_r: &[Gf],
+    hi_r: &[Gf],
+    w: Weights<'_>,
+    send_one: bool,
+) -> (Gf, Gf) {
+    let h = w.width() * w.rows();
+    assert_eq!(lo_l.len(), h);
+    assert_eq!(hi_l.len(), h);
+    assert_eq!(lo_r.len(), h);
+    assert_eq!(hi_r.len(), h);
+    let task = w.task_len();
+    let partials: Vec<(Gf, Gf)> = crate::cfg_chunks_mut!(lo_l, task)
+        .zip(crate::cfg_chunks_mut!(hi_l, task))
+        .zip(crate::cfg_chunks!(lo_r, task))
+        .zip(crate::cfg_chunks!(hi_r, task))
+        .enumerate()
+        .map(|(i, (((a0, a1), b0), b1))| {
+            let (y, c0) = w.task_pos(i);
+            let ec = &w.eq_c[c0..c0 + a0.len()];
+            let (e, f) = if send_one {
+                weigh_sums_task::<true>(a0, a1, b0, b1, ec)
+            } else {
+                weigh_sums_task::<false>(a0, a1, b0, b1, ec)
+            };
+            let wy = w.eq_y[y];
+            (e * wy, f * wy)
+        })
+        .collect();
+    total(partials)
+}
+
 /// What the left half of a fused round holds. A slot's weight is its
 /// column's `eq_c[c]` (the row's `eq_y[y]` multiplies the task's sums), and
 /// that factor commutes with the folds along the rows, so a left half
@@ -198,7 +239,7 @@ use self::generic as backend;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use self::neon as backend;
 
-use backend::{fused_task, round_sums_task};
+use backend::{fused_task, round_sums_task, weigh_sums_task};
 
 /// The running Gruen sums of one row task — unreduced accumulators.
 pub(crate) use backend::Sums;
@@ -374,6 +415,23 @@ pub(crate) mod generic {
         let mut sums = Sums::zero();
         for c in 0..w.len() {
             sums.slot(w[c], lo_l[c], hi_l[c], lo_r[c], hi_r[c], SEND_ONE);
+        }
+        sums.finish()
+    }
+
+    pub(crate) fn weigh_sums_task<const SEND_ONE: bool>(
+        lo_l: &mut [Gf],
+        hi_l: &mut [Gf],
+        lo_r: &[Gf],
+        hi_r: &[Gf],
+        w: &[Gf],
+    ) -> (Gf, Gf) {
+        let mut sums = Sums::zero();
+        for c in 0..w.len() {
+            let (l0, l1) = (w[c] * lo_l[c], w[c] * hi_l[c]);
+            lo_l[c] = l0;
+            hi_l[c] = l1;
+            sums.slot_weighted(l0, l1, lo_r[c], hi_r[c], SEND_ONE);
         }
         sums.finish()
     }
@@ -984,9 +1042,9 @@ pub(crate) mod neon {
         }
     }
 
-    // The two kernels below keep a single set of accumulators: with three
-    // limbs each, two alternating sets measured slower (they crowd the
-    // vector registers that the column's values need).
+    // The kernels below keep a single set of accumulators: with three limbs
+    // each, two alternating sets measured slower (they crowd the vector
+    // registers that the column's values need).
 
     pub(crate) fn round_sums_task<const SEND_ONE: bool>(
         lo_l: &[Gf],
@@ -1017,6 +1075,57 @@ pub(crate) mod neon {
                         &mut end,
                         &mut inf,
                     );
+                }};
+            }
+            let mut c = 0usize;
+            while c + 2 <= n {
+                column!(c);
+                column!(c + 1);
+                c += 2;
+            }
+            if c < n {
+                column!(c);
+            }
+            (to_elt3(end), to_elt3(inf))
+        }
+    }
+
+    pub(crate) fn weigh_sums_task<const SEND_ONE: bool>(
+        lo_l: &mut [Gf],
+        hi_l: &mut [Gf],
+        lo_r: &[Gf],
+        hi_r: &[Gf],
+        w: &[Gf],
+    ) -> (Gf, Gf) {
+        let n = w.len();
+        assert!(lo_l.len() >= n && hi_l.len() >= n && lo_r.len() >= n && hi_r.len() >= n);
+        // SAFETY: as `neon::pmull_lo`; every index is below `n`, which
+        // the assertion bounds by each slice's length, and a column's two
+        // left entries are loaded before they are overwritten.
+        unsafe {
+            let g = vdupq_n_u64(0x87);
+            let z = vdupq_n_u64(0);
+            let (mut end, mut inf) = (acc3_zero(), acc3_zero());
+            macro_rules! column {
+                ($c:expr) => {{
+                    let c = $c;
+                    let l0 = ld(lo_l.get_unchecked(c));
+                    let l1 = ld(hi_l.get_unchecked(c));
+                    let r0 = ld(lo_r.get_unchecked(c));
+                    let r1 = ld(hi_r.get_unchecked(c));
+                    let wc = ld(w.get_unchecked(c));
+                    let ws = swap(wc);
+                    let (le, re) = if SEND_ONE { (l1, r1) } else { (l0, r0) };
+                    let wle = mul_red_swapped(le, wc, ws, g, z);
+                    let wdl = mul_red_swapped(veorq_u64(l1, l0), wc, ws, g, z);
+                    // `w·l_end + w·(l1 − l0)` is the other end's `w·l`.
+                    let wl_other = veorq_u64(wle, wdl);
+                    let (wl0, wl1) = if SEND_ONE { (wl_other, wle) } else { (wle, wl_other) };
+                    st(lo_l.get_unchecked_mut(c), wl0);
+                    st(hi_l.get_unchecked_mut(c), wl1);
+                    let dr = veorq_u64(r1, r0);
+                    acc3_mul(&mut end, wle, re, swap(re));
+                    acc3_mul(&mut inf, wdl, dr, swap(dr));
                 }};
             }
             let mut c = 0usize;
@@ -1822,6 +1931,54 @@ mod tests {
                     send_one,
                 );
                 assert_eq!(region, want, "region n {n} send_one {send_one}");
+            }
+        }
+    }
+
+    /// The first round that weighs the left half gives the plain round's
+    /// sums and leaves `eq_c[c]·l` in the left half, task by task and over
+    /// a region of several rows.
+    #[test]
+    fn weighing_round_sums_match_the_plain_ones() {
+        for n in [1usize, 2, 3, 7, 64, 65, 200] {
+            let lo_l = elements(n, 200);
+            let hi_l = elements(n, 201);
+            let lo_r = elements(n, 202);
+            let hi_r = elements(n, 203);
+            let w = elements(n, 204);
+            let weigh = |v: &[Gf]| -> Vec<Gf> { v.iter().zip(w.iter().cycle()).map(|(&x, &wc)| wc * x).collect() };
+            for send_one in [false, true] {
+                let plain = if send_one {
+                    generic::round_sums_task::<true>(&lo_l, &hi_l, &lo_r, &hi_r, &w)
+                } else {
+                    generic::round_sums_task::<false>(&lo_l, &hi_l, &lo_r, &hi_r, &w)
+                };
+                for portable in [false, true] {
+                    let (mut a0, mut a1) = (lo_l.clone(), hi_l.clone());
+                    let (b0, b1) = (&lo_r[..], &hi_r[..]);
+                    let sums = match (portable, send_one) {
+                        (false, false) => weigh_sums_task::<false>(&mut a0, &mut a1, b0, b1, &w),
+                        (false, true) => weigh_sums_task::<true>(&mut a0, &mut a1, b0, b1, &w),
+                        (true, false) => generic::weigh_sums_task::<false>(&mut a0, &mut a1, b0, b1, &w),
+                        (true, true) => generic::weigh_sums_task::<true>(&mut a0, &mut a1, b0, b1, &w),
+                    };
+                    let label = format!("n {n} send_one {send_one} portable {portable}");
+                    assert_eq!(sums, plain, "{label}");
+                    assert_eq!((a0, a1), (weigh(&lo_l), weigh(&hi_l)), "stores {label}");
+                }
+                // Three rows of `n` columns.
+                let rows = elements(3, 205);
+                let tall = |seed: u64| elements(3 * n, seed);
+                let (lo_l, hi_l, lo_r, hi_r) = (tall(206), tall(207), tall(208), tall(209));
+                let weights = Weights {
+                    eq_c: &w,
+                    eq_y: &rows,
+                };
+                let want = round_sums(&lo_l, &hi_l, &lo_r, &hi_r, weights, send_one);
+                let (mut a0, mut a1) = (lo_l.clone(), hi_l.clone());
+                let got = round_sums_weigh(&mut a0, &mut a1, &lo_r, &hi_r, weights, send_one);
+                assert_eq!(got, want, "region n {n} send_one {send_one}");
+                assert_eq!((a0, a1), (weigh(&lo_l), weigh(&hi_l)), "region stores n {n}");
             }
         }
     }

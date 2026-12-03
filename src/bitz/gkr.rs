@@ -32,9 +32,12 @@ pub(crate) type Point = VecDeque<Gf>;
 pub(crate) enum Weighing {
     /// Every slot multiplies by its column weight.
     Off,
-    /// The first fused in-tree round multiplies the left half by `eq_c`,
-    /// in place of its slots' own multiplies, and the in-tree rounds after
-    /// it skip them — on layers [`weighable`] by their point.
+    /// The first fused in-tree round for which weighing pays
+    /// ([`weighing_pays`]) multiplies the left half by `eq_c`, in place of
+    /// its slots' own multiplies (on few threads the layer's first round
+    /// already does, as it forms them, when weighing pays from it), and the
+    /// in-tree rounds after it skip them — on layers [`weighable`] by their
+    /// point.
     On,
     /// The left half arrives multiplied by `eq_c` already.
     Carried,
@@ -76,7 +79,7 @@ fn batch_inverse(xs: &[Gf]) -> Vec<Gf> {
 /// in a chain), counted in multiplies of a pass.
 const UNWEIGH_INVERSION: usize = 256;
 
-/// Whether a fused in-tree round of `slots` slots should start to carry the
+/// Whether an in-tree round of `slots` slots should start to carry the
 /// `columns` column weights in its left half: the in-tree rounds after it
 /// have `slots − columns` slots between them, each two multiplies cheaper
 /// on a weighted half, and the weights come out again at the first column
@@ -84,6 +87,28 @@ const UNWEIGH_INVERSION: usize = 256;
 /// not a measured threshold; either answer gives the same proof.
 fn weighing_pays(slots: usize, columns: usize) -> bool {
     2 * slots.saturating_sub(columns) > columns + UNWEIGH_INVERSION
+}
+
+/// The most threads at which a layer's first round, which has no fold
+/// pending, stores its left half weighted ([`kernels::round_sums_weigh`])
+/// instead of leaving that to the fused round after it: the stores write
+/// back the left half that the round only reads, and the round after it
+/// saves two multiplies per slot. The rounds of levels 4 and up at
+/// `n = 24..28` took 8-12 % less at 1 and 2 threads and 2-8 % less at 4;
+/// at 6 threads the large levels gained or lost from run to run, and on
+/// all 18 cores, where they are memory-bound, they lost 6 %. Measured on an
+/// Apple M5 Pro (6 performance and 12 slower cores); a wrong value costs
+/// speed only.
+const WEIGH_FIRST_ROUND_MAX_THREADS: usize = 4;
+
+/// Whether the first round of a layer should weigh its left half, by the
+/// width of the pool it runs in.
+fn weigh_first_round() -> bool {
+    #[cfg(feature = "parallel")]
+    let threads = rayon::current_num_threads();
+    #[cfg(not(feature = "parallel"))]
+    let threads = 1;
+    threads <= WEIGH_FIRST_ROUND_MAX_THREADS
 }
 
 /// The batched product tree: leaves at the bottom, `groups` roots at the
@@ -320,9 +345,14 @@ pub(crate) fn prove_dense_rounds(
             None => {
                 debug_assert!(!weighted, "a weighted left half always has a fold pending");
                 debug_assert_eq!(mle_l.len(), 2 * h);
-                let (lo_l, hi_l) = mle_l.split_at(h);
+                let (lo_l, hi_l) = mle_l.split_at_mut(h);
                 let (lo_r, hi_r) = mle_r.split_at(h);
-                kernels::round_sums(lo_l, hi_l, lo_r, hi_r, weights, send_one)
+                if in_tree && may_weigh && weighing_pays(h, eq_c.len()) && weigh_first_round() {
+                    weighted = true;
+                    kernels::round_sums_weigh(lo_l, hi_l, lo_r, hi_r, weights, send_one)
+                } else {
+                    kernels::round_sums(lo_l, hi_l, lo_r, hi_r, weights, send_one)
+                }
             }
         };
         ps.prover_message(&[factor * sum_endpoint, factor * sum_inf]);
@@ -533,6 +563,15 @@ mod tests {
                     run(&l, &r, 0, None, Weighing::On) == want,
                     "plain start {label}"
                 );
+                // On one thread the first round weighs the left half.
+                #[cfg(feature = "parallel")]
+                {
+                    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+                    assert!(
+                        pool.install(|| run(&l, &r, 0, None, Weighing::On)) == want,
+                        "plain start, one thread {label}"
+                    );
+                }
                 // `first` rounds in, the last one's challenge pending:
                 // `2^{total − first + 1}` entries per half, the low `s` index
                 // bits the column. At `first = tree` the first column round
@@ -559,6 +598,173 @@ mod tests {
                             "carried {first} {label}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// [`prove_dense_rounds`] written with the field's operators only: each
+    /// round folds both halves in full and sums over the flat eq table.
+    #[allow(clippy::too_many_arguments)]
+    fn plain_dense_rounds(
+        ps: &mut ProverState,
+        point: &Point,
+        l: &[Gf],
+        r: &[Gf],
+        first: usize,
+        mut pending: Option<Gf>,
+        mut factor: Gf,
+        mut next_point: VecDeque<Gf>,
+    ) -> (Point, Gf) {
+        let external: Vec<Gf> = point.iter().rev().copied().collect();
+        let total = point.len();
+        let (mut l, mut r) = (l.to_vec(), r.to_vec());
+        let fold = |v: &mut Vec<Gf>, rho: Gf| {
+            let half = v.len() / 2;
+            *v = (0..half).map(|i| v[i] + rho * (v[half + i] - v[i])).collect();
+        };
+        for (round, &z) in point.iter().enumerate().skip(first) {
+            if let Some(rho) = pending.take() {
+                fold(&mut l, rho);
+                fold(&mut r, rho);
+            }
+            let h = 1usize << (total - 1 - round);
+            assert_eq!(l.len(), 2 * h);
+            let eq = eq_table(&external[..total - 1 - round]);
+            let (mut end, mut inf) = (Gf::zero(), Gf::zero());
+            for i in 0..h {
+                let (le, re) = if z == Gf::zero() {
+                    (l[h + i], r[h + i])
+                } else {
+                    (l[i], r[i])
+                };
+                end = end + eq[i] * le * re;
+                inf = inf + eq[i] * (l[h + i] - l[i]) * (r[h + i] - r[i]);
+            }
+            ps.prover_message(&[factor * end, factor * inf]);
+            let c: Gf = ps.native_scalar(crate::bitz::grinding::Stage::GkrRound);
+            next_point.push_back(c);
+            pending = Some(c);
+            factor = factor * eq_factor(c, z);
+        }
+        if let Some(rho) = pending {
+            fold(&mut l, rho);
+            fold(&mut r, rho);
+        }
+        ps.prover_message(&[l[0], r[0]]);
+        let c: Gf = ps.native_scalar(crate::bitz::grinding::Stage::GkrClose);
+        next_point.push_front(c);
+        (next_point, l[0] + c * (r[0] - l[0]))
+    }
+
+    /// The dense rounds send what the plain reference sends, with every
+    /// weighing, from a plain start and with a fold pending, with a zero
+    /// among the in-tree coordinates (rounds that send the value at one,
+    /// also while the left half is weighted), and in pools on both sides
+    /// of [`WEIGH_FIRST_ROUND_MAX_THREADS`]. `(2, 9)` and `(2, 13)` are the
+    /// two-in-tree-round layers that weigh from their first round; at
+    /// `s = 13` the last in-tree round runs in tasks of half a row.
+    #[test]
+    fn dense_rounds_match_a_plain_reference() {
+        for (tree, s) in [
+            (2usize, 9usize),
+            (2, 8),
+            (2, 13),
+            (3, 5),
+            (4, 6),
+            (6, 3),
+            (1, 4),
+            (5, 0),
+            (0, 3),
+        ] {
+            let total = tree + s;
+            // The coordinate set to zero: the first round's, the last
+            // in-tree round's.
+            let zeros = if tree > 0 {
+                vec![None, Some(total - 1), Some(s)]
+            } else {
+                vec![None]
+            };
+            for zero in zeros {
+                let mut state = 0x51_7CC1_B727 ^ (tree * 131 + s) as u64;
+                let mut external: Vec<Gf> = (0..total).map(|_| field(&mut state)).collect();
+                if let Some(j) = zero {
+                    external[j] = Gf::zero();
+                }
+                let point: Point = external.iter().rev().copied().collect();
+                let factor = field(&mut state);
+                let l: Vec<Gf> = (0..1usize << total).map(|_| field(&mut state)).collect();
+                let r: Vec<Gf> = (0..1usize << total).map(|_| field(&mut state)).collect();
+                // The dense rounds with `weighing`, or the reference.
+                let prove = |l: &[Gf],
+                             r: &[Gf],
+                             first: usize,
+                             pending: Option<Gf>,
+                             weighing: Option<Weighing>| {
+                    let mut ps = build_kernel_prover(b"dense-reference/v1", b"instance");
+                    let next_point: VecDeque<Gf> = point.iter().take(first).copied().collect();
+                    let (p, claim) = match weighing {
+                        Some(weighing) => {
+                            let (mut l, mut r) = (l.to_vec(), r.to_vec());
+                            prove_dense_rounds(
+                                &mut ps,
+                                point.clone(),
+                                &mut l,
+                                &mut r,
+                                first,
+                                pending,
+                                factor,
+                                next_point,
+                                s,
+                                weighing,
+                            )
+                        }
+                        None => plain_dense_rounds(
+                            &mut ps, &point, l, r, first, pending, factor, next_point,
+                        ),
+                    };
+                    (p, claim, ps.finish().narg_string)
+                };
+                let mut starts: Vec<(usize, Option<Gf>)> = vec![(0, None)];
+                for first in 1..=tree {
+                    starts.push((first, Some(field(&mut state))));
+                }
+                for (first, pending) in starts {
+                    let len = 1usize << (total - first + usize::from(pending.is_some()));
+                    let (l, r) = (&l[..len], &r[..len]);
+                    let want = prove(l, r, first, pending, None);
+                    let carried = pending.is_some() && weighable(&external, s);
+                    let weighted: Option<Vec<Gf>> = carried.then(|| {
+                        let eq_c = eq_table(&external[..s]);
+                        let mask = (1usize << s) - 1;
+                        l.iter().enumerate().map(|(i, &x)| eq_c[i & mask] * x).collect()
+                    });
+                    let check = |threads: usize| {
+                        let label =
+                            format!("({tree}, {s}) zero={zero:?} first={first} threads={threads}");
+                        for weighing in [Weighing::Off, Weighing::On] {
+                            assert!(
+                                prove(l, r, first, pending, Some(weighing)) == want,
+                                "{weighing:?} {label}"
+                            );
+                        }
+                        if let Some(weighted) = &weighted {
+                            assert!(
+                                prove(weighted, r, first, pending, Some(Weighing::Carried)) == want,
+                                "carried {label}"
+                            );
+                        }
+                    };
+                    #[cfg(feature = "parallel")]
+                    for threads in [1, 2, WEIGH_FIRST_ROUND_MAX_THREADS + 1] {
+                        let pool = rayon::ThreadPoolBuilder::new()
+                            .num_threads(threads)
+                            .build()
+                            .unwrap();
+                        pool.install(|| check(threads));
+                    }
+                    #[cfg(not(feature = "parallel"))]
+                    check(1);
                 }
             }
         }
