@@ -43,6 +43,7 @@ use super::eq_factor;
 use super::gkr::{Point, Weighing, eq_table, prove_dense_rounds, prove_layer_tensor, weighable};
 use super::kernels;
 use super::transcript::ProverState;
+use crate::utils::parallel::{wide_from, wide_if};
 use crate::{cfg_chunks_mut, cfg_into_iter};
 use field::Gf128 as Gf;
 
@@ -273,7 +274,10 @@ impl<'a> Forest<'a> {
             let started = std::time::Instant::now();
             arena = Vec::with_capacity(1usize << (t - MATERIALISED_LEVEL - 1 + self.s));
             let fused = (t - MATERIALISED_LEVEL - 2).min(FUSED_UPPER_LEVELS);
-            self.upper_levels_into(&tables, &mut arena, fused);
+            let build_wide = t + self.s >= wide_from::PASS_BITS;
+            wide_if(build_wide, || {
+                self.upper_levels_into(&tables, &mut arena, fused)
+            });
             super::trace(
                 &format!("    levels {}..{} build", MATERIALISED_LEVEL + 2, t - 1),
                 started,
@@ -296,74 +300,109 @@ impl<'a> Forest<'a> {
         // Each table-driven level's tables have `2^{t+5}` entries; the buffer
         // goes from level 3 down to level 0 instead of a fresh one per level.
         let mut spare_tables: Vec<Gf> = Vec::new();
+        let bits = t + self.s;
         for ell in (0..t).rev() {
             let started = std::time::Instant::now();
-            (point, claim) = if let Some(mut wnext) = levels[ell].take() {
-                let mid = wnext.len() / 2;
-                let (l, r) = wnext.split_at_mut(mid);
-                prove_layer_tensor(
-                    ps,
-                    point,
-                    l,
-                    r,
-                    0,
-                    Gf::one(),
-                    VecDeque::new(),
-                    self.s,
-                    self.weighing,
-                )
-            } else if ell >= MATERIALISED_LEVEL + 2 {
-                let region = &mut arena[self.upper_region(ell)];
-                let mid = region.len() / 2;
-                let (l, r) = region.split_at_mut(mid);
-                prove_layer_tensor(
-                    ps,
-                    point,
-                    l,
-                    r,
-                    0,
-                    Gf::one(),
-                    VecDeque::new(),
-                    self.s,
-                    self.weighing,
-                )
-            } else if ell == MATERIALISED_LEVEL + 1 {
-                // Level 4 rebuilt in place of the proved upper levels. (Its
-                // first round fused into the rebuild was measured slower:
-                // the rebuild is compute-bound, so the round's slots no
-                // longer hide behind a memory stream.)
-                let rebuilt = std::time::Instant::now();
-                arena.clear();
-                self.product_level_into(tables3.as_ref().expect("jit"), &mut arena);
-                super::trace("    L4 rebuild", rebuilt);
-                let mid = arena.len() / 2;
-                let (l, r) = arena.split_at_mut(mid);
-                prove_layer_tensor(
-                    ps,
-                    point,
-                    l,
-                    r,
-                    0,
-                    Gf::one(),
-                    VecDeque::new(),
-                    self.s,
-                    self.weighing,
-                )
-            } else if self.jit() {
-                let tables = if ell == MATERIALISED_LEVEL {
-                    tables3.take()
-                } else {
-                    None
-                };
-                self.prove_jit_level(ps, ell, point, tables, &mut spare_tables, &mut arena)
+            // Large levels run on every core, the others on the performance
+            // cores (a table-driven level reads all `2^{t+s}` bits, a dense
+            // one has `2^{t+s−ell}` entries).
+            let level_wide = if ell <= MATERIALISED_LEVEL && self.jit() {
+                bits >= wide_from::TABLE_LEVEL_BITS
             } else {
-                self.prove_bit_level(ps, ell, point)
+                bits - ell >= wide_from::DENSE_LEVEL_ENTRIES
             };
+            (point, claim) = wide_if(level_wide, || {
+                self.prove_level(
+                    ps,
+                    ell,
+                    point,
+                    &mut levels,
+                    &mut arena,
+                    &mut tables3,
+                    &mut spare_tables,
+                )
+            });
             super::trace(&format!("  level {ell}"), started);
         }
         let mut point = Vec::from(point);
         point.reverse();
         (point, claim)
+    }
+
+    /// One level of [`Forest::prove`]: from the claim at `point` on level
+    /// `ell + 1` to the point and the claim on level `ell`.
+    #[allow(clippy::too_many_arguments)]
+    fn prove_level(
+        &self,
+        ps: &mut ProverState,
+        ell: usize,
+        point: Point,
+        levels: &mut [Option<Vec<Gf>>],
+        arena: &mut Vec<Gf>,
+        tables3: &mut Option<Tables>,
+        spare_tables: &mut Vec<Gf>,
+    ) -> (Point, Gf) {
+        if let Some(mut wnext) = levels[ell].take() {
+            let mid = wnext.len() / 2;
+            let (l, r) = wnext.split_at_mut(mid);
+            prove_layer_tensor(
+                ps,
+                point,
+                l,
+                r,
+                0,
+                Gf::one(),
+                VecDeque::new(),
+                self.s,
+                self.weighing,
+            )
+        } else if ell >= MATERIALISED_LEVEL + 2 {
+            let region = &mut arena[self.upper_region(ell)];
+            let mid = region.len() / 2;
+            let (l, r) = region.split_at_mut(mid);
+            prove_layer_tensor(
+                ps,
+                point,
+                l,
+                r,
+                0,
+                Gf::one(),
+                VecDeque::new(),
+                self.s,
+                self.weighing,
+            )
+        } else if ell == MATERIALISED_LEVEL + 1 {
+            // Level 4 rebuilt in place of the proved upper levels. (Its
+            // first round fused into the rebuild was measured slower:
+            // the rebuild is compute-bound, so the round's slots no
+            // longer hide behind a memory stream.)
+            let rebuilt = std::time::Instant::now();
+            arena.clear();
+            self.product_level_into(tables3.as_ref().expect("jit"), arena);
+            super::trace("    L4 rebuild", rebuilt);
+            let mid = arena.len() / 2;
+            let (l, r) = arena.split_at_mut(mid);
+            prove_layer_tensor(
+                ps,
+                point,
+                l,
+                r,
+                0,
+                Gf::one(),
+                VecDeque::new(),
+                self.s,
+                self.weighing,
+            )
+        } else if self.jit() {
+            let tables = if ell == MATERIALISED_LEVEL {
+                tables3.take()
+            } else {
+                None
+            };
+            self.prove_jit_level(ps, ell, point, tables, spare_tables, arena)
+        } else {
+            self.prove_bit_level(ps, ell, point)
+        }
     }
 
     /// Where level `ell ≥ 5` lives in the arena while the upper levels are

@@ -8,6 +8,7 @@ use crate::piop::spartan::grinding::{
 };
 use crate::poly::univariate::binary_gf128::Gf128 as Gf;
 use crate::transcript::traits::Transcript;
+use crate::utils::parallel::{wide_from, wide_if};
 use crate::utils::{cfg_chunks_mut, cfg_into_iter};
 use anyhow::Context;
 use flock_core::challenger::Challenger;
@@ -203,15 +204,28 @@ pub(crate) fn commit_rs_flock_from_rows(
     log_batch: usize,
     merkle_hash: HashKind,
 ) -> FlockCommitHint {
-    crate::utils::parallel::in_pool(|| {
-        commit_rs_flock_from_rows_in_pool(
+    let bits = p.row_vars + p.col_vars;
+    if bits < wide_from::COMMIT_POOL_BITS {
+        return commit_rs_flock_from_rows_in_pool(
             p,
             rows,
             packed_cols,
             log_inv_rate,
             log_batch,
             merkle_hash,
-        )
+        );
+    }
+    crate::utils::parallel::in_pool(|| {
+        wide_if(bits >= wide_from::COMMIT_BITS, || {
+            commit_rs_flock_from_rows_in_pool(
+                p,
+                rows,
+                packed_cols,
+                log_inv_rate,
+                log_batch,
+                merkle_hash,
+            )
+        })
     })
 }
 

@@ -144,7 +144,7 @@ pub(crate) fn alloc_uninit_f128_vec(n: usize) -> Vec<crate::field::Gf128> {
 /// Cached [`perf_core_count`]. The uncached version may spawn `sysctl`; this
 /// memoizes it so hot paths can cheaply ask "is the current rayon pool the
 /// homogeneous P-core pool?" (i.e. `current_num_threads() <= this`).
-pub(crate) fn perf_core_count_cached() -> usize {
+pub fn perf_core_count_cached() -> usize {
     use std::sync::OnceLock;
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(perf_core_count)

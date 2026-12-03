@@ -5,6 +5,7 @@
 mod atomic;
 use atomic::AtomicChallenger;
 use crate::ligerito_flock::grinding_plan::GrindingPlan;
+use crate::utils::parallel::{wide_from, wide_if};
 use std::sync::Arc;
 use core::mem::size_of;
 
@@ -446,11 +447,13 @@ impl Pcs {
     ) -> Result<(), ProveError> {
         let started_rs = std::time::Instant::now();
         let packed = hint.packed_message();
-        let (prefix_tensor, suffix_tensor) = build_eq_split(ring_switch.point, LOG_PACKING);
+        let ring_wide = self.params.m >= wide_from::RING_SWITCH_BITS;
+        let (prefix_tensor, suffix_tensor) =
+            wide_if(ring_wide, || build_eq_split(ring_switch.point, LOG_PACKING));
         if suffix_tensor.len() != packed.len() {
             return Err(ProveError::PackedWitnessLengthMismatch);
         }
-        let claims = fold_1b_rows_naive(packed, &suffix_tensor);
+        let claims = wide_if(ring_wide, || fold_1b_rows_naive(packed, &suffix_tensor));
         let claims: [Gf; CLAIM_COUNT] = claims
             .try_into()
             .map_err(|_: Vec<Gf>| ProveError::Internal)?;
@@ -467,7 +470,9 @@ impl Pcs {
         // reduce_dense
         let batching_weights = build_eq(&batching_point);
         let mut packed_target = batch_claims(&claims, &batching_weights);
-        let mut packed_basis = fold_b128_elems(&suffix_tensor, &batching_weights);
+        let mut packed_basis = wide_if(ring_wide, || {
+            fold_b128_elems(&suffix_tensor, &batching_weights)
+        });
         debug_assert_eq!(packed_basis.len(), suffix_tensor.len());
 
         // The caller's Round-0 claim joins the batch: `η_ood·eq(·, point)`
@@ -478,7 +483,9 @@ impl Pcs {
             }
             bind_ood_claim(transcript, point, y);
             let eta = transcript.native_scalar(Stage::OodBatch);
-            add_ood_basis(&mut packed_basis, packed, point, eta, None);
+            wide_if(ring_wide, || {
+                add_ood_basis(&mut packed_basis, packed, point, eta, None)
+            });
             packed_target = packed_target + eta * y;
         }
 

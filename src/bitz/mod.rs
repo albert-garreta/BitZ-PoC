@@ -39,6 +39,7 @@ pub mod transcript;
 pub mod virt;
 
 use crate::ligerito_flock::FlockCommitHint;
+use crate::utils::parallel::{wide_from, wide_if};
 use field::Gf128 as Gf;
 
 pub use params::{BitZParams, LinearClaim, ParamsError, Root, Shape, ShapeError, SumClaimGf};
@@ -179,7 +180,10 @@ impl BitZProver {
         let started = std::time::Instant::now();
         let nibble = {
             let started = std::time::Instant::now();
-            let nibble = forest::nibble_rows_for(shape.log_rows(), shape.log_columns(), hint.packed_cols());
+            let nibble_wide = shape.log_rows() + shape.log_columns() >= wide_from::PASS_BITS;
+            let nibble = wide_if(nibble_wide, || {
+                forest::nibble_rows_for(shape.log_rows(), shape.log_columns(), hint.packed_cols())
+            });
             if nibble.is_some() {
                 trace("  nibble rows", started);
             }

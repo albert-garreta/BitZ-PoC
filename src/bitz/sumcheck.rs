@@ -13,6 +13,7 @@ use super::pcs::{ProveError, VerifyError};
 use super::transcript::{ProverState, VerifierState};
 use crate::cfg_into_iter;
 use crate::ligerito::{xi_combined_rows, xi_combined_rows_packed};
+use crate::utils::parallel::{wide_from, wide_if};
 
 use crate::pcs::IntegerMatrixLayout;
 use crate::poly::utils::build_eq_x_r_vec;
@@ -165,11 +166,14 @@ pub(crate) fn prove(
 
     // Rows: the column-combined table against the row weights.
     let started = std::time::Instant::now();
-    let mut combined = if packed_cols.is_empty() {
-        xi_combined_rows(&layout, rows_bits, w2)
-    } else {
-        xi_combined_rows_packed(&layout, packed_cols, w2)
-    };
+    let passes_wide = layout.row_vars + layout.col_vars >= wide_from::PASS_BITS;
+    let mut combined = wide_if(passes_wide, || {
+        if packed_cols.is_empty() {
+            xi_combined_rows(&layout, rows_bits, w2)
+        } else {
+            xi_combined_rows_packed(&layout, packed_cols, w2)
+        }
+    });
     super::trace("    sc combine cols", started);
     let started = std::time::Instant::now();
     let mut rows = w1.to_vec();
@@ -191,7 +195,7 @@ pub(crate) fn prove(
 
     // Columns: the row-folded table against `w1(r_b)·column_weights`.
     let started = std::time::Instant::now();
-    let folded = fold_rows_point(rows_bits, &point);
+    let folded = wide_if(passes_wide, || fold_rows_point(rows_bits, &point));
     super::trace("    sc fold rows", started);
     let row_scalar = rows[0];
     let columns = w2.iter().map(|&w| row_scalar * w).collect();

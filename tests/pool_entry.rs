@@ -7,7 +7,7 @@
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use bitz::utils::parallel::in_pool;
+use bitz::utils::parallel::{in_pool, wide};
 
 fn on_a_worker() -> bool {
     rayon::current_thread_index().is_some()
@@ -15,10 +15,14 @@ fn on_a_worker() -> bool {
 
 #[test]
 fn a_lone_caller_moves_into_the_pool_and_overlapping_callers_stay() {
-    // Alone: on a worker; an entry point called from there stays.
+    // Alone: on a worker; an entry point called from there stays, and so
+    // does the caller of `wide` that is not on the narrow pool (inside, it
+    // either hops to the wide pool's worker or stays on this one).
     assert!(!on_a_worker());
     assert!(in_pool(on_a_worker));
     assert!(in_pool(|| in_pool(on_a_worker)));
+    assert!(in_pool(|| wide(on_a_worker)));
+    assert!(!wide(on_a_worker));
     assert!(!on_a_worker());
 
     // A second caller while the first is inside stays on its thread; the

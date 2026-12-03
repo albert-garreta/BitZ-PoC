@@ -190,21 +190,48 @@ fn pool_of(threads: usize, name: &'static str) -> Option<&'static rayon::ThreadP
         .map(|pool| &*Box::leak(Box::new(pool)))
 }
 
-/// The pool a lone caller's task runs in: as wide as rayon's global pool,
-/// whose thread count is the one the application chose for this library
-/// (`RAYON_NUM_THREADS`, a global pool it built itself, or the machine's
-/// cores). Not the global pool itself: its workers have the stacks the
-/// application gave them, 2 MB by default, and the task would sit on one of
+/// The pools a lone caller's work runs in. Their widths come from rayon's
+/// global pool, whose thread count is the one the application chose for
+/// this library (`RAYON_NUM_THREADS`, a global pool it built itself, or the
+/// machine's cores), so they are never wider than it. (flock's largest
+/// Merkle trees and transforms still hop to its all-core pool, which reads
+/// `RAYON_NUM_THREADS` only, as they did from the global pool.) They are
+/// not the global pool itself: its workers have the stacks the application
+/// gave them, 2 MB by default, and the caller's task would sit on one of
 /// them below the kernels' frames.
-///
-/// To be called from a thread outside every pool: there
-/// `rayon::current_num_threads` is the global pool's, and it builds that
-/// pool as the caller's first parallel region would.
 #[cfg(feature = "parallel")]
-fn pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<&'static rayon::ThreadPool>> =
-        std::sync::OnceLock::new();
-    *POOL.get_or_init(|| pool_of(rayon::current_num_threads(), "bitz"))
+struct Pools {
+    /// For the caller's task: as many threads as the global pool, but no
+    /// more than the machine has performance cores. `None` if they could
+    /// not be started; the caller then stays on its thread.
+    narrow: Option<&'static rayon::ThreadPool>,
+    /// For the task's large blocks ([`wide`]): as many threads as the
+    /// global pool. `None` when `narrow` has them all (a machine of equal
+    /// cores, or a global pool no wider than the performance cores).
+    wide: Option<&'static rayon::ThreadPool>,
+}
+
+#[cfg(feature = "parallel")]
+static POOLS: std::sync::OnceLock<Pools> = std::sync::OnceLock::new();
+
+#[cfg(feature = "parallel")]
+impl Pools {
+    /// To be called from a thread outside every pool: there
+    /// `rayon::current_num_threads` is the global pool's, and it builds that
+    /// pool as the caller's first parallel region would.
+    fn get() -> &'static Self {
+        POOLS.get_or_init(|| {
+            let threads = rayon::current_num_threads();
+            let performance = threads.min(flock_core::perf_core_count_cached());
+            let narrow = pool_of(performance, "bitz-narrow");
+            let wide = if narrow.is_some() && threads > performance {
+                pool_of(threads, "bitz-wide")
+            } else {
+                None
+            };
+            Self { narrow, wide }
+        })
+    }
 }
 
 /// `pool.install(task)` with the caller's tracing context on the pool
@@ -286,25 +313,30 @@ mod callers {
     }
 }
 
-/// Runs `task` on a worker thread of a pool as wide as rayon's global pool
-/// ([`pool`]) and returns its result, when the caller is the only one
-/// proving or verifying. On a pool worker already, with other callers at
-/// work, or without the `parallel` feature, it just calls `task` on the
-/// current thread.
+/// Runs `task` on a worker thread of the narrow pool ([`Pools`]: the
+/// performance cores, or fewer threads if the application's global pool has
+/// fewer) and returns its result, when the caller is the only one proving
+/// or verifying. On a pool worker already, with other callers at work, or
+/// without the `parallel` feature, it just calls `task` on the current
+/// thread.
 ///
-/// A parallel iterator started from a thread outside a pool is injected into
-/// the pool as one job, and the caller sleeps on a mutex and condition
-/// variable until a worker has finished it. A proof runs thousands of short
-/// parallel regions, so a prover called from an application thread pays that
-/// hand-off (two thread wake-ups) once per region. Entering a pool once, at
-/// the top of `commit`, `prove` and `verify`, pays it once per call: every
-/// region below then takes rayon's worker-local path. The values computed and
-/// their order are unchanged.
+/// Two things are gained. A parallel iterator started from a thread outside
+/// a pool is injected into the pool as one job, and the caller sleeps on a
+/// mutex and condition variable until a worker has finished it: a proof runs
+/// thousands of short parallel regions, so a prover called from an
+/// application thread pays that hand-off (two thread wake-ups) once per
+/// region. Entering a pool once, at the top of `commit`, `prove` and
+/// `verify`, pays it once per call. And most of those regions are small:
+/// spread over every core of a machine with two kinds of cores, their tasks
+/// are stolen by the slower cores of another cache cluster, and the region
+/// waits for those. They run on the performance cores; the blocks large
+/// enough to gain from every core say so with [`wide`]. The values computed
+/// and their order are unchanged.
 ///
 /// Only a caller that is alone moves. A worker that waits for a stolen job
 /// runs whatever else is queued, which could be another caller's whole task,
 /// nested on its stack, so the pool takes one task at a time; and a prover in
-/// one pool next to provers on the global pool is slower than all of them on
+/// the pool next to provers on the global pool is slower than all of them on
 /// the global pool (several application threads proving at once keep that
 /// pool busy, which is what a lone prover lacks). So a caller that finds
 /// another one inside stays on its thread, as every caller did before, and
@@ -321,7 +353,7 @@ pub fn in_pool<R: Send>(task: impl FnOnce() -> R + Send) -> R {
             && let Some(stay) = callers::enter()
         {
             if stay.alone
-                && let Some(pool) = pool()
+                && let Some(pool) = Pools::get().narrow
             {
                 return install(pool, task);
             }
@@ -329,4 +361,57 @@ pub fn in_pool<R: Send>(task: impl FnOnce() -> R + Send) -> R {
         }
     }
     task()
+}
+
+/// Runs `task` on every thread the application gave the library: in the
+/// wide pool ([`Pools`]) when the current thread is a worker of the narrow
+/// pool of [`in_pool`] and that pool is the narrower one, on the current
+/// thread otherwise. For the blocks of work whose parallel regions are large
+/// and flat enough to drain around the slower cores; the switch costs two
+/// thread wake-ups.
+#[inline]
+pub fn wide<R: Send>(task: impl FnOnce() -> R + Send) -> R {
+    #[cfg(feature = "parallel")]
+    {
+        if let Some(pools) = POOLS.get()
+            && let (Some(narrow), Some(wide)) = (pools.narrow, pools.wide)
+            && narrow.current_thread_index().is_some()
+        {
+            return install(wide, task);
+        }
+    }
+    task()
+}
+
+/// [`wide`] when `large`, else `task` where it is.
+#[inline]
+pub fn wide_if<R: Send>(large: bool, task: impl FnOnce() -> R + Send) -> R {
+    if large { wide(task) } else { task() }
+}
+
+/// The sizes (as `log2`) from which the prover's blocks run [`wide`]: below
+/// them the six-or-so performance cores are faster than all the cores,
+/// because the block's parallel regions are too short for the slower cores
+/// to help before the fast ones are done. Measured on an Apple M5 Pro (6
+/// performance and 12 slower cores, 18 threads) at `n = 20..28`, each block
+/// narrow against wide; a wrong value costs speed only.
+pub mod wide_from {
+    /// A table-driven forest level (levels 0 to 3), by the committed bits
+    /// `2^{t+s}`: each of them reads every bit.
+    pub const TABLE_LEVEL_BITS: usize = 25;
+    /// A dense forest level (level 4 and up), by its entries `2^{t+s−ℓ}`.
+    pub const DENSE_LEVEL_ENTRIES: usize = 21;
+    /// One pass over the committed bits (the build of the upper levels, the
+    /// nibble rows, the column folds, the sumcheck's column combination and
+    /// row fold), by the committed bits.
+    pub const PASS_BITS: usize = 26;
+    /// The commitment (encoding and Merkle tree), by the committed bits.
+    pub const COMMIT_BITS: usize = 25;
+    /// The least committed bits at which the commitment enters a pool at
+    /// all: below, flock's own size gates keep the encoding and the tree on
+    /// one thread, and the move would only add its hand-off (14 µs on the
+    /// 0.21 ms commitment of `2^20` bits).
+    pub const COMMIT_POOL_BITS: usize = 21;
+    /// The ring switch, by the committed bits.
+    pub const RING_SWITCH_BITS: usize = 28;
 }

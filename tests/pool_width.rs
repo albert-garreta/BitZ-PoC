@@ -1,21 +1,24 @@
-//! The pool a lone caller's task runs in ([`in_pool`]) is as wide as rayon's
-//! global pool, the thread count the application chose: not the machine's
-//! cores, and not flock's all-core pool, which reads `RAYON_NUM_THREADS`
-//! only. A process builds its global pool once, so the test runs itself
-//! again as a child for each width.
+//! The pools a lone caller's work runs in ([`in_pool`], [`wide`]) are as
+//! wide as rayon's global pool allows, the thread count the application
+//! chose: they follow neither the machine's cores nor flock's all-core
+//! pool, which reads `RAYON_NUM_THREADS` only. A process builds its global
+//! pool once, so the test runs itself again as a child for each width.
 #![cfg(feature = "parallel")]
 
 use std::process::Command;
 
-use bitz::utils::parallel::in_pool;
+use bitz::utils::parallel::{in_pool, wide};
 
 const WIDTH: &str = "BITZ_TEST_GLOBAL_POOL_THREADS";
-const TEST: &str = "the_pool_is_as_wide_as_the_global_pool";
+const TEST: &str = "the_pools_are_as_wide_as_the_global_pool";
 
 #[test]
-fn the_pool_is_as_wide_as_the_global_pool() {
+fn the_pools_are_as_wide_as_the_global_pool() {
+    let performance = flock_core::perf_core_count_cached();
     let Ok(width) = std::env::var(WIDTH) else {
-        for width in [1, 3] {
+        // One thread; and one more than the performance cores, where the
+        // caller's task and its large blocks have different widths.
+        for width in [1, performance + 1] {
             let child = Command::new(std::env::current_exe().expect("the test binary"))
                 .args(["--exact", TEST])
                 .env(WIDTH, width.to_string())
@@ -42,5 +45,7 @@ fn the_pool_is_as_wide_as_the_global_pool() {
         )
     };
     assert_eq!(threads(), (false, width));
-    assert_eq!(in_pool(threads), (true, width));
+    assert_eq!(in_pool(threads), (true, width.min(performance)));
+    assert_eq!(in_pool(|| wide(threads)), (true, width));
+    assert_eq!(wide(threads), (false, width));
 }

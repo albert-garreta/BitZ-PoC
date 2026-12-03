@@ -71,12 +71,12 @@ fn nested_trials_reentry_parallelism_and_component_updates() {
     });
 }
 
-/// A prover moved onto a pool thread ([`in_pool`]) keeps the
+/// A prover moved onto a pool thread ([`in_pool`], [`wide`]) keeps the
 /// caller's subscriber and track: the spans it enters there are recorded as
 /// children of the caller's open span, and a traced run keeps its one root.
 #[test]
 fn spans_entered_in_the_prover_pools_stay_under_the_callers_span() {
-    use bitz::utils::parallel::in_pool;
+    use bitz::utils::parallel::{in_pool, wide};
 
     tracing::subscriber::with_default(
         tracing_subscriber::registry().with(metrics::layer()),
@@ -85,7 +85,7 @@ fn spans_entered_in_the_prover_pools_stay_under_the_callers_span() {
             tracing::info_span!("run").in_scope(|| {
                 in_pool(|| {
                     tracing::info_span!("in pool").in_scope(|| {
-                        tracing::info_span!("inner").in_scope(|| std::hint::black_box(1));
+                        wide(|| tracing::info_span!("wide").in_scope(|| std::hint::black_box(1)));
                     });
                 });
                 tracing::info_span!("after").in_scope(|| std::hint::black_box(1));
@@ -94,11 +94,11 @@ fn spans_entered_in_the_prover_pools_stay_under_the_callers_span() {
             assert_eq!(intervals.len(), 4);
             let run = metrics::span(&intervals, "run").unwrap();
             let pool = metrics::span(&intervals, "in pool").unwrap();
-            let inner = metrics::span(&intervals, "inner").unwrap();
+            let wide = metrics::span(&intervals, "wide").unwrap();
             let after = metrics::span(&intervals, "after").unwrap();
             assert_eq!((run.parent, run.depth), (None, 0));
             assert_eq!((pool.parent, pool.depth), (Some(run.id), 1));
-            assert_eq!((inner.parent, inner.depth), (Some(pool.id), 2));
+            assert_eq!((wide.parent, wide.depth), (Some(pool.id), 2));
             assert_eq!((after.parent, after.depth), (Some(run.id), 1));
             assert!(intervals.iter().all(|i| i.track_id == run.track_id));
         },

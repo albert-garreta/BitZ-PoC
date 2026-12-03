@@ -6,6 +6,7 @@ use crypto_bigint::{NonZero, U128};
 use rayon::prelude::*;
 
 use crate::cfg_into_iter;
+use crate::utils::parallel::{wide_from, wide_if};
 
 use super::forest::NibbleRows;
 use super::params::{ClaimError, LinearClaim, Shape};
@@ -247,10 +248,11 @@ impl BitZProver {
             return Err(SendError::ShapeMismatch);
         }
         let started = std::time::Instant::now();
-        let folds = match nibble {
+        let folds_wide = shape.log_rows() + shape.log_columns() >= wide_from::PASS_BITS;
+        let folds = wide_if(folds_wide, || match nibble {
             Some(nibble) => nibble.column_folds(shape.log_rows(), claim.row_exponents(), shape.columns()),
             None => fold_columns(shape, rows, claim.row_exponents()),
-        };
+        });
         super::trace("  column folds", started);
         for fold in &folds {
             transcript.prover_message(&fold.to_le_bytes());
