@@ -534,50 +534,81 @@ impl AdditiveNttF128 {
         let fuse = !NTT_DEEP_NOFUSE.load(std::sync::atomic::Ordering::Relaxed)
             && std::env::var("NTT_DEEP_NOFUSE").is_err();
         let halfwidth_start = log_d.saturating_sub(3);
+        // Layers `from..to` of `run`, the consecutive blocks of layer `from`
+        // from global block `first_block` on (block `b` of a layer is blocks
+        // `2b` and `2b + 1` of the next).
+        let layers = |run: &mut [Gf128], from: usize, to: usize, first_block: usize| {
+            let mut layer = from;
+            while layer < to {
+                // The run's blocks at this layer are consecutive global
+                // blocks, and their twiddles are walked in that order.
+                let first_block = first_block << (layer - from);
+                let block_size = 1usize << (log_d - layer);
+                let block_bytes = block_size * num_ntts;
+
+                if fuse && layer + 2 <= to.min(halfwidth_start) && block_size >= 4 {
+                    let quarter = block_size >> 2;
+                    let mut outer = self.layer_twiddles(layer, first_block, true);
+                    let mut inner = self.layer_twiddles(layer + 1, 2 * first_block, true);
+                    for block in run.chunks_exact_mut(block_bytes) {
+                        let t_outer = outer.take();
+                        let t_inner_a = inner.take();
+                        let t_inner_b = inner.take();
+                        butterfly_interleaved_fused_2layer_serial(
+                            block, t_outer, t_inner_a, t_inner_b, quarter, num_ntts,
+                        );
+                    }
+                    layer += 2;
+                } else {
+                    let block_size_half = block_size >> 1;
+                    let mut twiddles = self.layer_twiddles(layer, first_block, true);
+                    for block in run.chunks_exact_mut(block_bytes) {
+                        butterfly_interleaved_block(
+                            block,
+                            twiddles.take(),
+                            block_size_half,
+                            num_ntts,
+                        );
+                    }
+                    layer += 1;
+                }
+            }
+        };
         let deep = |data: &mut [Gf128]| {
+            let layer = n_top.max(start_layer);
+            // After a sub-group's first fused pair, the rest of its layers
+            // transform each of its blocks of layer `layer + 2` on its own.
+            // Above one thread, when those blocks are at least
+            // `DEEP_SPLIT_MIN_BYTES`, they go on as tasks of their own, so the
+            // pass does not end on a few whole sub-groups left to slow cores:
+            // idle workers steal the larger tasks first, and the owner runs
+            // the rest in order, as without the split.
+            let task_len = if fuse && layer + 2 <= halfwidth_start {
+                num_ntts << (log_d - layer - 2)
+            } else {
+                0
+            };
+            let split = rayon::current_num_threads() > 1
+                && task_len * std::mem::size_of::<Gf128>() >= DEEP_SPLIT_MIN_BYTES;
             data.par_chunks_mut(sub_bytes)
                 .enumerate()
                 .for_each(|(sub_idx, sub_data)| {
-                    let mut layer = n_top.max(start_layer);
-                    while layer < log_d {
-                        // The sub-group's blocks at this layer are the global
-                        // blocks `first_block..first_block + 2^(layer − n_top)`,
-                        // and their twiddles are walked in that order.
-                        let first_block = sub_idx << (layer - n_top);
-                        let block_size = 1usize << (log_d - layer);
-                        let block_bytes = block_size * num_ntts;
-
-                        if fuse && layer + 2 <= halfwidth_start && block_size >= 4 {
-                            let quarter = block_size >> 2;
-                            let mut outer = self.layer_twiddles(layer, first_block, true);
-                            let mut inner = self.layer_twiddles(layer + 1, 2 * first_block, true);
-                            for block in sub_data.chunks_exact_mut(block_bytes) {
-                                let t_outer = outer.take();
-                                let t_inner_a = inner.take();
-                                let t_inner_b = inner.take();
-                                butterfly_interleaved_fused_2layer_serial(
-                                    block, t_outer, t_inner_a, t_inner_b, quarter, num_ntts,
-                                );
-                            }
-                            layer += 2;
-                        } else {
-                            let block_size_half = block_size >> 1;
-                            let mut twiddles = self.layer_twiddles(layer, first_block, true);
-                            for block in sub_data.chunks_exact_mut(block_bytes) {
-                                butterfly_interleaved_block(
-                                    block,
-                                    twiddles.take(),
-                                    block_size_half,
-                                    num_ntts,
-                                );
-                            }
-                            layer += 1;
-                        }
+                    let first_block = sub_idx << (layer - n_top);
+                    if split {
+                        layers(sub_data, layer, layer + 2, first_block);
+                        sub_data
+                            .par_chunks_mut(task_len)
+                            .enumerate()
+                            .for_each(|(j, run)| {
+                                layers(run, layer + 2, log_d, (first_block << 2) + j)
+                            });
+                    } else {
+                        layers(sub_data, layer, log_d, first_block);
                     }
                 });
         };
-        // The deep pass is a flat parallel-for over independent ~2 MB
-        // sub-groups with a single join — measured ~80% PMULL-compute-bound at
+        // The deep pass is a parallel-for over independent ~2 MB sub-groups
+        // with no barrier between layers — measured ~80% PMULL-compute-bound at
         // m=30 (one streaming pass of traffic, 11 in-cache layers). Unlike the
         // barrier-per-block top passes, it drains cleanly around slow cores,
         // and the E-cores have PMULL too — so large transforms hop to the
@@ -1060,6 +1091,22 @@ where
     }
 }
 
+/// Smallest block, in bytes, that the deep pass of the interleaved transform
+/// hands out as a task of its own after a sub-group's first fused pair: with
+/// the 2 MB sub-groups of the large commits, 4 tasks of 512 KB per sub-group;
+/// with the 1 MB ones of the second level's commit at n = 28, 4 of 256 KB.
+/// On Apple M5 Pro (6 performance + 12 slower cores), 6 threads, the split
+/// takes the transform of 2^16 positions × 16 lanes (the commit at n = 26)
+/// from 1.59 to 1.17 ms and that of 2^16 × 8 (the second level's commit at
+/// n = 28) from 0.80 to 0.61 ms; 128 KB, which also splits the commits at
+/// n = 24 (6 threads) and n = 26 (18 threads), made no clear difference. A
+/// wrong value costs speed only.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "aes"),
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+))]
+const DEEP_SPLIT_MIN_BYTES: usize = 256 << 10;
+
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 use field::gf128::kernels::aarch64::mul_polynomial_u64;
 
@@ -1407,6 +1454,10 @@ mod tests {
                 (14, 16, 1),
                 (15, 8, 1),
                 (16, 16, 1),
+                // At 4 threads the deep pass of the last four shapes hands out
+                // its sub-groups' blocks as tasks of their own (see
+                // `DEEP_SPLIT_MIN_BYTES`); this one starts below the top layers.
+                (16, 16, 4),
             ] {
                 let ntt = AdditiveNttF128::standard(log_d);
                 let original = rand_vec(&mut rng, (1 << log_d) * num_ntts);
