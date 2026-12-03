@@ -1,12 +1,15 @@
-//! Eight-message BLAKE3 compression: two transposed 4-wide NEON states in
-//! flight.
+//! Multi-message BLAKE3 compression: `G` transposed 4-wide NEON states in
+//! flight, `4·G` messages per call.
 //!
 //! The blake3 crate's NEON backend is 4-wide (one `uint32x4_t` per state
 //! word, four messages in lockstep). A single 4-wide state is latency-bound
 //! on Apple silicon: the G function is a serial add–xor–rotate chain, so the
-//! four NEON pipes sit half idle waiting on the dependency chain. Running a
-//! SECOND independent 4-wide state interleaved G-for-G fills them — the same
-//! independent-chains pattern as the prover's other kernels.
+//! four NEON pipes sit half idle waiting on the dependency chain. Running
+//! more independent 4-wide states interleaved G-for-G fills them — the same
+//! independent-chains pattern as the prover's other kernels. Four states
+//! (sixteen messages) are the fastest on an Apple M5 Pro, although they no
+//! longer fit in the 32 vector registers (`BLAKE3_NEON_STATES` in
+//! `merkle.rs`).
 //!
 //! Semantics match `blake3::platform::Platform::hash_many` with the IV key,
 //! counter 0, `IncrementCounter::No`, and whole 64-byte blocks — exactly the
@@ -15,7 +18,7 @@
 //! kernel has no partial last block to handle. Byte-identical by test
 //! (`blake3_neon8_matches_crate`).
 //!
-//! From the kernel of f61284432.
+//! From the two-state kernel of f61284432, generalised to `G` states.
 
 use core::arch::aarch64::*;
 
@@ -138,13 +141,12 @@ unsafe fn load_block_transposed(
     }
 }
 
-/// Compress one 64-byte block for both 4-wide halves, interleaved G-for-G.
+/// Compress one 64-byte block for `G` 4-wide states, interleaved G-for-G:
+/// every step of the G function runs on all `G` states before the next.
 #[inline(always)]
-unsafe fn compress2(
-    cva: &mut [uint32x4_t; 8],
-    cvb: &mut [uint32x4_t; 8],
-    ma: &[uint32x4_t; 16],
-    mb: &[uint32x4_t; 16],
+unsafe fn compress<const G: usize>(
+    cv: &mut [[uint32x4_t; 8]; G],
+    m: &[[uint32x4_t; 16]; G],
     flags: uint32x4_t,
     tbl: uint8x16_t,
 ) {
@@ -158,51 +160,59 @@ unsafe fn compress2(
         let zero = vdupq_n_u32(0);
         let blen = vdupq_n_u32(64);
 
-        let mut va = [
-            cva[0], cva[1], cva[2], cva[3], cva[4], cva[5], cva[6], cva[7], iv0, iv1, iv2, iv3,
-            zero, zero, blen, flags,
-        ];
-        let mut vb = [
-            cvb[0], cvb[1], cvb[2], cvb[3], cvb[4], cvb[5], cvb[6], cvb[7], iv0, iv1, iv2, iv3,
-            zero, zero, blen, flags,
-        ];
+        let mut v = [[zero; 16]; G];
+        for (state, cv) in v.iter_mut().zip(cv.iter()) {
+            *state = [
+                cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7], iv0, iv1, iv2, iv3, zero,
+                zero, blen, flags,
+            ];
+        }
 
-        macro_rules! g2 {
+        macro_rules! g {
             ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
                 let (a, b, c, d, x, y) = ($a, $b, $c, $d, $x, $y);
-                va[a] = vaddq_u32(vaddq_u32(va[a], va[b]), ma[x]);
-                vb[a] = vaddq_u32(vaddq_u32(vb[a], vb[b]), mb[x]);
-                va[d] = ror16(veorq_u32(va[d], va[a]));
-                vb[d] = ror16(veorq_u32(vb[d], vb[a]));
-                va[c] = vaddq_u32(va[c], va[d]);
-                vb[c] = vaddq_u32(vb[c], vb[d]);
-                va[b] = ror12(veorq_u32(va[b], va[c]));
-                vb[b] = ror12(veorq_u32(vb[b], vb[c]));
-                va[a] = vaddq_u32(vaddq_u32(va[a], va[b]), ma[y]);
-                vb[a] = vaddq_u32(vaddq_u32(vb[a], vb[b]), mb[y]);
-                va[d] = ror8(veorq_u32(va[d], va[a]), tbl);
-                vb[d] = ror8(veorq_u32(vb[d], vb[a]), tbl);
-                va[c] = vaddq_u32(va[c], va[d]);
-                vb[c] = vaddq_u32(vb[c], vb[d]);
-                va[b] = ror7(veorq_u32(va[b], va[c]));
-                vb[b] = ror7(veorq_u32(vb[b], vb[c]));
+                for k in 0..G {
+                    v[k][a] = vaddq_u32(vaddq_u32(v[k][a], v[k][b]), m[k][x]);
+                }
+                for k in 0..G {
+                    v[k][d] = ror16(veorq_u32(v[k][d], v[k][a]));
+                }
+                for k in 0..G {
+                    v[k][c] = vaddq_u32(v[k][c], v[k][d]);
+                }
+                for k in 0..G {
+                    v[k][b] = ror12(veorq_u32(v[k][b], v[k][c]));
+                }
+                for k in 0..G {
+                    v[k][a] = vaddq_u32(vaddq_u32(v[k][a], v[k][b]), m[k][y]);
+                }
+                for k in 0..G {
+                    v[k][d] = ror8(veorq_u32(v[k][d], v[k][a]), tbl);
+                }
+                for k in 0..G {
+                    v[k][c] = vaddq_u32(v[k][c], v[k][d]);
+                }
+                for k in 0..G {
+                    v[k][b] = ror7(veorq_u32(v[k][b], v[k][c]));
+                }
             }};
         }
 
         for s in &MSG_SCHEDULE {
-            g2!(0, 4, 8, 12, s[0], s[1]);
-            g2!(1, 5, 9, 13, s[2], s[3]);
-            g2!(2, 6, 10, 14, s[4], s[5]);
-            g2!(3, 7, 11, 15, s[6], s[7]);
-            g2!(0, 5, 10, 15, s[8], s[9]);
-            g2!(1, 6, 11, 12, s[10], s[11]);
-            g2!(2, 7, 8, 13, s[12], s[13]);
-            g2!(3, 4, 9, 14, s[14], s[15]);
+            g!(0, 4, 8, 12, s[0], s[1]);
+            g!(1, 5, 9, 13, s[2], s[3]);
+            g!(2, 6, 10, 14, s[4], s[5]);
+            g!(3, 7, 11, 15, s[6], s[7]);
+            g!(0, 5, 10, 15, s[8], s[9]);
+            g!(1, 6, 11, 12, s[10], s[11]);
+            g!(2, 7, 8, 13, s[12], s[13]);
+            g!(3, 4, 9, 14, s[14], s[15]);
         }
 
-        for i in 0..8 {
-            cva[i] = veorq_u32(va[i], va[i + 8]);
-            cvb[i] = veorq_u32(vb[i], vb[i + 8]);
+        for (cv, state) in cv.iter_mut().zip(v.iter()) {
+            for i in 0..8 {
+                cv[i] = veorq_u32(state[i], state[i + 8]);
+            }
         }
     }
 }
@@ -229,17 +239,17 @@ unsafe fn store_cvs(cv: &[uint32x4_t; 8], out: *mut u8, first: usize) {
     }
 }
 
-/// Hash eight contiguous `stride`-byte messages (`n_blocks` whole 64-byte
-/// blocks each) into eight 32-byte chaining values at `out`.
+/// Hash `4·G` contiguous `stride`-byte messages (`n_blocks` whole 64-byte
+/// blocks each) into `4·G` 32-byte chaining values at `out`.
 ///
 /// Equivalent to `hash_many` with the IV key, counter 0 and no increment:
 /// block 0 carries `flags | flags_start`, the last block `flags | flags_end`.
 ///
 /// # Safety
-/// `data` must hold at least `7 * stride + n_blocks * 64` readable bytes
-/// (`stride >= n_blocks * 64`); `out` must hold 256 writable bytes. NEON
-/// must be available (aarch64).
-pub(super) unsafe fn hash8(
+/// `data` must hold at least `(4·G - 1) * stride + n_blocks * 64` readable
+/// bytes (`stride >= n_blocks * 64`); `out` must hold `4·G * 32` writable
+/// bytes. NEON must be available (aarch64).
+pub(super) unsafe fn hash_groups<const G: usize>(
     data: *const u8,
     stride: usize,
     n_blocks: usize,
@@ -255,12 +265,8 @@ pub(super) unsafe fn hash8(
         debug_assert!(n_blocks >= 1);
         debug_assert!(stride >= n_blocks * 64);
         let tbl = vld1q_u8(ROT8_TABLE.as_ptr());
-        let mut cva = [vdupq_n_u32(0); 8];
-        let mut cvb = [vdupq_n_u32(0); 8];
-        for i in 0..8 {
-            cva[i] = vdupq_n_u32(BLAKE3_IV[i]);
-            cvb[i] = vdupq_n_u32(BLAKE3_IV[i]);
-        }
+        let iv: [uint32x4_t; 8] = core::array::from_fn(|i| vdupq_n_u32(BLAKE3_IV[i]));
+        let mut cv = [iv; G];
         for b in 0..n_blocks {
             let mut fl = flags;
             if b == 0 {
@@ -270,11 +276,12 @@ pub(super) unsafe fn hash8(
                 fl |= flags_end;
             }
             let flv = vdupq_n_u32(fl as u32);
-            let ma = load_block_transposed(data, stride, 0, b);
-            let mb = load_block_transposed(data, stride, 4, b);
-            compress2(&mut cva, &mut cvb, &ma, &mb, flv, tbl);
+            let m: [[uint32x4_t; 16]; G] =
+                core::array::from_fn(|k| load_block_transposed(data, stride, 4 * k, b));
+            compress::<G>(&mut cv, &m, flv, tbl);
         }
-        store_cvs(&cva, out, 0);
-        store_cvs(&cvb, out, 4);
+        for (k, cv) in cv.iter().enumerate() {
+            store_cvs(cv, out, 4 * k);
+        }
     }
 }

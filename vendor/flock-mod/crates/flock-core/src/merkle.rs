@@ -28,11 +28,14 @@
 //!
 //! BLAKE3 uses the [`blake3`] crate and BLAKE3's own tree semantics: a leaf is
 //! a non-root chaining value, an internal node is a PARENT-flagged compression
-//! of its two children. Both go through the crate's SIMD compression entry
-//! point in [`BLAKE3_BATCH`]-wide calls, so the batch always fills the widest
-//! vector the machine has (4 under NEON, 8 under AVX2, 16 under AVX-512) —
-//! see the note above [`blake3_hash_many`] for why that API and how it is
-//! kept honest.
+//! of its two children. Both are hashed in runs of equal-size messages. On
+//! aarch64 a run goes through the interleaved NEON kernel of
+//! `merkle/blake3_neon.rs`, sixteen and then eight messages at a time; its
+//! last few messages (fewer than eight), and every run on other targets, go
+//! through the crate's SIMD compression entry point in `BLAKE3_BATCH`-wide
+//! calls, so the batch always fills the widest vector the machine has (4
+//! under NEON, 8 under AVX2, 16 under AVX-512) — see the note above
+//! `blake3_hash_many` for why that API and how both paths are kept honest.
 //!
 //! Which hash is faster is size- and target-dependent. On a target with the
 //! ARM SHA-2 or x86 SHA-NI extensions, SHA-256 wins: its two compressions per
@@ -99,9 +102,10 @@ mod sha256x4;
 #[path = "merkle/x86_64.rs"]
 mod sha256x4;
 
-/// Eight-message interleaved NEON BLAKE3 compression (two transposed 4-wide
-/// states in flight), from the kernel of f61284432. It fills the pipes the
-/// crate's latency-bound 4-wide backend leaves idle; see the module docs.
+/// Multi-message interleaved NEON BLAKE3 compression (`G` transposed 4-wide
+/// states in flight), from the two-state kernel of f61284432.
+/// It fills the pipes the crate's latency-bound 4-wide backend leaves idle;
+/// see the module docs.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[path = "merkle/blake3_neon.rs"]
 mod blake3_neon;
@@ -268,12 +272,15 @@ fn sha256_hash4(inputs: [&[u8]; 4], outs: &mut [Hash]) {
 // `blake3::platform` is `#[doc(hidden)]` and labelled "undocumented and
 // unstable". We depend on it deliberately: it is the only way to reach the
 // crate's SIMD-batched compression (4-way under NEON, 8/16-way under
-// AVX2/AVX-512), worth ~2× over the scalar API on our node shapes, and the
-// alternative — hand-writing a 4-way NEON BLAKE3 alongside `merkle/aarch64.rs`
-// — is a great deal more code to own and audit.
+// AVX2/AVX-512), worth ~2× over the scalar API on our node shapes. On aarch64
+// most nodes go through a hand-written NEON kernel instead
+// (`merkle/blake3_neon.rs`), which keeps several independent 4-wide states in
+// flight where the crate keeps one; the crate hashes the runs' tails and every
+// run on other targets.
 //
 // The exposure is bounded: every batched result is checked against the stable
-// `hazmat` spec above in this module's tests, so a semantic change in a
+// `hazmat` spec above in this module's tests, and the NEON kernel against the
+// crate's `hash_many` (`blake3_neon8_matches_crate`), so a semantic change in a
 // `blake3` update fails the suite rather than silently altering commitments,
 // and an API removal fails the build. Nothing here is reachable if the
 // equality does not hold.
@@ -307,14 +314,25 @@ fn blake3_platform() -> blake3::platform::Platform {
 /// vector; that has not been measured here.
 const BLAKE3_BATCH: usize = 16;
 
+/// 4-wide states the NEON kernel keeps in flight for a run of messages
+/// ([`blake3_neon::hash_groups`]), so `4 * BLAKE3_NEON_STATES` messages per
+/// call. Measured on an Apple M5 Pro (6 performance and 12 slower cores),
+/// one core, ns per 64-byte block for 64- to 1024-byte messages: 15.5 to
+/// 16.0 with four states, 15.6 to 16.0 with three, 16.4 to 16.6 with two,
+/// 21.5 to 23.8 for the crate's one; four also divides every Merkle level
+/// of 16 or more nodes. A wrong value costs speed only.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const BLAKE3_NEON_STATES: usize = 4;
+
 /// Hash `data`, a run of `out.len()` contiguous `N`-byte messages, exactly as
-/// [`blake3_hash_many_crate`] does. On aarch64 every full group of eight
-/// messages goes through the interleaved two×4-wide NEON kernel
-/// ([`blake3_neon::hash8`]): the crate's NEON `hash_many` runs one 4-wide
-/// state, whose G chain leaves the vector pipes half idle, and a second
-/// independent state fills them. The tail (fewer than eight messages) and
-/// every other target take the crate's path. The kernel computes the same
-/// chaining values (`blake3_neon8_matches_crate`).
+/// [`blake3_hash_many_crate`] does. On aarch64 the messages go through the
+/// interleaved NEON kernel ([`blake3_neon::hash_groups`]),
+/// `4 * BLAKE3_NEON_STATES` at a time while they last and then eight at a
+/// time: the crate's NEON `hash_many` runs one 4-wide state, whose G chain
+/// leaves the vector pipes half idle, and more independent states fill
+/// them. The tail (fewer than eight messages) and every other target take
+/// the crate's path. The kernel computes the same chaining values
+/// (`blake3_neon8_matches_crate`).
 #[inline]
 fn blake3_hash_many<const N: usize>(
     data: &[u8],
@@ -327,21 +345,38 @@ fn blake3_hash_many<const N: usize>(
     // The kernel compresses whole 64-byte blocks of one chunk.
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     let (data, out) = if N % 64 == 0 && (64..=1024).contains(&N) {
-        let full = out.len() / 8 * 8;
-        for i in (0..full).step_by(8) {
-            // SAFETY: messages `i..i + 8` are in-bounds `N`-byte rows of
-            // `data` (its length is asserted above and `i + 8 <= full`), each
-            // `N / 64` whole blocks; `out[i..i + 8]` is 256 writable bytes,
-            // `Hash` being `[u8; 32]` with no padding.
-            unsafe {
-                blake3_neon::hash8(
-                    data.as_ptr().add(i * N),
+        // Messages per kernel call, four per state (the state count is the
+        // measured one of `BLAKE3_NEON_STATES`).
+        const WIDE: usize = 4 * BLAKE3_NEON_STATES;
+        let wide = out.len() / WIDE * WIDE;
+        let full = wide + (out.len() - wide) / 8 * 8;
+        let (src, dst) = (data.as_ptr(), out.as_mut_ptr() as *mut u8);
+        // SAFETY: each call hashes messages `i..i + 4·G` (`G` states), in
+        // bounds: `i + 4·G <= full <= out.len()` and `data` holds
+        // `out.len()` `N`-byte messages (asserted above), each `N / 64`
+        // whole blocks. It writes their chaining values to
+        // `out[i..i + 4·G]`, `Hash` being `[u8; 32]` with no padding.
+        unsafe {
+            for i in (0..wide).step_by(WIDE) {
+                blake3_neon::hash_groups::<BLAKE3_NEON_STATES>(
+                    src.add(i * N),
                     N,
                     N / 64,
                     flags,
                     flags_start,
                     flags_end,
-                    out.as_mut_ptr().add(i) as *mut u8,
+                    dst.add(i * 32),
+                );
+            }
+            for i in (wide..full).step_by(8) {
+                blake3_neon::hash_groups::<2>(
+                    src.add(i * N),
+                    N,
+                    N / 64,
+                    flags,
+                    flags_start,
+                    flags_end,
+                    dst.add(i * 32),
                 );
             }
         }
@@ -1089,11 +1124,12 @@ mod tests {
         }
     }
 
-    /// The 8-wide NEON kernel (and its crate-path tail) must be
-    /// byte-identical to the blake3 crate's `hash_many` for every message
-    /// size the batched paths dispatch on, at counts covering full groups,
-    /// tails, and both at once — for leaves, parents, and flag combinations.
-    /// The dispatching path and the crate's path alone are both checked.
+    /// The NEON kernel at four and two states (and the crate-path tail) must
+    /// be byte-identical to the blake3 crate's `hash_many` for every message
+    /// size the batched paths dispatch on, at counts covering groups of
+    /// sixteen, of eight, tails, and all at once — for leaves, parents, and
+    /// flag combinations. The dispatching path and the crate's path alone
+    /// are both checked.
     #[test]
     fn blake3_neon8_matches_crate() {
         let mut state = 0x1234_5678_9abc_def0u64;
@@ -1166,14 +1202,12 @@ mod tests {
                 }
             };
         }
-        let data: Vec<u8> = (0..24 * 1024).map(|_| next()).collect();
-        for count in [1usize, 3, 7, 8, 9, 15, 16, 17, 24] {
+        let data: Vec<u8> = (0..48 * 1024).map(|_| next()).collect();
+        for count in [1usize, 3, 7, 8, 9, 15, 16, 17, 24, 25, 31, 32, 40, 47] {
             check!(64, &data, count);
             check!(128, &data, count);
             check!(256, &data, count);
             check!(512, &data, count);
-        }
-        for count in [1usize, 7, 8, 9, 16] {
             check!(1024, &data, count);
         }
     }
@@ -1203,6 +1237,90 @@ mod tests {
             }
             let tree = merkle_tree(&data, n_leaves, HashKind::Blake3);
             assert_eq!(tree, want, "leaf_size={leaf_size} n_leaves={n_leaves}");
+        }
+    }
+
+    /// The NEON kernel reads its messages and writes its chaining values at
+    /// any byte address: runs that start at odd offsets, into an output that
+    /// starts at an odd offset, hash as the crate's path does, for leaves and
+    /// parents, at counts that use the four-state groups, the two-state group
+    /// and the crate's tail.
+    #[test]
+    fn blake3_unaligned_runs_match_crate() {
+        let mut state = 0x0123_4567_89ab_cdefu64;
+        let raw: Vec<u8> = (0..48 * 1024 + 8)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state >> 32) as u8
+            })
+            .collect();
+        macro_rules! check {
+            ($n:literal, $offset:expr, $count:expr) => {
+                for (f, fs, fe) in [
+                    (0, BLAKE3_CHUNK_START, BLAKE3_CHUNK_END),
+                    (BLAKE3_PARENT, 0, 0),
+                ] {
+                    let data = &raw[$offset..$offset + $count * $n];
+                    let mut want = vec![[0u8; 32]; $count];
+                    blake3_hash_many_crate::<$n>(data, &mut want, f, fs, fe);
+                    let mut bytes = vec![0u8; $count * 32 + $offset];
+                    let (out, _) = bytes[$offset..].as_chunks_mut::<32>();
+                    blake3_hash_many::<$n>(data, out, f, fs, fe);
+                    assert_eq!(out, &want[..], "N={} offset={} count={}", $n, $offset, $count);
+                }
+            };
+        }
+        for offset in [1usize, 2, 3, 7] {
+            for count in [16usize, 24, 33, 47] {
+                check!(64, offset, count);
+                check!(128, offset, count);
+                check!(256, offset, count);
+                check!(512, offset, count);
+                check!(1024, offset, count);
+            }
+        }
+    }
+
+    /// `merkle_tree` equals the sequential build in pools of 1, 2, 7 and 18
+    /// threads (the subtree grouping depends on the pool's size), for leaf
+    /// sizes inside and outside the batched range and trees of one leaf up
+    /// to several leaf groups.
+    #[test]
+    fn blake3_trees_match_sequential_in_every_pool() {
+        let mut state = 0xdead_beef_f00d_cafeu64;
+        let raw: Vec<u8> = (0..1usize << 21)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state >> 32) as u8
+            })
+            .collect();
+        let pools: Vec<_> = [1usize, 2, 7, 18]
+            .into_iter()
+            .map(|threads| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        for leaf_size in [16usize, 64, 256, 1024, 2048] {
+            for log_leaves in [0usize, 1, 10, 11, 12, 13] {
+                let n_leaves = 1usize << log_leaves;
+                if n_leaves * leaf_size > raw.len() {
+                    continue;
+                }
+                let data = &raw[..n_leaves * leaf_size];
+                let want = merkle_tree_sequential(data, n_leaves, HashKind::Blake3);
+                for pool in &pools {
+                    let tree = pool.install(|| merkle_tree(data, n_leaves, HashKind::Blake3));
+                    assert_eq!(
+                        tree,
+                        want,
+                        "threads={} leaf_size={leaf_size} n_leaves={n_leaves}",
+                        pool.current_num_threads()
+                    );
+                }
+            }
         }
     }
 
