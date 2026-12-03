@@ -20,8 +20,9 @@ use flock_core::pcs::ligerito::{
 use flock_core::pcs::pack::{LOG_PACKING, PACKING_WIDTH as CLAIM_COUNT};
 use flock_core::pcs::ring_switch::{
     build_eq_split, claim_check, eval_rs_eq_finish_from_prefix_binary_q, eval_rs_eq_prefix,
-    fold_1b_rows_naive, fold_b128_elems, inner_product, tensor_algebra_transpose,
+    fold_1b_rows_split, fold_b128_elems_split, inner_product, split_n_lo, tensor_algebra_transpose,
 };
+use flock_core::zerocheck::PaddingSpec;
 use flock_core::zerocheck::univariate_skip::build_eq;
 use spongefish::Encoding;
 
@@ -436,7 +437,9 @@ impl Pcs {
     }
 
     /// Their `prove_mle`: the 128 ring-switch claims, seven batching
-    /// challenges, the dense packed basis, then Ligerito.
+    /// challenges, the dense packed basis, then Ligerito. The suffix eq
+    /// table that the claims and the basis are folded against stays split
+    /// in two factors ([`SuffixEq`]).
     fn prove_mle(
         &self,
         hint: &FlockCommitHint,
@@ -448,12 +451,15 @@ impl Pcs {
         let started_rs = std::time::Instant::now();
         let packed = hint.packed_message();
         let ring_wide = self.params.m >= wide_from::RING_SWITCH_BITS;
-        let (prefix_tensor, suffix_tensor) =
-            wide_if(ring_wide, || build_eq_split(ring_switch.point, LOG_PACKING));
-        if suffix_tensor.len() != packed.len() {
+        let prefix_tensor = build_eq(&ring_switch.point[..LOG_PACKING]);
+        let suffix = SuffixEq::new(&ring_switch.point[LOG_PACKING..]);
+        if suffix.len() != packed.len() {
             return Err(ProveError::PackedWitnessLengthMismatch);
         }
-        let claims = wide_if(ring_wide, || fold_1b_rows_naive(packed, &suffix_tensor));
+        let SuffixEq { lo, hi } = &suffix;
+        let claims = wide_if(ring_wide, || {
+            fold_1b_rows_split(packed, lo, hi, &PaddingSpec::dense(self.params.m))
+        });
         let claims: [Gf; CLAIM_COUNT] = claims
             .try_into()
             .map_err(|_: Vec<Gf>| ProveError::Internal)?;
@@ -471,9 +477,9 @@ impl Pcs {
         let batching_weights = build_eq(&batching_point);
         let mut packed_target = batch_claims(&claims, &batching_weights);
         let mut packed_basis = wide_if(ring_wide, || {
-            fold_b128_elems(&suffix_tensor, &batching_weights)
+            fold_b128_elems_split(lo, hi, &batching_weights)
         });
-        debug_assert_eq!(packed_basis.len(), suffix_tensor.len());
+        debug_assert_eq!(packed_basis.len(), suffix.len());
 
         // The caller's Round-0 claim joins the batch: `η_ood·eq(·, point)`
         // into the basis, `η_ood·y` into the target.
@@ -928,6 +934,50 @@ fn batch_claims(claims: &[Gf; CLAIM_COUNT], batching_weights: &[Gf]) -> Gf {
     inner_product(&transposed_claims, batching_weights)
 }
 
+/// The fewest suffix variables [`SuffixEq::new`] splits: flock's split fold
+/// of the claims walks whole 16-element chunks of the low factor
+/// (`split_n_lo` is at least 4). A BitZ opener's suffix has `m − 7`
+/// variables, at least 13: Ligerito has configurations for `m = 20..35`
+/// only.
+const SPLIT_MIN_VARS: usize = 4;
+
+/// `eq(·, point[7..])` over the packed positions, which the ring-switch
+/// claims and the Ligerito basis are folded against, as two factors: entry
+/// `j·|lo| + i` of the table is `lo[i]·hi[j]`.
+///
+/// The factors (flock's `build_eq_split` at `split_n_lo`, `2^10` and `2^11`
+/// entries for `2^28` committed bits) replace a `2^{m−7}`-entry table: no
+/// `2^{m−6}` multiplications to build it and no pass over it per consumer.
+/// The claims come from flock's split fold, which sums a block against `lo`
+/// and scales the block's 128 sums by its `hi` entry; the basis from its
+/// split fold, which forms each table entry with one multiplication and
+/// writes into a buffer of flock's scratch pool, where Ligerito returns it
+/// after its first fold. Both give the field elements of the folds against
+/// the full table: the table entry is that product, exactly, and the sums
+/// are the same sums regrouped.
+struct SuffixEq {
+    lo: Vec<Gf>,
+    hi: Vec<Gf>,
+}
+
+impl SuffixEq {
+    fn new(suffix_point: &[Gf]) -> Self {
+        assert!(
+            suffix_point.len() >= SPLIT_MIN_VARS,
+            "the ring-switch suffix has {} variables; its split eq table needs at least {}",
+            suffix_point.len(),
+            SPLIT_MIN_VARS
+        );
+        let (lo, hi) = build_eq_split(suffix_point, split_n_lo(suffix_point.len()));
+        Self { lo, hi }
+    }
+
+    /// The number of table entries, `2^{m−7}`.
+    fn len(&self) -> usize {
+        self.lo.len() * self.hi.len()
+    }
+}
+
 /// A validated MLE point for ring switching.
 struct RingSwitch<'a> {
     point: &'a [Gf],
@@ -1304,4 +1354,69 @@ fn leading_zero_bits(bytes: &[u8]) -> u32 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flock_core::pcs::ring_switch::{fold_1b_rows_naive, fold_b128_elems};
+
+    /// SplitMix64: the tests' source of bits and field elements.
+    fn next_word(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_gf(state: &mut u64) -> Gf {
+        Gf {
+            lo: next_word(state),
+            hi: next_word(state),
+        }
+    }
+
+    /// The factors of [`SuffixEq`] multiply out to the eq table, and flock's
+    /// folds against them are its folds against the table (the ring
+    /// switch's claims and basis), for every table size from
+    /// `2^SPLIT_MIN_VARS` to `2^9`.
+    #[test]
+    fn split_suffix_eq_gives_the_folds_of_the_table() {
+        let mut state = 0x5EED_0001u64;
+        for vars in SPLIT_MIN_VARS..=9usize {
+            let point: Vec<Gf> = (0..vars).map(|_| next_gf(&mut state)).collect();
+            let table = build_eq(&point);
+            let packed: Vec<Gf> = (0..table.len()).map(|_| next_gf(&mut state)).collect();
+            let weights: Vec<Gf> = (0..CLAIM_COUNT).map(|_| next_gf(&mut state)).collect();
+            let suffix = SuffixEq::new(&point);
+            assert_eq!(suffix.len(), table.len());
+            let SuffixEq { lo, hi } = &suffix;
+            assert_eq!(lo.len() % 16, 0);
+            for (j, &entry) in table.iter().enumerate() {
+                assert_eq!(
+                    lo[j % lo.len()] * hi[j / lo.len()],
+                    entry,
+                    "vars = {vars}, entry {j}"
+                );
+            }
+            assert_eq!(
+                fold_1b_rows_split(&packed, lo, hi, &PaddingSpec::dense(vars + LOG_PACKING)),
+                fold_1b_rows_naive(&packed, &table),
+                "claims, vars = {vars}"
+            );
+            assert_eq!(
+                fold_b128_elems_split(lo, hi, &weights),
+                fold_b128_elems(&table, &weights),
+                "basis, vars = {vars}"
+            );
+        }
+    }
+
+    /// A suffix too short for the split table is refused.
+    #[test]
+    #[should_panic(expected = "split eq table needs at least")]
+    fn suffix_eq_refuses_a_short_suffix() {
+        SuffixEq::new(&[Gf::zero(); SPLIT_MIN_VARS - 1]);
+    }
 }
