@@ -2178,8 +2178,11 @@ pub fn induce_sumcheck_poly_via_ntt(
 /// blow-up and depth:
 ///   `n_queries  >  C · 2^log_inv_rate · log_block`   (C≈4: the NTT is ~2×
 /// costlier per op — memory-bound, multi-pass — plus margin so we only switch
-/// when clearly ahead). In the recursive PCS this fires only at the top level
-/// (large message domain, many queries); deeper levels stay dense.
+/// when clearly ahead). In the recursive PCS that rule fires only at the top
+/// level (large message domain, many queries). The rule applied is the
+/// multiplication count [`induce_ntt_is_cheaper`], which takes every shape
+/// that rule takes and also the large recursive levels, which dispatch through
+/// here too.
 ///
 /// Both paths are byte-identical (see `induce_sumcheck_poly_via_ntt_matches_dense`),
 /// so a mis-dispatch only costs time. Tuned/validated at blake m=30.
@@ -2192,10 +2195,7 @@ pub(crate) fn induce_sumcheck_poly_auto(
     queries: &[usize],
     alpha: &[Gf128],
 ) -> (Vec<Gf128>, Gf128) {
-    let log_block = log_msg_cols + log_inv_rate;
-    let use_ntt =
-        log_msg_cols >= 12 && queries.len() > 4 * (1usize << log_inv_rate) * log_block.max(1);
-    if use_ntt {
+    if induce_ntt_is_cheaper(log_msg_cols, log_inv_rate, queries.len()) {
         induce_sumcheck_poly_via_ntt(
             log_msg_cols,
             log_inv_rate,
@@ -2214,6 +2214,34 @@ pub(crate) fn induce_sumcheck_poly_auto(
             alpha,
         )
     }
+}
+
+/// Whether the sparse-NTT induce is clearly cheaper than the dense one, by
+/// multiplication count.
+///
+/// The dense path spends one multiplication per basis entry per query,
+/// `Q · 2^log_msg_cols`. The sparse NTT ([`transpose_forward_ntt_sparse`])
+/// spends `k · 2^(k−1)` per active `2^k` window (at most `Q` of them; `k = 8`
+/// once `log_block ≥ 12`) and then `2^(log_block−1)` per remaining layer. The
+/// NTT is taken when the dense count is more than twice its count (margin
+/// for the NTT's per-layer passes and window bookkeeping), and never below
+/// `log_msg_cols = 12`, the floor of the earlier rule
+/// `Q > 4 · 2^rate · log_block`.
+///
+/// Whenever that earlier rule takes the NTT this one does too, so the first
+/// level stays on it. It adds the large recursive levels, e.g. `log_msg_cols
+/// = 14`, rate 1/4, 90 queries (1.47M dense against 0.35M NTT
+/// multiplications), which the earlier rule rejected (90 ≤ 256).
+fn induce_ntt_is_cheaper(log_msg_cols: usize, log_inv_rate: usize, n_queries: usize) -> bool {
+    if log_msg_cols < 12 {
+        return false;
+    }
+    let log_block = log_msg_cols + log_inv_rate;
+    let k = 8usize;
+    let windows = n_queries.min(1usize << (log_block - k));
+    let ntt = windows * (k << k) / 2 + (log_block - k) * (1usize << log_block) / 2;
+    let dense = n_queries << log_msg_cols;
+    dense > 2 * ntt
 }
 
 /// Sparse-prefix variant of [`transpose_forward_ntt`]: exploits that the input
@@ -2316,24 +2344,43 @@ fn transpose_forward_ntt_sparse(
                     }
                 });
         } else {
-            for block in 0..num_blocks {
+            // Fewer blocks than threads: one parallel pass over the layer's
+            // butterflies, cut into chunks of `TRANSPOSE_FEW_BLOCKS_CHUNK`,
+            // instead of one parallel call per block. Same butterflies with
+            // the same twiddles, so the same output.
+            let mut tasks: Vec<(Gf128, &mut [Gf128], &mut [Gf128])> =
+                Vec::with_capacity(num_blocks * bsh.div_ceil(TRANSPOSE_FEW_BLOCKS_CHUNK));
+            for (block, chunk) in data.chunks_mut(block_size).enumerate() {
                 let t = ntt.twiddle(layer, block);
-                let chunk = &mut data[block * block_size..(block + 1) * block_size];
                 let (top, bot) = chunk.split_at_mut(bsh);
-                top.par_iter_mut()
-                    .zip(bot.par_iter_mut())
-                    .for_each(|(a_ref, b_ref)| {
-                        let a = *a_ref;
-                        let b = *b_ref;
-                        let sab = a + b;
-                        *a_ref = sab;
-                        *b_ref = t * sab + b;
-                    });
+                for (a, b) in top
+                    .chunks_mut(TRANSPOSE_FEW_BLOCKS_CHUNK)
+                    .zip(bot.chunks_mut(TRANSPOSE_FEW_BLOCKS_CHUNK))
+                {
+                    tasks.push((t, a, b));
+                }
             }
+            tasks.into_par_iter().for_each(|(t, top, bot)| {
+                for (a_ref, b_ref) in top.iter_mut().zip(bot.iter_mut()) {
+                    let a = *a_ref;
+                    let b = *b_ref;
+                    let sab = a + b;
+                    *a_ref = sab;
+                    *b_ref = t * sab + b;
+                }
+            });
         }
     }
     data
 }
+
+/// Butterflies per task in a layer of the sparse transposed NTT that has
+/// fewer blocks than threads (16 KB of each half). On Apple M5 Pro (6
+/// performance + 12 slower cores), 6 threads, the passes in chunks of this
+/// size take the sparse NTT of the second level at n = 28 (2^16 entries) from
+/// 0.20 to 0.16 ms against one parallel call per block; a wrong value costs
+/// speed only.
+const TRANSPOSE_FEW_BLOCKS_CHUNK: usize = 1 << 10;
 
 // ===================================================================
 // ligero_commit
@@ -3750,8 +3797,8 @@ where
     }
 
     // Induce basis_0 from wtns_0 opens. L0 dominates the induce phase, where the
-    // sparse-prefix Fᵀ-NTT path wins; the dispatcher auto-selects it (deeper
-    // levels stay dense).
+    // sparse-prefix Fᵀ-NTT path wins; the dispatcher auto-selects it (of the
+    // deeper levels, only the large ones take it too).
     let sks_vks_n1 = eval_sk_at_vks(n1);
     let _t = std::time::Instant::now();
     let (basis_0_induced, enforced_sum_0) = induce_sumcheck_poly_auto(
@@ -3939,8 +3986,15 @@ where
 
         let sks_vks_i = eval_sk_at_vks(n_next);
         let _t = std::time::Instant::now();
-        let (basis_i_induced, enforced_sum_i) = induce_sumcheck_poly(
+        // The opened level's codeword has `2^(n_next + log_inv_rates[i + 1])`
+        // positions: its message is the current `2^n_next` basis domain. Large
+        // levels take the sparse-NTT induce when it is clearly cheaper (see
+        // `induce_ntt_is_cheaper`); both paths are byte-identical.
+        let log_inv_rate_prev = config.log_inv_rates[i + 1];
+        debug_assert_eq!(wtns_prev.block_len, 1usize << (n_next + log_inv_rate_prev));
+        let (basis_i_induced, enforced_sum_i) = induce_sumcheck_poly_auto(
             n_next,
+            log_inv_rate_prev,
             &sks_vks_i,
             &opened_rows_i,
             &level_rs,
@@ -6600,6 +6654,12 @@ mod tests {
             (8, 3, 3, 71),
             (5, 5, 3, 43),
             (0, 2, 1, 3),
+            // A recursive level the gate sends to the NTT (rate 1/4, 90
+            // queries): log_block ≥ 12, so the k = 8 sparse-prefix branch at
+            // a rate below 1/2, with layers of fewer blocks than threads.
+            (14, 2, 3, 90),
+            // A level just under the gate (rate 1/8, 60 queries).
+            (13, 3, 3, 60),
         ];
         for (si, &(log_msg, log_inv_rate, log_int, n_queries)) in shapes.iter().enumerate() {
             let block_len = 1usize << (log_msg + log_inv_rate);
@@ -6639,6 +6699,41 @@ mod tests {
             assert_eq!(ntt.1, dense.1, "shape {si}: enforced_sum");
             assert_eq!(ntt.0, dense.0, "shape {si}: basis_poly");
         }
+    }
+
+    /// The multiplication-count gate takes the NTT whenever the earlier
+    /// `Q > 4·2^rate·log_block` rule did (so the first level never moves
+    /// back to the dense path). Under the rate-1/2 ladder with 183, 90, 60
+    /// queries it takes the first level and the second level from
+    /// `log_msg_cols = 12` (rate 1/4) up, and leaves the third level dense.
+    #[test]
+    fn induce_cost_gate_extends_the_old_rule() {
+        for log_msg in 0..=26usize {
+            for log_inv_rate in 0..=6usize {
+                let log_block = log_msg + log_inv_rate;
+                for n_queries in [1usize, 30, 60, 90, 150, 183, 196, 300, 1000, 5000] {
+                    let old = log_msg >= 12
+                        && n_queries > 4 * (1usize << log_inv_rate) * log_block.max(1);
+                    if old {
+                        assert!(
+                            induce_ntt_is_cheaper(log_msg, log_inv_rate, n_queries),
+                            "log_msg={log_msg} rate={log_inv_rate} Q={n_queries}"
+                        );
+                    }
+                }
+            }
+        }
+        // First level (rate 1/2, 183 queries): log_msg 17 / 19.
+        assert!(induce_ntt_is_cheaper(17, 1, 183));
+        assert!(induce_ntt_is_cheaper(19, 1, 183));
+        // Second level (rate 1/4, 90 queries): log_msg 12, 14, 16.
+        assert!(induce_ntt_is_cheaper(12, 2, 90));
+        assert!(induce_ntt_is_cheaper(14, 2, 90));
+        assert!(induce_ntt_is_cheaper(16, 2, 90));
+        // Third level (rate 1/8, 60 queries) and deeper stay dense.
+        assert!(!induce_ntt_is_cheaper(11, 3, 60));
+        assert!(!induce_ntt_is_cheaper(13, 3, 60));
+        assert!(!induce_ntt_is_cheaper(10, 4, 45));
     }
 
     /// The sparse-prefix transpose must equal the baseline dense transpose on
