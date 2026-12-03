@@ -59,12 +59,14 @@ const MATERIALISED_LEVEL: usize = 3;
 const FUSED_UPPER_LEVELS: usize = 3;
 const PARALLEL_MIN_LANES: usize = 1 << 12;
 /// `log2` of the smallest grid (`t + s`) that reads its indices off the
-/// nibble rows. At `n = 22` (`t = 13`, `s = 9`) they measured 0.92× the
-/// gathers at one thread but 1.08× at ten, the excess also landing in
-/// phases outside the forest (column folds, Ligerito, ring switch) with
-/// the page faults unchanged; from `n = 23` on they win at every thread
-/// count.
-const NIBBLE_FROM: usize = 23;
+/// nibble rows. From `n = 20` (`t = 11`, `s = 9`), the smallest size
+/// measured, they win at every thread count: at `n = 20, 21, 22` the prove
+/// took 5.4, 7.0 and 10.4 % less than with the gathers on one thread and
+/// 2.4 to 6.2 % less on 6, 8, 10, 12 and 18, in the column folds and
+/// levels 0 to 3; from `n = 23` on they won already. Measured on an Apple
+/// M5 Pro (6 performance and 12 slower cores); a wrong value costs speed
+/// only.
+const NIBBLE_FROM: usize = 20;
 
 /// The per-position value tables of one level after some folds, flat:
 /// position `q` owns `data[q·len..(q+1)·len]`.
