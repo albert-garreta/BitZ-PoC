@@ -928,11 +928,16 @@ impl<'a> Forest<'a> {
 
     /// Levels 5..t−1 into the (empty, pre-sized) `arena`, each at its
     /// [`Forest::upper_region`]: the first `fused` of them from level-4
-    /// rows computed 64 columns at a time into a task-local buffer and never
-    /// stored — a task owns level 4's rows `y0 + b·2^{t−4−fused}` for every
-    /// `b`, the whole subtree above row `y0` of level `4 + fused`, so every
-    /// product it emits reads rows it computed itself — and the levels
-    /// above those as products of the level below. Level 4 itself is
+    /// rows computed into task-local buffers and never stored — a task owns
+    /// level 4's rows `y0 + b·2^{t−4−fused}` for every `b`, the whole
+    /// subtree above row `y0` of level `4 + fused`, so every product it
+    /// emits reads rows it computed itself — and the levels above those as
+    /// products of the level below. A task goes through its subtree a pair
+    /// of level-4 rows at a time: both rows in full, their product as a row
+    /// of level 5, then each row above whose two inputs that pair completes.
+    /// So the two tables of a level-4 row serve the whole row while they are
+    /// in L1 (not sixteen tables per 64 columns), and the arena is written a
+    /// whole row at a time (not seven rows 1 KB at a time). Level 4 itself is
     /// rebuilt into the arena when its turn comes
     /// ([`Forest::product_level_into`]).
     fn upper_levels_into(&self, tables: &Tables, arena: &mut Vec<Gf>, fused: usize) {
@@ -965,45 +970,49 @@ impl<'a> Forest<'a> {
                 RowsPtr::new(level, cols)
             })
             .collect();
+        // Row `y0 + b·sub` of level `4 + i` is the product of rows `b` and
+        // `b + 2^{fused−i}` (each `y0 + ·sub`) of level `3 + i`, so level-4
+        // pair `bp` gives row `bp` of level 5. Taking the pairs in
+        // bit-reversed order, pair `k` completes row `bp mod 2^{fused−i}` of
+        // level `4 + i` for each `i ≥ 2` whose `i − 1` low bits of `k` are
+        // all set: the other input was completed `2^{i−2}` pairs earlier.
+        let pairs = 1usize << (fused - 1);
         cfg_into_iter!(0..sub, 1).for_each(|y0| {
-            let mut l4 = [[MaybeUninit::<Gf>::uninit(); 64]; 1 << FUSED_UPPER_LEVELS];
-            for g in 0..groups {
-                let base_c = g << 6;
-                let width = 64.min(cols - base_c);
-                let range = base_c..base_c + width;
-                for (b, row) in l4.iter_mut().enumerate().take(1 << fused) {
-                    let y = y0 + b * sub;
-                    let tab = [tables.at(y), tables.at(y | (1 << (t - ell - 1)))];
+            let mut l4: [Box<[MaybeUninit<Gf>]>; 2] =
+                std::array::from_fn(|_| Box::new_uninit_slice(cols));
+            for k in 0..pairs {
+                let bp = (0..fused - 1).fold(0, |bp, j| bp | ((k >> j) & 1) << (fused - 2 - j));
+                for (side, row) in l4.iter_mut().enumerate() {
                     // This task owns rows `y0 + b·sub`.
-                    let pats = self.jit_patterns(ell, y, g, nib);
-                    kernels::jit_product_group(tab, &pats, &mut row[..width]);
+                    let y = y0 + (bp + side * pairs) * sub;
+                    let tab = [tables.at(y), tables.at(y | (1 << (t - ell - 1)))];
+                    for g in 0..groups {
+                        let base_c = g << 6;
+                        let width = 64.min(cols - base_c);
+                        let pats = self.jit_patterns(ell, y, g, nib);
+                        kernels::jit_product_group(tab, &pats, &mut row[base_c..base_c + width]);
+                    }
                 }
-                for i in 1..=fused {
-                    let half = 1usize << (fused - i);
-                    for bp in 0..half {
-                        let y = y0 + bp * sub;
-                        // SAFETY: the level-4 segments were written just
-                        // above (their first `width` slots); slots `range` of
-                        // rows `y` and `y + half·sub` of level `3 + i > 4`
-                        // were written by this task in this group's
-                        // iteration; row `y` of level `4 + i` belongs to it
-                        // alone.
-                        unsafe {
-                            let (a, b): (&[Gf], &[Gf]) = if i == 1 {
-                                (
-                                    init_prefix(&l4[bp], width),
-                                    init_prefix(&l4[bp + half], width),
-                                )
-                            } else {
-                                let below = &above[i - 2];
-                                (
-                                    below.row_init(y, range.clone()),
-                                    below.row_init(y + half * sub, range.clone()),
-                                )
-                            };
-                            let o = above[i - 1].row(y, range.clone());
-                            kernels::product_into(a, b, o);
+                // SAFETY: both level-4 rows were written in full just above;
+                // the rows of level `3 + i > 4` read below were written by
+                // this task, at this pair or an earlier one, and the rows
+                // written belong to it alone.
+                unsafe {
+                    let [a, b] = [&l4[0], &l4[1]]
+                        .map(|row| std::slice::from_raw_parts(row.as_ptr().cast::<Gf>(), cols));
+                    kernels::product_into(a, b, above[0].row(y0 + bp * sub, 0..cols));
+                    for i in 2..=fused {
+                        if (k >> (i - 2)) & 1 == 0 {
+                            break;
                         }
+                        let half = 1usize << (fused - i);
+                        let y = y0 + (bp & (half - 1)) * sub;
+                        let below = &above[i - 2];
+                        kernels::product_into(
+                            below.row_init(y, 0..cols),
+                            below.row_init(y + half * sub, 0..cols),
+                            above[i - 1].row(y, 0..cols),
+                        );
                     }
                 }
             }
@@ -1709,18 +1718,6 @@ fn level_up_into(lower: &[Gf], out: &mut [MaybeUninit<Gf>]) {
         });
 }
 
-/// The first `len` slots of `buf` as values.
-///
-/// # Safety
-/// Those slots must have been written.
-#[inline]
-unsafe fn init_prefix(buf: &[MaybeUninit<Gf>; 64], len: usize) -> &[Gf] {
-    debug_assert!(len <= 64);
-    // SAFETY: in bounds; `MaybeUninit<Gf>` has `Gf`'s layout and the prefix
-    // is initialised per the contract.
-    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<Gf>(), len) }
-}
-
 /// Row access into an uninitialised level for tasks that own disjoint
 /// rows: `row(y, range)` is row `y`'s slots in the column range `range`,
 /// `row_init(y, range)` the same slots once written, so no value view
@@ -2382,6 +2379,62 @@ mod tests {
             for (nibble, p, c, n) in &runs[1..] {
                 assert_eq!((p, c), (point, claim), "t={t} s={s} nibble={nibble}");
                 assert!(n == narg, "transcript t={t} s={s} nibble={nibble}");
+            }
+        }
+    }
+
+    /// The build pass gives levels 5..t−1 the products the materialised path
+    /// gives (level 3 off the bits, each level above the products of the one
+    /// below), at every depth of fusing the pass allows, with and without
+    /// the nibble rows.
+    #[test]
+    fn upper_levels_match_the_materialised_levels() {
+        for (t, s) in [
+            (6usize, 0usize),
+            (6, 7),
+            (7, 1),
+            (7, 6),
+            (8, 5),
+            (9, 7),
+            (10, 3),
+            (11, 6),
+        ] {
+            let (packed, images) = random_grid(t, s, (t * 7919 + s) as u64);
+            let ell = MATERIALISED_LEVEL;
+            for nibble in [false, true] {
+                let mode = PatternMode {
+                    nibble,
+                    nibble_from: 0,
+                };
+                let forest = Forest::new(t, s, &packed, &images).with_patterns(mode);
+                // `levels[i]` is level `3 + i`.
+                let mut levels = vec![forest.materialise_level(ell)];
+                for _ in ell + 1..t {
+                    let next = level_up(&levels[levels.len() - 1]);
+                    levels.push(next);
+                }
+                let tables = forest.fold_table(ell, 0, &[]);
+                let cap = 1usize << (t - ell - 1 + s);
+                for fused in 1..=t - ell - 2 {
+                    // Two arenas whose free slots hold different poisons, so
+                    // that a slot read before the pass writes it, or never
+                    // written, cannot hold the right value in both.
+                    let poisons = [Gf::new(0xDEAD_BEEF, 0xFEED_F00D), Gf::new(u64::MAX, 1)];
+                    let arenas = poisons.map(|poison| {
+                        let mut arena = vec![poison; cap];
+                        arena.clear();
+                        forest.upper_levels_into(&tables, &mut arena, fused);
+                        arena
+                    });
+                    let label = format!("t={t} s={s} nibble={nibble} fused={fused}");
+                    assert!(arenas[0] == arenas[1], "{label}: a slot kept its poison");
+                    for level in ell + 2..t {
+                        assert!(
+                            arenas[0][forest.upper_region(level)] == levels[level - ell][..],
+                            "{label} level={level}"
+                        );
+                    }
+                }
             }
         }
     }
