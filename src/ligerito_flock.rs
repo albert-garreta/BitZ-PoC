@@ -74,8 +74,8 @@ impl<T: Transcript + Send> Challenger for ZincChallenger<'_, T> {
         // the nonce space in order and the running minimum hit ends the
         // scan — exactly the serial scan's nonce, so the transcript stays
         // byte-identical. The expected serial cost is 2^bits compressions
-        // (four-lane NEON kernel). Below ~2^12 expected attempts the
-        // thread broadcast outweighs the win — stay serial there.
+        // (four-lane NEON kernel). Below ~2^12 expected attempts waking the
+        // pool outweighs the win — stay serial there.
         #[cfg(feature = "parallel")]
         let nonce = if bits == 0 {
             0

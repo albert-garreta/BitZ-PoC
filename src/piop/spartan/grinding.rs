@@ -242,7 +242,7 @@ pub fn find_grinding_nonce(seed: &GrindingSeed, bits: u32) -> Result<u64, Grindi
 
     #[cfg(feature = "parallel")]
     {
-        // Below this point the pool broadcast exceeds the expected search.
+        // Below this point waking the pool costs more than the expected search.
         const PARALLEL_SEARCH_MIN_BITS: u32 = 12;
         if bits >= PARALLEL_SEARCH_MIN_BITS {
             return find_grinding_nonce_parallel(seed, bits);
