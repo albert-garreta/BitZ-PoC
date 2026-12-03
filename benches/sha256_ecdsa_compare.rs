@@ -286,6 +286,11 @@ struct BitzDetails {
     /// smallest valid nonce, so the search hashed `nonce + 1` candidates.
     #[serde(skip_serializing_if = "Option::is_none")]
     round1_nonce: Option<u64>,
+    /// The opening's proof-of-work searches while proving
+    /// (`bitz::take_grind_clock`): milliseconds, candidates hashed and
+    /// searches, for the native schedule and the Ligerito challenges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grind_clock: Option<Value>,
     security: Value,
     circuit: Value,
 }
@@ -563,6 +568,7 @@ fn bitz(args: &Args, fixture: &Fixture, mode: OuterMode) -> Result<()> {
         // The warm-up proof records the prover's size marks (a few per
         // proof) for its size breakdown; the timed samples record none.
         bitz::bitz::record_size_marks(trial == 0);
+        let _ = bitz::bitz::take_grind_clock();
         let proof = timed!(recording, "benchmark:protocol").in_scope(|| {
             prove_sha256_ecdsa(
                 &mut prover_transcript,
@@ -575,6 +581,11 @@ fn bitz(args: &Args, fixture: &Fixture, mode: OuterMode) -> Result<()> {
         })?;
         let size_marks = bitz::bitz::take_size_marks();
         bitz::bitz::record_size_marks(false);
+        let [native_grind, flock_grind] = bitz::bitz::take_grind_clock();
+        let grind_clock = json!({
+            "native_ms": native_grind.0 as f64 / 1e6, "native_hashes": native_grind.1, "native_searches": native_grind.2,
+            "flock_ms": flock_grind.0 as f64 / 1e6, "flock_hashes": flock_grind.1, "flock_searches": flock_grind.2,
+        });
         drop(e2e);
         let codec = timed!(recording, "benchmark:codec");
         let proof_bytes = proof.to_bytes();
@@ -665,6 +676,7 @@ fn bitz(args: &Args, fixture: &Fixture, mode: OuterMode) -> Result<()> {
                     verify_phases_seconds: verify_phases,
                     size_parts,
                     round1_nonce: proof.round1_nonce(),
+                    grind_clock: Some(grind_clock),
                     security: json!({"model": "round-by-round-economic", "economic_bits": security.compute_economic_security_bits(),
                     "statistical_bits_lower_bound": security.compute_statistical_security_bits(), "projection_bits": prepared.projection_bits(),
                     // Each challenge block: raw soundness bits, proof-of-work bits, occurrences per proof.
@@ -882,6 +894,7 @@ mod reporting_tests {
                 verify_phases_seconds: vec![],
                 size_parts: None,
                 round1_nonce: None,
+                grind_clock: None,
                 security: json!({"bits":100}),
                 circuit: json!({}),
             },

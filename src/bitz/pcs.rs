@@ -2147,7 +2147,11 @@ impl Challenger for ProverChallenger<'_> {
         self.transcript.public_message(POW_TAG);
         self.transcript.public_message(&bits);
         let seed = super::codec::gf_to_bytes(self.transcript.verifier_message::<Gf>());
-        let nonce = find_pow(&seed, bits);
+        let nonce = if bits == 0 {
+            find_pow(&seed, bits)
+        } else {
+            super::clock_grind(super::GRIND_FLOCK, || find_pow(&seed, bits))
+        };
         self.transcript.prover_message(&nonce.to_le_bytes());
         nonce
     }

@@ -257,6 +257,39 @@ impl BitZVerifier {
     }
 }
 
+/// The opening's proof-of-work searches (diagnostic only): per source
+/// ([`GRIND_NATIVE`], [`GRIND_FLOCK`]) the nanoseconds spent, the candidates
+/// hashed (`nonce + 1`: every search returns the smallest valid nonce) and
+/// the searches run.
+static GRIND_CLOCK: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// The native challenge schedule's searches ([`grinding`]).
+pub(crate) const GRIND_NATIVE: usize = 0;
+/// The Ligerito (Flock) challenges' searches, including work-plan guards.
+pub(crate) const GRIND_FLOCK: usize = 1;
+
+/// Runs one proof-of-work search and adds it to the grinding clock.
+pub(crate) fn clock_grind(source: usize, search: impl FnOnce() -> u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let started = std::time::Instant::now();
+    let nonce = search();
+    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    GRIND_CLOCK[3 * source].fetch_add(nanos, Relaxed);
+    GRIND_CLOCK[3 * source + 1].fetch_add(nonce.saturating_add(1), Relaxed);
+    GRIND_CLOCK[3 * source + 2].fetch_add(1, Relaxed);
+    nonce
+}
+
+/// Takes and resets the grinding clock: `(nanoseconds, hashes, searches)`
+/// for the native schedule, then for the Ligerito challenges.
+pub fn take_grind_clock() -> [(u64, u64, u64); 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|source| {
+        let take = |i: usize| GRIND_CLOCK[3 * source + i].swap(0, Relaxed);
+        (take(0), take(1), take(2))
+    })
+}
+
 /// Proof-size accounting: `(stage, narg, hints)`, the bytes a prover had
 /// written when each stage ended, recorded only while
 /// [`record_size_marks`] is on (diagnostic only).
