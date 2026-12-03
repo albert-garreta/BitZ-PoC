@@ -94,6 +94,29 @@ impl NibbleRows {
         assert_eq!(exponents.len(), 1usize << t);
         assert_eq!(self.data.len(), rows * lanes);
         assert!(cols <= lanes);
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let acc = neon::column_sums(&self.data, h, lanes, exponents);
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        let acc = self.column_sums(h, lanes, exponents);
+        // Entry `64g + m` is column `64g + col_of(m)`.
+        let mut folds = vec![0u128; cols];
+        for (i, &a) in acc.iter().enumerate() {
+            let c = (i & !63) | super::kernels::col_of(i & 63);
+            if c < cols {
+                folds[c] = a;
+            }
+        }
+        folds
+    }
+
+    /// Entry `i`'s sum over the rows of [`NibbleRows::column_folds`], one row
+    /// at a time: the portable path (on aarch64 `neon::column_sums`).
+    #[cfg_attr(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        allow(dead_code)
+    )]
+    fn column_sums(&self, h: usize, lanes: usize, exponents: &[u128]) -> Vec<u128> {
+        let rows = 1usize << h;
         let fold_rows = |range: std::ops::Range<usize>, acc: &mut [u128]| {
             let mut lo = [0u128; 256];
             let mut hi = [0u128; 256];
@@ -138,15 +161,7 @@ impl NibbleRows {
             fold_rows(0..rows, &mut acc);
             acc
         };
-        // Entry `64g + m` is column `64g + col_of(m)`.
-        let mut folds = vec![0u128; cols];
-        for (i, &a) in acc.iter().enumerate() {
-            let c = (i & !63) | super::kernels::col_of(i & 63);
-            if c < cols {
-                folds[c] = a;
-            }
-        }
-        folds
+        acc
     }
 
     /// Whether these rows are the ones [`NibbleRows::new`] builds for `2^t`
@@ -352,9 +367,10 @@ mod neon {
     use std::mem::MaybeUninit;
 
     use core::arch::aarch64::{
-        uint8x16_t, vandq_u8, vbslq_u8, vdupq_n_u8, vld1q_u64, vld1q_u8, vorrq_u8, vqtbl1q_u8,
-        vreinterpretq_u8_u64, vshlq_n_u8, vshrq_n_u8, vsliq_n_u8, vsriq_n_u8, vst1q_u8,
-        vuzp1q_u8, vuzp2q_u8, vzip1q_u8, vzip2q_u8,
+        uint8x16_t, vaddw_high_u32, vaddw_u32, vandq_u8, vbslq_u8, vdupq_n_u8, vget_low_u32,
+        vld1q_u8, vld1q_u32, vld1q_u64, vorrq_u8, vqtbl1q_u8, vreinterpretq_u8_u64, vshlq_n_u8,
+        vshrq_n_u8, vsliq_n_u8, vsriq_n_u8, vst1q_u8, vst1q_u64, vuzp1q_u8, vuzp2q_u8, vzip1q_u8,
+        vzip2q_u8,
     };
 
     use super::Selector;
@@ -444,6 +460,138 @@ mod neon {
                         vst1q_u8(at[1].add(16 * w), vzip2q_u8(lo[w], hi[w]));
                     }
                 }
+            }
+        }
+    }
+
+    /// The entry sums of [`super::NibbleRows::column_folds`] (`Σ_y lo_y[e &
+    /// 0xFF] + hi_y[e >> 8]` over the rows, wrapping), four rows per sweep
+    /// over the entries: each row's two subset-sum tables are built by
+    /// doubling (`T[v + 2^u] = T[v] + w_u`), and each entry adds the four
+    /// rows' eight table values as 32-bit limbs into four 64-bit lanes, one
+    /// accumulator load and store per four rows. The limbs recombine to the
+    /// same `u128` sums: a lane gets two limbs below `2^32` per row, so with
+    /// fewer than `2^31` rows it does not wrap, and `Σ_k 2^{32k}·lane_k` is
+    /// the wrapping sum of the table values.
+    pub(super) fn column_sums(
+        data: &[u16],
+        h: usize,
+        lanes: usize,
+        exponents: &[u128],
+    ) -> Vec<u128> {
+        #[cfg(feature = "parallel")]
+        use rayon::prelude::*;
+
+        assert!(h < 31);
+        let rows = 1usize << h;
+        assert_eq!(data.len(), rows * lanes);
+        assert_eq!(exponents.len(), 16 << h);
+        let fold_rows = |range: std::ops::Range<usize>, acc: &mut [[u64; 4]]| {
+            let mut tables = [[0u128; 512]; 4];
+            let mut y = range.start;
+            while y < range.end {
+                let n = (range.end - y).min(4);
+                for (r, table) in tables.iter_mut().enumerate() {
+                    if r < n {
+                        let (lo, hi) = table.split_at_mut(256);
+                        subset_sums(lo, std::array::from_fn(|w| exponents[(y + r) | (w << h)]));
+                        subset_sums(
+                            hi,
+                            std::array::from_fn(|w| exponents[(y + r) | ((w + 8) << h)]),
+                        );
+                    } else {
+                        // Past the range: a row that adds nothing.
+                        table.fill(0);
+                    }
+                }
+                let entries: [&[u16]; 4] = std::array::from_fn(|r| {
+                    let y = y + r.min(n - 1);
+                    &data[y * lanes..(y + 1) * lanes]
+                });
+                sweep4(&tables, entries, acc);
+                y += n;
+            }
+        };
+        #[cfg(feature = "parallel")]
+        let acc = {
+            // Whole sweeps per task: a multiple of four rows.
+            let chunk = rows
+                .div_ceil(4 * rayon::current_num_threads().max(1))
+                .next_multiple_of(4);
+            (0..rows.div_ceil(chunk))
+                .into_par_iter()
+                .map(|i| {
+                    let mut acc = vec![[0u64; 4]; lanes];
+                    fold_rows(i * chunk..((i + 1) * chunk).min(rows), &mut acc);
+                    acc
+                })
+                .reduce(
+                    || vec![[0u64; 4]; lanes],
+                    |mut a, b| {
+                        for (x, y) in a.iter_mut().zip(b) {
+                            for (x, y) in x.iter_mut().zip(y) {
+                                *x += y;
+                            }
+                        }
+                        a
+                    },
+                )
+        };
+        #[cfg(not(feature = "parallel"))]
+        let acc = {
+            let mut acc = vec![[0u64; 4]; lanes];
+            fold_rows(0..rows, &mut acc);
+            acc
+        };
+        acc.iter()
+            .map(|a| {
+                u128::from(a[0])
+                    .wrapping_add(u128::from(a[1]) << 32)
+                    .wrapping_add(u128::from(a[2]) << 64)
+                    .wrapping_add(u128::from(a[3]) << 96)
+            })
+            .collect()
+    }
+
+    /// `table[v] = Σ_{u ∈ v} weights[u]` (wrapping) over the 256 subsets `v`.
+    #[inline(always)]
+    fn subset_sums(table: &mut [u128], weights: [u128; 8]) {
+        assert_eq!(table.len(), 256);
+        table[0] = 0;
+        for (u, &weight) in weights.iter().enumerate() {
+            let (done, rest) = table.split_at_mut(1 << u);
+            for (o, &d) in rest[..1 << u].iter_mut().zip(done.iter()) {
+                *o = d.wrapping_add(weight);
+            }
+        }
+    }
+
+    /// `acc[i][k] += limb k of tables[r][e & 0xFF] + limb k of
+    /// tables[r][256 + (e >> 8)]` over the four rows `r`, `e = entries[r][i]`.
+    #[inline(never)]
+    fn sweep4(tables: &[[u128; 512]; 4], entries: [&[u16]; 4], acc: &mut [[u64; 4]]) {
+        let lanes = acc.len();
+        assert!(entries.iter().all(|e| e.len() == lanes));
+        // SAFETY: every table index is below 512 (a byte, or 256 plus a
+        // byte) and every entry index below `lanes`, the length of `acc` and
+        // of each `entries[r]` by the assertion.
+        unsafe {
+            for i in 0..lanes {
+                let a = acc.get_unchecked_mut(i).as_mut_ptr();
+                let mut a01 = vld1q_u64(a);
+                let mut a23 = vld1q_u64(a.add(2));
+                for r in 0..4 {
+                    let e = usize::from(*entries[r].get_unchecked(i));
+                    let t = tables[r].as_ptr();
+                    let lo = vld1q_u32(t.add(e & 0xFF).cast::<u32>());
+                    let hi = vld1q_u32(t.add(256 + (e >> 8)).cast::<u32>());
+                    a01 = vaddw_u32(a01, vget_low_u32(lo));
+                    a23 = vaddw_high_u32(a23, lo);
+                    a01 = vaddw_u32(a01, vget_low_u32(hi));
+                    a23 = vaddw_high_u32(a23, hi);
+                }
+                vst1q_u64(a, a01);
+                vst1q_u64(a.add(2), a23);
             }
         }
     }
@@ -565,6 +713,37 @@ mod tests {
                 let data: Vec<u16> = data.iter().map(|e| unsafe { e.assume_init() }).collect();
                 assert_eq!(data, rows.data, "t={t} groups={groups} generic");
             }
+        }
+    }
+
+    /// The NEON column sums equal the portable ones, also where the sums
+    /// wrap and where a task has fewer than four rows.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn neon_column_sums_match_the_portable_ones() {
+        for (t, groups) in [(4usize, 1usize), (5, 2), (6, 1), (7, 3), (9, 2), (10, 1)] {
+            let h = t - 4;
+            let mut state = 0xC0DE_5EED ^ (t * 31 + groups) as u64;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let packed: Vec<Vec<u64>> = (0..groups)
+                .map(|_| (0..1usize << t).map(|_| next()).collect())
+                .collect();
+            // Exponents near 2^127, so the sums wrap.
+            let exponents: Vec<u128> = (0..1usize << t)
+                .map(|_| (u128::from(next()) << 64 | u128::from(next())) >> 1)
+                .collect();
+            let rows = NibbleRows::new(t, &packed, groups);
+            let lanes = groups * 64;
+            assert_eq!(
+                neon::column_sums(&rows.data, h, lanes, &exponents),
+                rows.column_sums(h, lanes, &exponents),
+                "t={t} groups={groups}"
+            );
         }
     }
 }
