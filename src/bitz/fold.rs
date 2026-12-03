@@ -329,9 +329,13 @@ impl BitZProver {
             None => fold_columns(shape, rows, claim.row_exponents()),
         });
         super::trace("  column folds", started);
-        for fold in &folds {
-            transcript.prover_message(&fold.to_le_bytes());
-        }
+        // All the 16-byte records in one message: the sponge absorbs a
+        // message's bytes with no framing and the narg string is their
+        // concatenation, so this writes and absorbs exactly what one
+        // message per fold does, without encoding each record twice into
+        // a fresh vector.
+        let records: Vec<u8> = folds.iter().flat_map(|fold| fold.to_le_bytes()).collect();
+        transcript.prover_message(&records.as_slice());
         let zeta = transcript.native_vector(super::grinding::Stage::FoldPoint, shape.log_columns());
         let started = std::time::Instant::now();
         let fold = finish(self.params(), self.comb(), claim, folds, zeta, None);
