@@ -1410,33 +1410,11 @@ pub fn inner_product(a: &[Gf128], b: &[Gf128]) -> Gf128 {
 /// the "vertical" and "horizontal" dimensions swapped. The BaseFold target is
 /// `T = ⟨s_hat_u, eq_ind(r'')⟩`.
 ///
-/// Naive O(128²) bit-extract implementation. NEON acceleration via bit
-/// transpose intrinsics is future work.
+/// The same matrix transpose as `TensorAlgebra::transpose`, on a copy.
 pub fn tensor_algebra_transpose(s_hat_v: &[Gf128]) -> Vec<Gf128> {
     assert_eq!(s_hat_v.len(), 1 << LOG_PACKING);
-    let mut s_hat_u = vec![Gf128::ZERO; 1 << LOG_PACKING];
-    for i_skip in 0..128 {
-        let elem = s_hat_v[i_skip];
-        // Iterate over the 128 bits b of `elem`; deposit into s_hat_u[b]'s bit i_skip.
-        for b in 0..64 {
-            if (elem.lo >> b) & 1 == 1 {
-                if i_skip < 64 {
-                    s_hat_u[b].lo |= 1u64 << i_skip;
-                } else {
-                    s_hat_u[b].hi |= 1u64 << (i_skip - 64);
-                }
-            }
-        }
-        for b in 0..64 {
-            if (elem.hi >> b) & 1 == 1 {
-                if i_skip < 64 {
-                    s_hat_u[64 | b].lo |= 1u64 << i_skip;
-                } else {
-                    s_hat_u[64 | b].hi |= 1u64 << (i_skip - 64);
-                }
-            }
-        }
-    }
+    let mut s_hat_u = s_hat_v.to_vec();
+    crate::pcs::tensor_algebra::square_transpose(&mut s_hat_u);
     s_hat_u
 }
 
@@ -2858,9 +2836,9 @@ pub fn eval_rs_eq_finish_from_prefix(
 /// - `q_i = 0`: `new_eval = (1 + z_i) · eval`
 /// - `q_i = 1`: `new_eval = z_i · eval`
 ///
-/// Both reduce to a single in-place `scale_vertical`, eliminating all the
-/// per-step clones, transposes, and additions of the general path. Each suffix
-/// step becomes one 128-mult instead of ~8 passes.
+/// Both reduce to a `scale_vertical`, eliminating all the per-step clones,
+/// transposes, and additions of the general path; the whole suffix is one
+/// scalar product and one pass of 128 multiplies.
 ///
 /// `y_bits` encodes the suffix as a bitmask: bit `j` is the j-th suffix coord.
 pub fn eval_rs_eq_finish_from_prefix_binary_q(
@@ -2874,18 +2852,17 @@ pub fn eval_rs_eq_finish_from_prefix_binary_q(
         z_vals_suffix.len() <= 32,
         "y_bits is u32; suffix > 32 not supported"
     );
-    let mut eval = prefix.clone();
+    // The suffix steps scale every element by one scalar each: multiply the
+    // scalars first and scale the 128 elements once.
+    let mut scalar = Gf128::ONE;
     for (j, &z_i) in z_vals_suffix.iter().enumerate() {
-        let scalar = if (y_bits >> j) & 1 == 1 {
+        scalar *= if (y_bits >> j) & 1 == 1 {
             z_i
         } else {
             Gf128::ONE + z_i
         };
-        for e in eval.elems.iter_mut() {
-            *e *= scalar;
-        }
     }
-    eval.fold_vertical(eq_r_dprime)
+    prefix.clone().scale_vertical(scalar).fold_vertical(eq_r_dprime)
 }
 
 #[cfg(test)]
@@ -3117,6 +3094,26 @@ mod tests {
             &mut ch_v,
         );
         assert!(matches!(res, Err(VerifyError::ClaimMismatch)));
+    }
+
+    /// `bit i of s_hat_u[b] == bit b of s_hat_v[i]`, the definition.
+    #[test]
+    fn transpose_exchanges_rows_and_columns() {
+        let mut rng = Rng::new(0x7A26);
+        let s_hat_v: Vec<Gf128> = (0..128).map(|_| rng.f128()).collect();
+        let s_hat_u = tensor_algebra_transpose(&s_hat_v);
+        let bit = |x: Gf128, b: usize| -> u64 {
+            if b < 64 {
+                (x.lo >> b) & 1
+            } else {
+                (x.hi >> (b - 64)) & 1
+            }
+        };
+        for i in 0..128 {
+            for b in 0..128 {
+                assert_eq!(bit(s_hat_u[b], i), bit(s_hat_v[i], b), "i={i} b={b}");
+            }
+        }
     }
 
     /// Tensor-algebra transpose is involutive (applying it twice returns the
