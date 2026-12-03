@@ -87,44 +87,99 @@ pub(crate) fn first_pow_nonce(prefix: &[u8], start: u64, end: u64, bits: u32) ->
     (start..end).find(|&n| pow_ok(prefix, n, bits))
 }
 
+/// How [`smallest_pow_nonce`] spreads a grind over the pool. Every setting
+/// returns the same nonce, the serial scan's; they only move the time.
+#[cfg(feature = "parallel")]
+#[derive(Clone, Copy, Debug)]
+struct PoolSearch {
+    /// Grinds of at most this many bits are scanned on the calling thread.
+    serial_bits: u32,
+    /// `log2` of the nonces a thread takes from the shared counter at a time.
+    chunk_log: u32,
+}
+
+#[cfg(feature = "parallel")]
+impl PoolSearch {
+    /// Measured on an Apple M5 Pro (6 performance and 12 slower cores) with
+    /// the pool's threads asleep, as they are after the serial stretch that
+    /// precedes most grinds, over 300 seeds per difficulty and 200 seeds of
+    /// a proof's 21 grinds (2 to 16 bits). Wrong values cost speed only.
+    ///
+    /// `serial_bits`: a grind of `2^10` expected attempts takes 17 µs on one
+    /// core, which is what waking the threads of a six-thread pool and
+    /// waiting for them costs; at 11 bits the pool wins (20 µs against 33).
+    /// The proof's grinds take the same time with 9 and with 10, and 1 %
+    /// longer with 11, on 2, 4 and 6 threads. On 18 threads, where the
+    /// wake-ups cost 95 µs, 11 is 4 % faster than 10.
+    ///
+    /// `chunk_log`: after a hit the caller waits for every other thread to
+    /// finish the chunk it is in, so chunks are short, `2^8` nonces or 4 µs.
+    /// On six threads a 12-bit grind takes 27 µs with them and 39 µs with
+    /// chunks of `2^10`, a 16-bit one 205 µs and 221 µs; chunks of `2^6`
+    /// gain 2 µs on the first and lose 9 µs on the second.
+    const MEASURED: Self = Self { serial_bits: 10, chunk_log: 8 };
+}
+
 /// The smallest nonce whose `blake3(prefix ‖ nonce_le)` has at least `bits`
-/// leading zero bits, scanned by every thread of the pool: threads take
-/// consecutive chunks of the nonce space from a shared counter and keep the
-/// running minimum hit; a thread stops once its next chunk starts at or
-/// above that minimum. Every chunk below the smallest hit's chunk is taken
-/// (the counter is monotonic) and scanned to completion, each chunk yields
-/// its own smallest hit, so the result is exactly the serial scan's nonce
-/// whatever the scheduling — a single thread running every task included.
-/// Unlike a wave-synchronised search, no chunk beyond the hit's is scanned
-/// except those already in flight. `None` once the `u64` nonce space is
-/// exhausted (a theoretical bound only).
+/// leading zero bits: exactly the serial scan's nonce, whatever the
+/// scheduling. `None` once the `u64` nonce space is exhausted (a theoretical
+/// bound only).
+///
+/// A small grind ([`PoolSearch::serial_bits`]), and every grind in a pool of
+/// one thread, is scanned on the calling thread. A larger one is scanned by
+/// the calling thread and by every other thread of the pool that is free to
+/// help: each takes consecutive chunks of the nonce space from a shared
+/// counter and keeps the running minimum hit, and stops once its next chunk
+/// starts at or above that minimum. Every chunk below the smallest hit's
+/// chunk is taken (the counter is monotonic) and scanned to completion, and
+/// each chunk yields its own smallest hit, so the minimum is the serial
+/// scan's nonce however many threads join and in whatever order. Unlike a
+/// wave-synchronised search, no chunk beyond the hit's is scanned except
+/// those already in flight. The helpers are tasks of a scope, not a
+/// broadcast: the caller starts scanning at once, a task that no thread
+/// picks up before the hit ends immediately on the caller, and a thread
+/// that is busy with other work does not hold the search back.
 #[cfg(feature = "parallel")]
 pub(crate) fn smallest_pow_nonce(prefix: &[u8], bits: u32) -> Option<u64> {
+    smallest_pow_nonce_with(prefix, bits, PoolSearch::MEASURED)
+}
+
+/// [`smallest_pow_nonce`] with the schedule explicit.
+#[cfg(feature = "parallel")]
+fn smallest_pow_nonce_with(prefix: &[u8], bits: u32, search: PoolSearch) -> Option<u64> {
     use std::sync::atomic::{AtomicU64, Ordering};
-    const CHUNK_LOG: u64 = 10;
+    // The last nonce of the space is excluded by the half-open ranges.
+    let last = || pow_ok(prefix, u64::MAX, bits).then_some(u64::MAX);
+    let threads = rayon::current_num_threads();
+    if bits <= search.serial_bits || threads == 1 {
+        return first_pow_nonce(prefix, 0, u64::MAX, bits).or_else(last);
+    }
+    let chunk_len = 1u64 << search.chunk_log;
     let next = AtomicU64::new(0);
     let best = AtomicU64::new(u64::MAX);
-    rayon::broadcast(|_| {
+    let scan = || {
         loop {
             let chunk = next.fetch_add(1, Ordering::Relaxed);
-            if chunk >= 1 << (64 - CHUNK_LOG) {
+            let Some(start) = chunk.checked_mul(chunk_len) else {
                 break;
-            }
-            let start = chunk << CHUNK_LOG;
+            };
             if start >= best.load(Ordering::Relaxed) {
                 break;
             }
-            if let Some(n) =
-                first_pow_nonce(prefix, start, start.saturating_add(1 << CHUNK_LOG), bits)
-            {
+            if let Some(n) = first_pow_nonce(prefix, start, start.saturating_add(chunk_len), bits) {
                 best.fetch_min(n, Ordering::Relaxed);
             }
         }
+    };
+    rayon::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(|_| scan());
+        }
+        scan();
     });
     let found = best.load(Ordering::Relaxed);
-    // The last nonce of the space is excluded by the half-open chunks.
-    if found == u64::MAX && !pow_ok(prefix, u64::MAX, bits) {
-        return None;
+    if found == u64::MAX {
+        return last();
     }
     Some(found)
 }
@@ -248,13 +303,15 @@ mod neon {
         bits: u32,
     ) -> Option<u64> {
         debug_assert!(prefix.len() % 4 == 0 && prefix.len() <= super::MAX_PREFIX_LEN);
-        let words: Vec<u32> = prefix
-            .chunks_exact(4)
-            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
-            .collect();
+        // On the stack: the pool search calls this once per chunk of nonces.
+        let mut words = [0u32; super::MAX_PREFIX_LEN / 4];
+        for (word, bytes) in words.iter_mut().zip(prefix.chunks_exact(4)) {
+            *word = u32::from_le_bytes(bytes.try_into().unwrap());
+        }
+        let words = &words[..prefix.len() / 4];
         let mut base = start;
         while base < end {
-            let w0 = first_words(&words, base);
+            let w0 = first_words(words, base);
             for (k, &w) in w0.iter().enumerate() {
                 let nonce = base.wrapping_add(k as u64);
                 if nonce >= end {
@@ -420,6 +477,43 @@ mod tests {
                         serial,
                         "len {len} seed {s} bits {bits}"
                     );
+                }
+            }
+        }
+    }
+
+    /// The pool search returns the serial scan's smallest nonce under every
+    /// schedule, in pools of one, two and six threads, for grinds of 2 to 14
+    /// bits and both seed widths: scanned on the caller, by the pool in
+    /// chunks of 8 to `2^20` nonces, and across the threshold between the two.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn pool_schedules_return_the_serial_minimum() {
+        let schedules = [
+            PoolSearch::MEASURED,
+            PoolSearch { serial_bits: 0, chunk_log: 10 },
+            PoolSearch { serial_bits: 0, chunk_log: 3 },
+            PoolSearch { serial_bits: 5, chunk_log: 5 },
+            PoolSearch { serial_bits: 16, chunk_log: 20 },
+        ];
+        for threads in [1usize, 2, 6] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            for s in 0..2u64 {
+                for len in [16usize, 32] {
+                    let seed = prefix(s + 900, len);
+                    for bits in 2u32..=14 {
+                        let serial = (0..u64::MAX).find(|&x| pow_ok(&seed, x, bits));
+                        for schedule in schedules {
+                            assert_eq!(
+                                pool.install(|| smallest_pow_nonce_with(&seed, bits, schedule)),
+                                serial,
+                                "threads {threads} len {len} seed {s} bits {bits} {schedule:?}"
+                            );
+                        }
+                    }
                 }
             }
         }
