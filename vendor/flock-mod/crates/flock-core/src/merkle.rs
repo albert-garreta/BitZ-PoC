@@ -99,6 +99,13 @@ mod sha256x4;
 #[path = "merkle/x86_64.rs"]
 mod sha256x4;
 
+/// Eight-message interleaved NEON BLAKE3 compression (two transposed 4-wide
+/// states in flight), from the kernel of f61284432. It fills the pipes the
+/// crate's latency-bound 4-wide backend leaves idle; see the module docs.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[path = "merkle/blake3_neon.rs"]
+mod blake3_neon;
+
 /// Global Merkle hash call/compression counters, enabled with
 /// `--features hash-count` (e.g. by `benches/verifier_hash_count.rs`).
 /// Relaxed atomics — exact totals, no ordering guarantees across threads.
@@ -300,6 +307,51 @@ fn blake3_platform() -> blake3::platform::Platform {
 /// vector; that has not been measured here.
 const BLAKE3_BATCH: usize = 16;
 
+/// Hash `data`, a run of `out.len()` contiguous `N`-byte messages, exactly as
+/// [`blake3_hash_many_crate`] does. On aarch64 every full group of eight
+/// messages goes through the interleaved two×4-wide NEON kernel
+/// ([`blake3_neon::hash8`]): the crate's NEON `hash_many` runs one 4-wide
+/// state, whose G chain leaves the vector pipes half idle, and a second
+/// independent state fills them. The tail (fewer than eight messages) and
+/// every other target take the crate's path. The kernel computes the same
+/// chaining values (`blake3_neon8_matches_crate`).
+#[inline]
+fn blake3_hash_many<const N: usize>(
+    data: &[u8],
+    out: &mut [Hash],
+    flags: u8,
+    flags_start: u8,
+    flags_end: u8,
+) {
+    assert_eq!(data.len(), out.len() * N, "one N-byte message per output");
+    // The kernel compresses whole 64-byte blocks of one chunk.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let (data, out) = if N % 64 == 0 && (64..=1024).contains(&N) {
+        let full = out.len() / 8 * 8;
+        for i in (0..full).step_by(8) {
+            // SAFETY: messages `i..i + 8` are in-bounds `N`-byte rows of
+            // `data` (its length is asserted above and `i + 8 <= full`), each
+            // `N / 64` whole blocks; `out[i..i + 8]` is 256 writable bytes,
+            // `Hash` being `[u8; 32]` with no padding.
+            unsafe {
+                blake3_neon::hash8(
+                    data.as_ptr().add(i * N),
+                    N,
+                    N / 64,
+                    flags,
+                    flags_start,
+                    flags_end,
+                    out.as_mut_ptr().add(i) as *mut u8,
+                );
+            }
+        }
+        (&data[full * N..], &mut out[full..])
+    } else {
+        (data, out)
+    };
+    blake3_hash_many_crate::<N>(data, out, flags, flags_start, flags_end);
+}
+
 /// Drive `hash_many` over `data`, a run of `out.len()` contiguous `N`-byte
 /// messages, in [`BLAKE3_BATCH`]-wide calls. `flags`/`start`/`end` select the
 /// node type (chunk vs parent).
@@ -307,7 +359,7 @@ const BLAKE3_BATCH: usize = 16;
 /// Allocation-free: the pointer array lives on the stack, so unlike a
 /// `Vec`-per-call formulation this costs nothing per batch.
 #[inline]
-fn blake3_hash_many<const N: usize>(
+fn blake3_hash_many_crate<const N: usize>(
     data: &[u8],
     out: &mut [Hash],
     flags: u8,
@@ -948,6 +1000,95 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The 8-wide NEON kernel (and its crate-path tail) must be
+    /// byte-identical to the blake3 crate's `hash_many` for every message
+    /// size the batched paths dispatch on, at counts covering full groups,
+    /// tails, and both at once — for leaves, parents, and flag combinations.
+    /// The dispatching path and the crate's path alone are both checked.
+    #[test]
+    fn blake3_neon8_matches_crate() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as u8
+        };
+        fn run<const N: usize>(
+            neon8: bool,
+            data: &[u8],
+            count: usize,
+            f: u8,
+            fs: u8,
+            fe: u8,
+        ) -> Vec<Hash> {
+            let mut out = vec![[0u8; 32]; count];
+            let data = &data[..count * N];
+            if neon8 {
+                blake3_hash_many::<N>(data, &mut out, f, fs, fe);
+            } else {
+                blake3_hash_many_crate::<N>(data, &mut out, f, fs, fe);
+            }
+            out
+        }
+        fn reference<const N: usize>(
+            data: &[u8],
+            count: usize,
+            f: u8,
+            fs: u8,
+            fe: u8,
+        ) -> Vec<Hash> {
+            let mut out = vec![[0u8; 32]; count];
+            for (o, msg) in out.iter_mut().zip(data.chunks(N)) {
+                let input: &[u8; N] = msg.try_into().unwrap();
+                let mut bytes = [0u8; 32];
+                blake3_platform().hash_many(
+                    &[input],
+                    &BLAKE3_IV,
+                    0,
+                    blake3::IncrementCounter::No,
+                    f,
+                    fs,
+                    fe,
+                    &mut bytes,
+                );
+                *o = bytes;
+            }
+            out
+        }
+        macro_rules! check {
+            ($n:literal, $data:expr, $count:expr) => {
+                for (f, fs, fe) in [
+                    (0, BLAKE3_CHUNK_START, BLAKE3_CHUNK_END), // leaves
+                    (BLAKE3_PARENT, 0, 0),                     // parents
+                ] {
+                    let want = reference::<$n>($data, $count, f, fs, fe);
+                    for neon8 in [true, false] {
+                        assert_eq!(
+                            run::<$n>(neon8, $data, $count, f, fs, fe),
+                            want,
+                            "N={} count={} flags=({},{},{}) neon8={}",
+                            $n,
+                            $count,
+                            f,
+                            fs,
+                            fe,
+                            neon8,
+                        );
+                    }
+                }
+            };
+        }
+        let data: Vec<u8> = (0..24 * 1024).map(|_| next()).collect();
+        for count in [1usize, 3, 7, 8, 9, 15, 16, 17, 24] {
+            check!(64, &data, count);
+            check!(128, &data, count);
+            check!(256, &data, count);
+            check!(512, &data, count);
+        }
+        for count in [1usize, 7, 8, 9, 16] {
+            check!(1024, &data, count);
         }
     }
 
