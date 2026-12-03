@@ -196,7 +196,8 @@ pub(crate) fn prove(
     // Rows: the column-combined table against the row weights.
     let started = std::time::Instant::now();
     let passes_wide = layout.row_vars + layout.col_vars >= wide_from::PASS_BITS;
-    let mut combined = wide_if(passes_wide, || {
+    let combine_wide = layout.row_vars + layout.col_vars >= wide_from::COMBINE_BITS;
+    let mut combined = wide_if(combine_wide, || {
         if packed_cols.is_empty() {
             xi_combined_rows(&layout, rows_bits, w2)
         } else {

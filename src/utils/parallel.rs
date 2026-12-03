@@ -402,9 +402,14 @@ pub mod wide_from {
     /// A dense forest level (level 4 and up), by its entries `2^{t+s−ℓ}`.
     pub const DENSE_LEVEL_ENTRIES: usize = 21;
     /// One pass over the committed bits (the build of the upper levels, the
-    /// nibble rows, the column folds, the sumcheck's column combination and
-    /// row fold), by the committed bits.
+    /// nibble rows, the column folds and the sumcheck's row fold), by the
+    /// committed bits.
     pub const PASS_BITS: usize = 26;
+    /// The sumcheck's column combination, by the committed bits: narrow it
+    /// took 0.31 to 0.33 ms at `n = 26` against 0.36 to 0.43 wide; at
+    /// `n = 27` the two measured alike, and at `n = 28` it took 0.92 ms wide
+    /// against 1.14 narrow.
+    pub const COMBINE_BITS: usize = 27;
     /// The commitment (encoding and Merkle tree), by the committed bits.
     pub const COMMIT_BITS: usize = 25;
     /// The least committed bits at which the commitment enters a pool at
