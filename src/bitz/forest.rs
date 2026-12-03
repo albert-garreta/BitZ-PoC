@@ -517,8 +517,9 @@ impl<'a> Forest<'a> {
         }));
         let row = |y: usize, bk: &mut Buckets, acc: &mut [Gf; 64]| {
             bk.reset(4);
+            let mut idx = [[0u8; 64]; 4];
             for g in 0..groups {
-                let idx = self.pair_bytes(ell, kk, y, y_bits, g, nib);
+                self.pair_bytes(ell, kk, y, y_bits, g, nib, &mut idx);
                 let eq_g = &eq_t[g << 6..(g + 1) << 6];
                 kernels::scatter_add4([&mut bk.ll, &mut bk.hh, &mut bk.lh, &mut bk.hl], &idx, eq_g);
             }
@@ -553,18 +554,20 @@ impl<'a> Forest<'a> {
             }
             a
         };
+        // The fold's state is handed on by value after every row, so both
+        // parts of it are boxed: a row moves two pointers.
         #[cfg(feature = "parallel")]
         let cross = (0..rows)
             .into_par_iter()
             .with_min_len(1)
             .fold(
-                || (Buckets::new(), [Gf::zero(); 64]),
+                || (Buckets::new(), Box::new([Gf::zero(); 64])),
                 |(mut bk, mut acc), y| {
                     row(y, &mut bk, &mut acc);
                     (bk, acc)
                 },
             )
-            .map(|(_, acc)| acc)
+            .map(|(_, acc)| *acc)
             .reduce(|| [Gf::zero(); 64], add);
         #[cfg(not(feature = "parallel"))]
         let cross = {
@@ -581,8 +584,10 @@ impl<'a> Forest<'a> {
 
     /// The four pair bytes `ll, hh, lh, hl` of the last bit round (`nb = 4`)
     /// of level `ell` at row `y`, group `g` — each its O pattern low and its
-    /// E pattern high, as [`Forest::bit_row`] builds them.
+    /// E pattern high, as [`Forest::bit_row`] builds them — written over
+    /// `idx` (the caller's buffer, so a group neither clears nor copies it).
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn pair_bytes(
         &self,
         ell: usize,
@@ -591,12 +596,12 @@ impl<'a> Forest<'a> {
         y_bits: usize,
         g: usize,
         nib: Option<(&NibbleRows, &[Selector; 4])>,
-    ) -> [[u8; 64]; 4] {
-        let mut idx = [[0u8; 64]; 4];
+        idx: &mut [[u8; 64]; 4],
+    ) {
         if let Some((rows, sel)) = nib {
             // The last round's rows are below `2^{t−4}`: `q = 0`.
-            nibble::select(rows.block(y, g), sel, &mut idx);
-            return idx;
+            nibble::select(rows.block(y, g), sel, idx);
+            return;
         }
         let corner_y = |corner: usize| y | ((corner & 1) << y_bits);
         let mut tmp = [0u64; 8];
@@ -612,7 +617,6 @@ impl<'a> Forest<'a> {
             idx[2][m] = (idx[0][m] & 0xF0) | (idx[1][m] & 0x0F);
             idx[3][m] = (idx[1][m] & 0xF0) | (idx[0][m] & 0x0F);
         }
-        idx
     }
 
     /// A level at or below [`MATERIALISED_LEVEL`]: `k` rounds off the bits,
@@ -1410,18 +1414,20 @@ impl<'a> Forest<'a> {
         let mut words = [0u64; 8];
         let mut lh = [0u8; 64];
         let mut hl = [0u8; 64];
+        // The index blocks selected from the nibble rows, overwritten by
+        // every group.
+        let mut tuple = [[0u8; 64]; 1];
+        let mut pair = [[0u8; 64]; 4];
         let h = self.t - 4;
         let (q, yr) = (y >> h, y & ((1usize << h) - 1));
         for g in 0..groups {
             let eq_g = &eq_t[g << 6..(g + 1) << 6];
             if let Some((rows, BitSelectors::Tuple(sel))) = nib {
-                let mut idx = [[0u8; 64]; 1];
-                nibble::select(rows.block(yr, g), core::array::from_ref(&sel[q]), &mut idx);
-                kernels::scatter_add(&mut bk.tuples, &idx[0], eq_g);
+                nibble::select(rows.block(yr, g), core::array::from_ref(&sel[q]), &mut tuple);
+                kernels::scatter_add(&mut bk.tuples, &tuple[0], eq_g);
             } else if let Some((rows, BitSelectors::Pairs(sel))) = nib {
-                let mut idx = [[0u8; 64]; 4];
-                nibble::select(rows.block(yr, g), sel, &mut idx);
-                kernels::scatter_add4([&mut bk.ll, &mut bk.hh, &mut bk.lh, &mut bk.hl], &idx, eq_g);
+                nibble::select(rows.block(yr, g), sel, &mut pair);
+                kernels::scatter_add4([&mut bk.ll, &mut bk.hh, &mut bk.lh, &mut bk.hl], &pair, eq_g);
             } else if nb <= 2 {
                 // Tuple byte: corner `i`'s pattern at bits `i·nb..`.
                 words = [0u64; 8];
@@ -1484,27 +1490,42 @@ impl<'a> Forest<'a> {
 
 /// The per-task bucket store of the bit rounds: 256 entries each so every
 /// byte index is in bounds; only the used prefixes are cleared per row.
+/// One allocation (rayon builds a store for every split of a region), with
+/// the four pair histograms adjacent.
+#[repr(C)]
 struct Buckets {
-    tuples: Vec<Gf>,
-    ll: Vec<Gf>,
-    lh: Vec<Gf>,
-    hl: Vec<Gf>,
-    hh: Vec<Gf>,
+    tuples: [Gf; 256],
+    ll: [Gf; 256],
+    lh: [Gf; 256],
+    hl: [Gf; 256],
+    hh: [Gf; 256],
 }
 
 impl Buckets {
-    fn new() -> Self {
-        let fresh = || vec![Gf::zero(); 256];
-        Self {
-            tuples: fresh(),
-            ll: fresh(),
-            lh: fresh(),
-            hl: fresh(),
-            hh: fresh(),
-        }
+    fn new() -> Box<Self> {
+        let fresh = [Gf::ZERO; 256];
+        Box::new(Self {
+            tuples: fresh,
+            ll: fresh,
+            lh: fresh,
+            hl: fresh,
+            hh: fresh,
+        })
     }
 
     fn reset(&mut self, nb: usize) {
+        if nb == 4 {
+            // Width 4 uses the pair histograms in full: four fills of a
+            // constant size with the zero constant, which compile to block
+            // clears (16 KB in all) where the prefix fills below are a
+            // store loop per entry. Every row of the levels' last bit
+            // round comes through here.
+            self.ll = [Gf::ZERO; 256];
+            self.lh = [Gf::ZERO; 256];
+            self.hl = [Gf::ZERO; 256];
+            self.hh = [Gf::ZERO; 256];
+            return;
+        }
         let pairs = 1usize << (2 * nb);
         let zero = Gf::zero();
         if nb <= 2 {
