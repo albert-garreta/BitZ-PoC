@@ -230,6 +230,12 @@ pub(crate) use backend::jit_bucket_group;
 /// each bucket reduced once — the row's `(Σ end, Σ inf)`.
 pub(crate) use backend::jit_bucket_finish;
 
+/// [`jit_bucket_finish`] for nibble-additive E tables (`T[x | y << 4] =
+/// T[x] + T[y << 4] + T[0]`): `Σ_a T[a]·B[a] = Σ_x T[x]·Σ_y B[x | y << 4] +
+/// Σ_{y ≥ 1} (T[y << 4] + T[0])·Σ_x B[x | y << 4]`, so each bucket array
+/// costs 31 products of its marginals instead of 256 — the same sums.
+pub(crate) use backend::jit_bucket_finish_nibbles;
+
 /// One group of the second just-in-time dense round: corner
 /// `i = p·4 + b1·2 + b2` (`p` the half, `b1` the bit folded with `rho`,
 /// `b2` this round's bit); writes the folded values
@@ -471,6 +477,40 @@ pub(crate) mod generic {
             for a in 0..256 {
                 let v = <Gf as WideMulAcc>::from_wide(b[a].clone());
                 <Gf as WideMulAcc>::wide_add_assign(&mut acc, &<Gf as WideMulAcc>::mul_wide(&t[a], &v));
+            }
+            acc
+        };
+        let t_end = if send_one { tab_e[1] } else { tab_e[0] };
+        let end = contract(t_end, &bk.end);
+        let mut inf = contract(tab_e[0], &bk.inf_lo);
+        <Gf as WideMulAcc>::wide_add_assign(&mut inf, &contract(tab_e[1], &bk.inf_hi));
+        (<Gf as WideMulAcc>::from_wide(end), <Gf as WideMulAcc>::from_wide(inf))
+    }
+
+    pub(crate) fn jit_bucket_finish_nibbles(
+        tab_e: [&[Gf]; 2],
+        send_one: bool,
+        bk: &SumBuckets,
+    ) -> (Gf, Gf) {
+        let zero = Gf::zero();
+        let contract = |t: &[Gf], b: &[Wide]| -> Wide {
+            let mut acc = <Gf as WideMulAcc>::wide_zero(&zero);
+            // The reduced sum of the sixteen buckets `b[index(i)]`.
+            let marginal = |index: [usize; 16]| -> Gf {
+                let mut sum = <Gf as WideMulAcc>::wide_zero(&zero);
+                for a in index {
+                    <Gf as WideMulAcc>::wide_add_assign(&mut sum, &b[a]);
+                }
+                <Gf as WideMulAcc>::from_wide(sum)
+            };
+            for x in 0..16 {
+                let lo = marginal(std::array::from_fn(|y| x | (y << 4)));
+                <Gf as WideMulAcc>::wide_add_assign(&mut acc, &<Gf as WideMulAcc>::mul_wide(&t[x], &lo));
+            }
+            for y in 1..16 {
+                let hi = marginal(std::array::from_fn(|x| x | (y << 4)));
+                let weight = t[y << 4] + t[0];
+                <Gf as WideMulAcc>::wide_add_assign(&mut acc, &<Gf as WideMulAcc>::mul_wide(&weight, &hi));
             }
             acc
         };
@@ -1182,6 +1222,69 @@ pub(crate) mod neon {
         }
     }
 
+    /// The sum of the sixteen `(t_lo, t_mid)` buckets `table[index(i)]`,
+    /// two at a time, folded once (reduction is `F₂`-linear). Indices must
+    /// be below `table.len()`.
+    #[inline(always)]
+    unsafe fn bucket_marginal(
+        table: &[[u64; 4]],
+        index: impl Fn(usize) -> usize,
+        g: uint64x2_t,
+        z: uint64x2_t,
+    ) -> uint64x2_t {
+        // SAFETY: as `neon::pmull_lo`; the caller bounds the indices.
+        unsafe {
+            let at = |i: usize| -> (uint64x2_t, uint64x2_t) {
+                let e = table.get_unchecked(index(i));
+                (vld1q_u64(e.as_ptr()), vld1q_u64(e.as_ptr().add(2)))
+            };
+            let (mut l, mut m) = at(0);
+            for i in (1..15).step_by(2) {
+                let (a, b) = (at(i), at(i + 1));
+                l = xor3(l, a.0, b.0);
+                m = xor3(m, a.1, b.1);
+            }
+            let last = at(15);
+            fold_x64(veorq_u64(l, last.0), veorq_u64(m, last.1), g, z)
+        }
+    }
+
+    /// Each marginal is folded once and multiplied by its table entry.
+    pub(crate) fn jit_bucket_finish_nibbles(
+        tab_e: [&[Gf]; 2],
+        send_one: bool,
+        bk: &SumBuckets,
+    ) -> (Gf, Gf) {
+        assert!(tab_e[0].len() >= 256 && tab_e[1].len() >= 256);
+        assert_eq!(bk.data.len(), 3 * 256);
+        // SAFETY: as `neon::pmull_lo`; indices below 256.
+        unsafe {
+            let g = vdupq_n_u64(0x87);
+            let z = vdupq_n_u64(0);
+            let contract = |t: &[Gf], table: &[[u64; 4]]| -> Acc {
+                let mut acc_a = acc_zero();
+                let mut acc_b = acc_zero();
+                for x in 0..16 {
+                    let lo = bucket_marginal(table, |y| x | (y << 4), g, z);
+                    acc_add(&mut acc_a, clmul_256(ld(t.get_unchecked(x)), lo));
+                }
+                let t0 = ld(t.get_unchecked(0));
+                for y in 1..16 {
+                    let hi = bucket_marginal(table, |x| x | (y << 4), g, z);
+                    let weight = veorq_u64(ld(t.get_unchecked(y << 4)), t0);
+                    acc_add(&mut acc_b, clmul_256(weight, hi));
+                }
+                acc_add(&mut acc_a, acc_b);
+                acc_a
+            };
+            let t_end = if send_one { tab_e[1] } else { tab_e[0] };
+            let end = contract(t_end, &bk.data[..256]);
+            let mut inf = contract(tab_e[0], &bk.data[256..512]);
+            acc_add(&mut inf, contract(tab_e[1], &bk.data[512..768]));
+            (to_elt(end), to_elt(inf))
+        }
+    }
+
     /// The endpoint corner is the same for the whole round, so each choice
     /// has its own loop.
     #[allow(clippy::too_many_arguments)]
@@ -1677,6 +1780,52 @@ mod tests {
             let want = want.finish();
             assert_eq!(jit_bucket_finish(tab_e, send_one, &bk), want, "send_one {send_one}");
             let got = generic::jit_bucket_finish(tab_e, send_one, &portable);
+            assert_eq!(got, want, "portable send_one {send_one}");
+        }
+    }
+
+    #[test]
+    fn nibble_finish_matches_the_full_one() {
+        // E tables that are outer sums of nibble tables; O tables arbitrary.
+        let additive = |seed: u64| -> Vec<Gf> {
+            let (lo, hi) = (elements(16, seed), elements(16, seed + 1));
+            (0..256).map(|a| lo[a & 15] + hi[a >> 4]).collect()
+        };
+        let tabs = [additive(190), additive(192), elements(256, 194), elements(256, 195)];
+        let mut state = 0x0F1E_2D3C_4B5A_6978u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for send_one in [false, true] {
+            let mut bk = SumBuckets::new();
+            bk.clear();
+            let mut portable = generic::SumBuckets::new();
+            portable.clear();
+            for g in 0..3 {
+                let pats: [[u8; 64]; 4] =
+                    std::array::from_fn(|_| std::array::from_fn(|_| (next() >> 29) as u8));
+                let eq = elements(64, 196 + g);
+                let tab_o = [&tabs[2][..], &tabs[3][..]];
+                jit_bucket_group(tab_o, &pats, &weights(&eq), send_one, &mut bk);
+                generic::jit_bucket_group(
+                    tab_o,
+                    &pats,
+                    &portable_weights(&eq),
+                    send_one,
+                    &mut portable,
+                );
+            }
+            let tab_e = [&tabs[0][..], &tabs[1][..]];
+            let want = jit_bucket_finish(tab_e, send_one, &bk);
+            assert_eq!(
+                jit_bucket_finish_nibbles(tab_e, send_one, &bk),
+                want,
+                "send_one {send_one}"
+            );
+            let got = generic::jit_bucket_finish_nibbles(tab_e, send_one, &portable);
             assert_eq!(got, want, "portable send_one {send_one}");
         }
     }

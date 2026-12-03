@@ -71,6 +71,11 @@ const NIBBLE_FROM: usize = 23;
 pub(crate) struct Tables {
     data: Vec<Gf>,
     len: usize,
+    /// Every table is 256 entries, the outer sum of a table on the index's
+    /// low nibble and one on its high nibble, so `T[x | y << 4] = T[x] +
+    /// T[y << 4] + T[0]` (the folded tables of levels below
+    /// [`MATERIALISED_LEVEL`]; level 3's own tables are products).
+    nibble_sums: bool,
 }
 
 impl Tables {
@@ -815,7 +820,13 @@ impl<'a> Forest<'a> {
         }
         // SAFETY: `position_table` wrote all `len` slots of every position.
         unsafe { buf.set_len(positions * len) };
-        Tables { data: buf, len }
+        Tables {
+            data: buf,
+            len,
+            // The outer sums of `position_table`: the factors in the low
+            // nibble, then those in the high one.
+            nibble_sums: kk >= 1 && len == 256,
+        }
     }
 
     /// Every position's table of [`Forest::fold_table_in`] for a fixed
@@ -1160,7 +1171,11 @@ impl<'a> Forest<'a> {
                     bk,
                 );
             }
-            let (end, inf) = kernels::jit_bucket_finish([tab[0], tab[1]], send_one, bk);
+            let (end, inf) = if tables.nibble_sums {
+                kernels::jit_bucket_finish_nibbles([tab[0], tab[1]], send_one, bk)
+            } else {
+                kernels::jit_bucket_finish([tab[0], tab[1]], send_one, bk)
+            };
             let w = eq_y[y1];
             (end * w, inf * w)
         };
@@ -2304,6 +2319,16 @@ mod tests {
                 forest.fold_table_in(ell, kk, &r, stale.clone()),
             ] {
                 assert_eq!(tables.len, 1usize << (nb << kk));
+                assert_eq!(tables.nibble_sums, kk >= 1 && tables.len == 256);
+                if tables.nibble_sums {
+                    for q in 0..1usize << (t - ell - kk) {
+                        let tab = tables.at(q);
+                        for a in 0..256 {
+                            let sum = tab[a & 15] + tab[a & 0xF0] + tab[0];
+                            assert_eq!(tab[a], sum, "nibble sums ell={ell} kk={kk} q={q} a={a}");
+                        }
+                    }
+                }
                 for q in 0..1usize << (t - ell - kk) {
                     let (p, y) = (q >> low_bits, q & ((1usize << low_bits) - 1));
                     for (x, &got) in tables.at(q).iter().enumerate() {
