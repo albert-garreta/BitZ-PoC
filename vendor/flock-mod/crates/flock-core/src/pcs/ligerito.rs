@@ -5357,7 +5357,7 @@ fn verify_level_opens(
     if queries.len() != opened_rows.len() {
         return false;
     }
-    let mut leaf_hashes: Vec<Hash> = Vec::with_capacity(opened_rows.len());
+    let mut leaves: Vec<&[u8]> = Vec::with_capacity(opened_rows.len());
     for row in opened_rows {
         if row.len() != expected_num_interleaved {
             return false;
@@ -5368,8 +5368,9 @@ fn verify_level_opens(
                 row.len() * core::mem::size_of::<Gf128>(),
             )
         };
-        leaf_hashes.push(merkle::hash_leaf(bytes, kind));
+        leaves.push(bytes);
     }
+    let leaf_hashes = merkle::hash_leaves_apart(&leaves, kind);
     merkle::verify_merkle_multi_proof(root, block_len, queries, &leaf_hashes, multi_proof, kind)
 }
 

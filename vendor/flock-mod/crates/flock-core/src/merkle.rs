@@ -527,6 +527,40 @@ fn hash_leaves(data: &[u8], leaf_size: usize, out: &mut [Hash], kind: HashKind) 
     }
 }
 
+/// [`hash_leaf`] of each of `leaves`, which lie apart in memory (the opened
+/// rows of a multi-proof). BLAKE3 leaves of one batchable size are copied
+/// side by side and hashed through the batched kernel; anything else is
+/// hashed one leaf at a time.
+pub fn hash_leaves_apart(leaves: &[&[u8]], kind: HashKind) -> Vec<Hash> {
+    let mut out = vec![[0u8; 32]; leaves.len()];
+    let leaf_size = leaves.first().map_or(0, |leaf| leaf.len());
+    if kind == HashKind::Blake3
+        && blake3_leaf_size_is_batchable(leaf_size)
+        && leaves.iter().all(|leaf| leaf.len() == leaf_size)
+    {
+        #[cfg(feature = "hash-count")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            hash_count::LEAF_CALLS.fetch_add(out.len() as u64, Relaxed);
+            hash_count::LEAF_COMPRESSIONS.fetch_add(
+                out.len() as u64 * hash_count::blocks(kind, leaf_size),
+                Relaxed,
+            );
+        }
+        let mut data = Vec::with_capacity(leaf_size * leaves.len());
+        for leaf in leaves {
+            data.extend_from_slice(leaf);
+        }
+        let batched = blake3_hash_many_leaves(&data, leaf_size, &mut out);
+        debug_assert!(batched);
+    } else {
+        for (hash, leaf) in out.iter_mut().zip(leaves) {
+            *hash = hash_leaf(leaf, kind);
+        }
+    }
+    out
+}
+
 /// Nodes per rayon task in the batched BLAKE3 paths: enough to amortize task
 /// dispatch over many `hash_many` calls, small enough to stay cache-resident.
 const BLAKE3_GROUP: usize = 1024;
@@ -959,8 +993,17 @@ pub fn verify_merkle_multi_proof(
     let mut proof_iter = proof.iter().copied();
     let mut level_len = num_leaves;
 
+    // A level's parents are hashed together: first the children of every
+    // parent, left then right, then [`hash_pairs_level`] over them. That is
+    // `hash_pair` of each pair, through the batched kernels the tree build
+    // uses; one pair at a time, BLAKE3 has no SIMD compression on aarch64.
+    let mut children: Vec<Hash> = Vec::with_capacity(2 * active.len());
+    let mut parents: Vec<Hash> = Vec::with_capacity(active.len());
+    let mut next: Vec<usize> = Vec::with_capacity(active.len());
+
     while level_len > 1 {
-        let mut next = Vec::with_capacity(active.len());
+        children.clear();
+        next.clear();
         let mut i = 0;
         while i < active.len() {
             let (p, h) = active[i];
@@ -980,9 +1023,15 @@ pub fn verify_merkle_multi_proof(
                 i += 1;
                 if p & 1 == 0 { (h, sib) } else { (sib, h) }
             };
-            next.push((p >> 1, hash_pair(&left, &right, kind)));
+            children.push(left);
+            children.push(right);
+            next.push(p >> 1);
         }
-        active = next;
+        parents.clear();
+        parents.resize(next.len(), [0u8; 32]);
+        hash_pairs_level(&children, &mut parents, kind);
+        active.clear();
+        active.extend(next.iter().copied().zip(parents.iter().copied()));
         level_len >>= 1;
     }
 
@@ -1680,6 +1729,95 @@ mod tests {
                     "multi-proof can't exceed sum of independent paths"
                 );
             }
+        }
+    }
+
+    /// Levels wider than one batch of the hash kernels, with the lone and
+    /// the paired positions mixed at every level.
+    #[test]
+    fn multi_proof_wide_levels_roundtrip() {
+        let n_leaves = 1024;
+        let leaf_size = 64;
+        let data = random_data(n_leaves, leaf_size, 77);
+        for kind in KINDS {
+            let tree = merkle_tree(&data, n_leaves, kind);
+            let root = *tree.last().unwrap();
+            for count in [1usize, 5, 37, 150, 600] {
+                let mut positions: Vec<usize> =
+                    (0..count).map(|i| (i * i * 31 + i * 7 + 3) % n_leaves).collect();
+                positions.sort_unstable();
+                positions.dedup();
+                let multi = merkle_multi_proof(&tree, n_leaves, &positions);
+                let leaves: Vec<&[u8]> = positions
+                    .iter()
+                    .map(|&p| &data[p * leaf_size..(p + 1) * leaf_size])
+                    .collect();
+                let mut leaf_hashes = hash_leaves_apart(&leaves, kind);
+                assert!(
+                    verify_merkle_multi_proof(
+                        &root,
+                        n_leaves,
+                        &positions,
+                        &leaf_hashes,
+                        &multi,
+                        kind
+                    ),
+                    "{kind}: {count} positions"
+                );
+                // One changed sibling anywhere in the proof, one changed leaf.
+                for at in [0, multi.len() / 2, multi.len() - 1] {
+                    let mut tampered = multi.clone();
+                    tampered[at][31] ^= 0x80;
+                    assert!(
+                        !verify_merkle_multi_proof(
+                            &root,
+                            n_leaves,
+                            &positions,
+                            &leaf_hashes,
+                            &tampered,
+                            kind
+                        ),
+                        "{kind}: {count} positions, sibling {at}"
+                    );
+                }
+                let last = leaf_hashes.len() - 1;
+                leaf_hashes[last][0] ^= 1;
+                assert!(
+                    !verify_merkle_multi_proof(
+                        &root,
+                        n_leaves,
+                        &positions,
+                        &leaf_hashes,
+                        &multi,
+                        kind
+                    ),
+                    "{kind}: {count} positions, leaf"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leaves_apart_hash_as_single_leaves() {
+        for kind in KINDS {
+            for leaf_size in [16usize, 64, 128, 256, 1024, 100] {
+                for count in [0usize, 1, 3, 4, 5, 17, 33] {
+                    let data = random_data(count, leaf_size, (leaf_size + count) as u64);
+                    let leaves: Vec<&[u8]> = data.chunks(leaf_size).collect();
+                    let expected: Vec<Hash> =
+                        leaves.iter().map(|leaf| hash_leaf(leaf, kind)).collect();
+                    assert_eq!(
+                        hash_leaves_apart(&leaves, kind),
+                        expected,
+                        "{kind} {leaf_size} {count}"
+                    );
+                }
+            }
+            // Leaves of different lengths take the single-leaf path.
+            let data = random_data(1, 448, 5);
+            let leaves: Vec<&[u8]> = vec![&data[..64], &data[64..192], &data[192..448]];
+            let expected: Vec<Hash> = leaves.iter().map(|leaf| hash_leaf(leaf, kind)).collect();
+            assert_eq!(hash_leaves_apart(&leaves, kind), expected, "{kind} mixed");
         }
     }
 
