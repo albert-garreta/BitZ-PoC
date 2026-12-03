@@ -206,6 +206,21 @@ impl PublicTranscript for VerifierState<'_> {
     }
 }
 
+impl<'a> VerifierState<'a> {
+    /// [`Self::hint_bytes`] without the copy: the byte string where it lies
+    /// in the proof.
+    pub(crate) fn hint_slice(&mut self, max_len: usize) -> VerificationResult<&'a [u8]> {
+        let mut rest = self.hints;
+        let len = u32::deserialize_from_narg(&mut rest)? as usize;
+        if len > max_len || rest.len() < len {
+            return Err(VerificationError);
+        }
+        let (bytes, rest) = rest.split_at(len);
+        self.hints = rest;
+        Ok(bytes)
+    }
+}
+
 impl VerifierState<'_> {
     /// Absorbs a message both parties already know; nothing is read.
     pub fn public_message<T: Encoding<[u8]> + ?Sized>(&mut self, message: &T) {
@@ -256,14 +271,7 @@ impl VerifierState<'_> {
 
     /// Reads one bounded, length-prefixed byte string from the hint stream.
     pub fn hint_bytes(&mut self, max_len: usize) -> VerificationResult<Vec<u8>> {
-        let mut rest = self.hints;
-        let len = u32::deserialize_from_narg(&mut rest)? as usize;
-        if len > max_len || rest.len() < len {
-            return Err(VerificationError);
-        }
-        let bytes = rest[..len].to_vec();
-        self.hints = &rest[len..];
-        Ok(bytes)
+        self.hint_slice(max_len).map(<[u8]>::to_vec)
     }
 
     /// Fails unless both the narg string and the hint stream were consumed

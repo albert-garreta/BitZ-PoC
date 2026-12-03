@@ -14,9 +14,10 @@ use flock_core::challenger::Challenger;
 use flock_core::merkle::{Hash, HashKind};
 use flock_core::pcs::commit::PcsParams;
 use flock_core::pcs::ligerito::{
-    LigeritoProfile, LigeritoProof, LigeritoSecurityConfig, ProverConfig, VerifierConfig,
-    embedded_security_config, recursive_prover_with_basis,
-    recursive_prover_with_basis_precomputed_round0, recursive_verifier_with_basis_succinct,
+    FinalProof, LigeritoProfile, LigeritoProof, LigeritoSecurityConfig, ProverConfig,
+    RecursiveProof, SumcheckMessage, VerifierConfig, embedded_security_config,
+    recursive_prover_with_basis, recursive_prover_with_basis_precomputed_round0,
+    recursive_verifier_with_basis_succinct,
 };
 use flock_core::pcs::pack::{LOG_PACKING, PACKING_WIDTH as CLAIM_COUNT};
 use flock_core::pcs::ring_switch::{
@@ -1159,11 +1160,99 @@ fn write_opening_proof(proof: &LigeritoProof, transcript: &mut ProverState) -> R
 
 fn read_opening_proof(transcript: &mut VerifierState<'_>) -> Result<LigeritoProof, VerifyError> {
     let proof_bytes = transcript
-        .hint_bytes(PROOF_HINT_LIMIT)
+        .hint_slice(PROOF_HINT_LIMIT)
         .map_err(|_| VerifyError::MalformedProof)?;
+    decode_opening_proof(proof_bytes)
+}
+
+/// The proof from the bytes `write_opening_proof` makes of it. A Merkle hash
+/// is 32 bytes on the wire, and the derived decoder of `[u8; 32]` reads them
+/// one at a time, each read with its own limit and end-of-input check: most
+/// of the decoding, for the few thousand hashes of a proof. With fixed-width
+/// integers the same 32 bytes are four little-endian words, so the `Wire*`
+/// types below repeat the proof field for field with its hashes read that
+/// way. The same byte strings decode, to the same proof.
+fn decode_opening_proof(bytes: &[u8]) -> Result<LigeritoProof, VerifyError> {
     proof_options()
-        .deserialize(&proof_bytes)
+        .deserialize::<WireProof>(bytes)
+        .map(LigeritoProof::from)
         .map_err(|_| VerifyError::MalformedProof)
+}
+
+struct WireHash(Hash);
+
+impl<'de> serde::Deserialize<'de> for WireHash {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let words = <[u64; 4] as serde::Deserialize>::deserialize(deserializer)?;
+        let mut hash = [0u8; 32];
+        for (bytes, word) in hash.chunks_exact_mut(8).zip(words) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        Ok(Self(hash))
+    }
+}
+
+fn hashes(wire: Vec<WireHash>) -> Vec<Hash> {
+    wire.into_iter().map(|hash| hash.0).collect()
+}
+
+#[derive(serde::Deserialize)]
+struct WireLevel {
+    opened_rows: Vec<Vec<Gf>>,
+    merkle_proof: Vec<WireHash>,
+}
+
+impl From<WireLevel> for RecursiveProof {
+    fn from(wire: WireLevel) -> Self {
+        Self {
+            opened_rows: wire.opened_rows,
+            merkle_proof: hashes(wire.merkle_proof),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct WireFinal {
+    yr: Vec<Gf>,
+    opened_rows: Vec<Vec<Gf>>,
+    merkle_proof: Vec<WireHash>,
+}
+
+/// `LigeritoProof`, in its field order and with its defaults.
+#[derive(serde::Deserialize)]
+struct WireProof {
+    initial_root: WireHash,
+    initial_proof: WireLevel,
+    recursive_roots: Vec<WireHash>,
+    recursive_proofs: Vec<WireLevel>,
+    final_proof: WireFinal,
+    sumcheck_transcript: Vec<SumcheckMessage>,
+    #[serde(default)]
+    grinding_nonces: Vec<u64>,
+    #[serde(default)]
+    ood_values: Vec<Gf>,
+    #[serde(default)]
+    fold_grinding_nonces: Vec<u64>,
+}
+
+impl From<WireProof> for LigeritoProof {
+    fn from(wire: WireProof) -> Self {
+        Self {
+            initial_root: wire.initial_root.0,
+            initial_proof: wire.initial_proof.into(),
+            recursive_roots: hashes(wire.recursive_roots),
+            recursive_proofs: wire.recursive_proofs.into_iter().map(RecursiveProof::from).collect(),
+            final_proof: FinalProof {
+                yr: wire.final_proof.yr,
+                opened_rows: wire.final_proof.opened_rows,
+                merkle_proof: hashes(wire.final_proof.merkle_proof),
+            },
+            sumcheck_transcript: wire.sumcheck_transcript,
+            grinding_nonces: wire.grinding_nonces,
+            ood_values: wire.ood_values,
+            fold_grinding_nonces: wire.fold_grinding_nonces,
+        }
+    }
 }
 
 fn rows_match(rows: &[Vec<Gf>], expected_rows: usize, expected_width: usize) -> bool {
@@ -1624,6 +1713,79 @@ mod tests {
                 assert_eq!(basis, expected, "{what}");
                 assert_eq!(round0, Some(message), "{what}");
             }
+        }
+    }
+
+    /// The word-wise decoder against the derived one: the same proof from
+    /// the prover's bytes, and the same refusal of every cut of them, of a
+    /// trailing byte and of lengths that run past the end.
+    #[test]
+    fn opening_proof_decodes_as_the_derived_decoder_does() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut word = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut element = || Gf::from_polynomial_words([word(), word()]);
+        let mut rows = |count: usize, width: usize| -> Vec<Vec<Gf>> {
+            (0..count).map(|_| (0..width).map(|_| element()).collect()).collect()
+        };
+        let initial_rows = rows(3, 4);
+        let recursive_rows = [rows(2, 2), rows(0, 0)];
+        let final_rows = rows(2, 1);
+        let mut element = || Gf::from_polynomial_words([word(), word()]);
+        let yr: Vec<Gf> = (0..4).map(|_| element()).collect();
+        let sumcheck_transcript: Vec<SumcheckMessage> =
+            (0..5).map(|_| SumcheckMessage { u_0: element(), u_2: element() }).collect();
+        let ood_values: Vec<Gf> = (0..2).map(|_| element()).collect();
+        let mut hash = || -> Hash {
+            let mut hash = [0u8; 32];
+            for bytes in hash.chunks_exact_mut(8) {
+                bytes.copy_from_slice(&word().to_le_bytes());
+            }
+            hash
+        };
+        let mut path = |count: usize| -> Vec<Hash> { (0..count).map(|_| hash()).collect() };
+        let [first_rows, second_rows] = recursive_rows;
+        let proof = LigeritoProof {
+            initial_proof: RecursiveProof { opened_rows: initial_rows, merkle_proof: path(7) },
+            recursive_roots: path(2),
+            recursive_proofs: vec![
+                RecursiveProof { opened_rows: first_rows, merkle_proof: path(3) },
+                RecursiveProof { opened_rows: second_rows, merkle_proof: path(0) },
+            ],
+            final_proof: FinalProof { yr, opened_rows: final_rows, merkle_proof: path(1) },
+            initial_root: hash(),
+            sumcheck_transcript,
+            grinding_nonces: vec![word(), 0, word()],
+            ood_values,
+            fold_grinding_nonces: vec![word()],
+        };
+
+        let derived = |bytes: &[u8]| -> Option<LigeritoProof> {
+            proof_options().deserialize::<LigeritoProof>(bytes).ok()
+        };
+        let bytes = proof_options().serialize(&proof).unwrap();
+        assert_eq!(derived(&bytes).as_ref(), Some(&proof));
+        assert_eq!(decode_opening_proof(&bytes).ok().as_ref(), Some(&proof));
+
+        for cut in 0..bytes.len() {
+            assert!(derived(&bytes[..cut]).is_none(), "cut at {cut}");
+            assert!(decode_opening_proof(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(derived(&longer).is_none());
+        assert!(decode_opening_proof(&longer).is_err());
+
+        // Any change of one byte: a different proof, or a length that no
+        // longer fits. Both decoders agree on which, and on the proof.
+        for at in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            changed[at] ^= 0x41;
+            assert_eq!(decode_opening_proof(&changed).ok(), derived(&changed), "byte {at}");
         }
     }
 }
