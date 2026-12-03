@@ -1557,6 +1557,16 @@ fn build_eq_scaled(point: &[Gf], scalar: Gf) -> Vec<Gf> {
     table
 }
 
+/// `η·eq(·, point)` as two factors split after `n_lo` variables, the term
+/// [`add_ood_basis`] adds to the basis: entry `c·2^{n_lo} + i` of the table
+/// is `lo[i]·hi[c]`, with `η` in `hi`.
+pub(crate) fn ood_basis_factors(point: &[Gf], n_lo: usize, eta: Gf) -> (Vec<Gf>, Vec<Gf>) {
+    (
+        build_eq_scaled(&point[..n_lo], Gf::one()),
+        build_eq_scaled(&point[n_lo..], eta),
+    )
+}
+
 /// `MLE[P](point)` for the packed message — block-parallel, deferred
 /// reduction inside each block.
 #[allow(clippy::arithmetic_side_effects)]

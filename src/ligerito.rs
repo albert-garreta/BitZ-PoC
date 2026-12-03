@@ -996,7 +996,15 @@ mod tests {
             state ^= state << 17;
             state
         };
-        for (t, s) in [(5usize, 2usize), (6, 7), (7, 3), (7, 4), (8, 6), (9, 7), (12, 8)] {
+        for (t, s) in [
+            (5usize, 2usize),
+            (6, 7),
+            (7, 3),
+            (7, 4),
+            (8, 6),
+            (9, 7),
+            (12, 8),
+        ] {
             let p = IntegerMatrixLayout {
                 row_vars: t,
                 col_vars: s,
@@ -1016,7 +1024,10 @@ mod tests {
                         .collect()
                 })
                 .collect();
-            assert!(pack_columns_from_rows(&p, &rows) == expected, "(t={t},s={s})");
+            assert!(
+                pack_columns_from_rows(&p, &rows) == expected,
+                "(t={t},s={s})"
+            );
         }
     }
 
@@ -1043,7 +1054,11 @@ mod tests {
             for half in 0..2 {
                 let mut blk: [u64; 64] = core::array::from_fn(|k| rows[k][wi + half]);
                 transpose_64x64(&mut blk);
-                assert_eq!(&out[64 * half..64 * half + 64], &blk[..], "wi={wi} half={half}");
+                assert_eq!(
+                    &out[64 * half..64 * half + 64],
+                    &blk[..],
+                    "wi={wi} half={half}"
+                );
             }
         }
     }

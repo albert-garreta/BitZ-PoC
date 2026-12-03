@@ -15,12 +15,14 @@ use flock_core::merkle::{Hash, HashKind};
 use flock_core::pcs::commit::PcsParams;
 use flock_core::pcs::ligerito::{
     LigeritoProfile, LigeritoProof, LigeritoSecurityConfig, ProverConfig, VerifierConfig,
-    embedded_security_config, recursive_prover_with_basis, recursive_verifier_with_basis_succinct,
+    embedded_security_config, recursive_prover_with_basis,
+    recursive_prover_with_basis_precomputed_round0, recursive_verifier_with_basis_succinct,
 };
 use flock_core::pcs::pack::{LOG_PACKING, PACKING_WIDTH as CLAIM_COUNT};
 use flock_core::pcs::ring_switch::{
     build_eq_split, claim_check, eval_rs_eq_finish_from_prefix_binary_q, eval_rs_eq_prefix,
-    fold_1b_rows_split, fold_b128_elems_split, inner_product, split_n_lo, tensor_algebra_transpose,
+    fold_1b_rows_split, fold_b128_elems_split_fused, inner_product, split_n_lo,
+    tensor_algebra_transpose,
 };
 use flock_core::zerocheck::PaddingSpec;
 use flock_core::zerocheck::univariate_skip::build_eq;
@@ -32,7 +34,7 @@ use super::grinding::{Geometry, Policy, Schedule, Stage};
 use super::transcript::{ProverState, PublicTranscript, VerifierState};
 use crate::ligerito::xi_combined_rows_packed;
 use crate::ligerito_flock::{
-    FlockCommitHint, add_ood_basis, commit_rs_ligerito_rows, ood_residual_evals,
+    FlockCommitHint, commit_rs_ligerito_rows, ood_basis_factors, ood_residual_evals,
 };
 use crate::pcs::IntegerMatrixLayout;
 use field::{Gf128 as Gf, Gf128Product};
@@ -501,25 +503,39 @@ impl Pcs {
         // reduce_dense
         let batching_weights = build_eq(&batching_point);
         let mut packed_target = batch_claims(&claims, &batching_weights);
-        let SuffixEq { lo, hi } = &suffix;
-        let mut packed_basis = wide_if(ring_wide, || {
-            fold_b128_elems_split(lo, hi, &batching_weights)
-        });
-        debug_assert_eq!(packed_basis.len(), suffix.len());
 
         // The caller's Round-0 claim joins the batch: `η_ood·eq(·, point)`
-        // into the basis, `η_ood·y` into the target.
-        if let Some((point, y)) = ood {
-            if point.len() != ring_switch.suffix_dimension() {
-                return Err(ProveError::Internal);
+        // into the basis, `η_ood·y` into the target. The basis enters no
+        // transcript, so it can be built once `η_ood` is drawn.
+        let ood = match ood {
+            Some((point, y)) => {
+                if point.len() != ring_switch.suffix_dimension() {
+                    return Err(ProveError::Internal);
+                }
+                bind_ood_claim(transcript, point, y);
+                let eta = transcript.native_scalar(Stage::OodBatch);
+                packed_target = packed_target + eta * y;
+                Some((point, eta))
             }
-            bind_ood_claim(transcript, point, y);
-            let eta = transcript.native_scalar(Stage::OodBatch);
-            wide_if(ring_wide, || {
-                add_ood_basis(&mut packed_basis, packed, point, eta, None)
-            });
-            packed_target = packed_target + eta * y;
-        }
+            None => None,
+        };
+        // With the suffix table split, one pass builds the basis block by
+        // block, adds the out-of-domain term to each block and, while the
+        // block is in cache, accumulates Ligerito's first round message over
+        // it and the packed message, which Ligerito then takes instead of
+        // reading both vectors again. Ligerito's second round coefficients,
+        // which it could take too, are left to it: here they would double
+        // the pass's products, which at n = 28 cost more than the pass they
+        // save on one thread, as much on six and 0.3 ms less on 18.
+        let SuffixEq { lo, hi } = &suffix;
+        let n_lo = lo.len().ilog2() as usize;
+        let add = ood.map(|(point, eta)| ood_basis_factors(point, n_lo, eta));
+        let add = add.as_ref().map(|(add_lo, add_hi)| (&add_lo[..], &add_hi[..]));
+        let witness = lo.len().is_multiple_of(2).then_some(packed);
+        let (packed_basis, round0) = wide_if(ring_wide, || {
+            fold_b128_elems_split_fused(lo, hi, &batching_weights, add, witness)
+        });
+        debug_assert_eq!(packed_basis.len(), suffix.len());
 
         super::trace("  ring switch", started_rs);
 
@@ -531,15 +547,28 @@ impl Pcs {
         let mut challenger = AtomicChallenger::new(raw, self.flock_plan.as_deref());
         // Ligerito reads the committed message in place: its prover folds
         // into buffers of its own and never writes the level-0 message.
-        let ligerito = recursive_prover_with_basis(
-            &self.prover_config,
-            packed,
-            packed_basis,
-            packed_target,
-            &data.codeword,
-            &data.merkle_tree,
-            &mut challenger,
-        );
+        let ligerito = match round0 {
+            Some(round0_uv) => recursive_prover_with_basis_precomputed_round0(
+                &self.prover_config,
+                packed,
+                packed_basis,
+                packed_target,
+                &data.codeword,
+                &data.merkle_tree,
+                round0_uv,
+                None,
+                &mut challenger,
+            ),
+            None => recursive_prover_with_basis(
+                &self.prover_config,
+                packed,
+                packed_basis,
+                packed_target,
+                &data.codeword,
+                &data.merkle_tree,
+                &mut challenger,
+            ),
+        };
         if !challenger.finish() {
             return Err(ProveError::Internal);
         }
@@ -975,13 +1004,17 @@ const SPLIT_MIN_VARS: usize = 4;
 /// entries for `2^28` committed bits, or at the committed grid's row/column
 /// boundary when the claims come from its columns) replace a
 /// `2^{m−7}`-entry table: no `2^{m−6}` multiplications to build it and no
-/// pass over it per consumer. The claims come from flock's split fold,
-/// which sums a block against `lo` and scales the block's 128 sums by its
-/// `hi` entry; the basis from its split fold, which forms each table entry
-/// with one multiplication and writes into a buffer of flock's scratch
-/// pool, where Ligerito returns it after its first fold. Both give the
-/// field elements of the folds against the full table: the table entry is
-/// that product, exactly, and the sums are the same sums regrouped.
+/// pass over it per consumer. The claims come from the packed columns
+/// ([`claims_from_columns`]) or from flock's split fold, which sums a block
+/// against `lo` and scales the block's 128 sums by its `hi` entry; the
+/// basis from flock's fused split fold, which forms each table entry with
+/// one multiplication, adds the out-of-domain term if there is one,
+/// accumulates Ligerito's first message when a block holds whole pairs,
+/// and writes into a buffer of flock's scratch pool, where Ligerito
+/// returns it after its first fold.
+/// Each gives the field elements of the fold against the full table: the
+/// table entry is that product, exactly, and the sums are the same sums
+/// regrouped.
 struct SuffixEq {
     lo: Vec<Gf>,
     hi: Vec<Gf>,
@@ -1462,7 +1495,10 @@ fn leading_zero_bits(bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use crate::ligerito::pack_columns_from_rows;
-    use flock_core::pcs::ring_switch::{fold_1b_rows_naive, fold_b128_elems};
+    use crate::ligerito_flock::add_ood_basis;
+    use flock_core::pcs::ring_switch::{
+        fold_1b_rows_naive, fold_b128_elems, fold_b128_elems_split,
+    };
 
     /// SplitMix64: the tests' source of bits and field elements.
     fn next_word(state: &mut u64) -> u64 {
@@ -1547,6 +1583,47 @@ mod tests {
             let (eq_rows, eq_cols) = build_eq_split(&point, t - LOG_PACKING);
             let claims = claims_from_columns(&layout, &columns, &eq_rows, &eq_cols, false);
             assert_eq!(claims.to_vec(), expected, "t = {t}, s = {s}");
+        }
+    }
+
+    /// One pass with the out-of-domain term and Ligerito's first message
+    /// gives the split fold plus [`add_ood_basis`]'s term and the message
+    /// formed over the finished basis; for split points on both sides of
+    /// [`add_ood_basis`]'s own block size, with and without the term, and a
+    /// block of one element (no message).
+    #[test]
+    fn fused_basis_pass_matches_the_separate_passes() {
+        let mut state = 0x5EED_0003u64;
+        for (vars, n_lo) in [(3, 0), (1, 1), (4, 1), (5, 4), (9, 4), (9, 5), (13, 4), (14, 13)] {
+            let point: Vec<Gf> = (0..vars).map(|_| next_gf(&mut state)).collect();
+            let ood_point: Vec<Gf> = (0..vars).map(|_| next_gf(&mut state)).collect();
+            let eta = next_gf(&mut state);
+            let weights: Vec<Gf> = (0..CLAIM_COUNT).map(|_| next_gf(&mut state)).collect();
+            let packed: Vec<Gf> = (0..1usize << vars).map(|_| next_gf(&mut state)).collect();
+            let (lo, hi) = build_eq_split(&point, n_lo);
+            let (add_lo, add_hi) = ood_basis_factors(&ood_point, n_lo, eta);
+            for with_ood in [false, true] {
+                let mut expected = fold_b128_elems_split(&lo, &hi, &weights);
+                if with_ood {
+                    add_ood_basis(&mut expected, &packed, &ood_point, eta, None);
+                }
+                let add = with_ood.then_some((&add_lo[..], &add_hi[..]));
+                let what = format!("vars = {vars}, n_lo = {n_lo}, ood = {with_ood}");
+                let (basis, none) = fold_b128_elems_split_fused(&lo, &hi, &weights, add, None);
+                assert_eq!(basis, expected, "{what}");
+                assert!(none.is_none(), "{what}");
+                if lo.len() % 2 == 1 {
+                    continue;
+                }
+                let message = packed.chunks_exact(2).zip(expected.chunks_exact(2)).fold(
+                    (Gf::ZERO, Gf::ZERO),
+                    |(u0, u2), (f, b)| (u0 + f[0] * b[0], u2 + (f[0] + f[1]) * (b[0] + b[1])),
+                );
+                let (basis, round0) =
+                    fold_b128_elems_split_fused(&lo, &hi, &weights, add, Some(&packed[..]));
+                assert_eq!(basis, expected, "{what}");
+                assert_eq!(round0, Some(message), "{what}");
+            }
         }
     }
 }
