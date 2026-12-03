@@ -824,6 +824,14 @@ pub fn prove_standalone(
     hint: &FlockCommitHint,
     claimed: u128,
 ) -> Result<BitZOpeningProof, ProtocolError> {
+    crate::utils::parallel::in_pool(|| prove_standalone_in_pool(opener, hint, claimed))
+}
+
+fn prove_standalone_in_pool(
+    opener: &BitZOpener,
+    hint: &FlockCommitHint,
+    claimed: u128,
+) -> Result<BitZOpeningProof, ProtocolError> {
     validate_bit_rows(&opener.layout, hint.rows())?;
     let q_bits = crate::ligerito_flock::standalone_q_bits(&opener.layout);
     let ood_params = opener.standalone_ood();
@@ -857,6 +865,17 @@ pub fn prove_standalone(
 
 /// Verifies a [`prove_standalone`] proof of `claimed` against `commitment`.
 pub fn verify_standalone(
+    opener: &BitZOpener,
+    commitment: &Commitment,
+    claimed: u128,
+    proof: &BitZOpeningProof,
+) -> Result<(), ProtocolError> {
+    crate::utils::parallel::in_pool(|| {
+        verify_standalone_in_pool(opener, commitment, claimed, proof)
+    })
+}
+
+fn verify_standalone_in_pool(
     opener: &BitZOpener,
     commitment: &Commitment,
     claimed: u128,

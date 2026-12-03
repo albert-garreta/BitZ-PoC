@@ -147,6 +147,17 @@ impl BitZProver {
         transcript: &mut ProverState,
         ood: Option<(&[Gf], Gf)>,
     ) -> Result<(), ProveError> {
+        crate::utils::parallel::in_pool(|| self.prove_in_pool(claim, pcs, hint, transcript, ood))
+    }
+
+    fn prove_in_pool(
+        &self,
+        claim: &LinearClaim,
+        pcs: &Pcs,
+        hint: &FlockCommitHint,
+        transcript: &mut ProverState,
+        ood: Option<(&[Gf], Gf)>,
+    ) -> Result<(), ProveError> {
         let shape = *self.params.shape();
         let rows = hint.rows();
         if rows.len() != shape.columns()
@@ -216,6 +227,17 @@ impl BitZVerifier {
     /// Verify the claim, consuming the transcript so both streams
     /// are checked for exhaustion here. `ood` as in [`BitZProver::prove`].
     pub fn verify(
+        &self,
+        claim: &LinearClaim,
+        pcs: &Pcs,
+        com: Root,
+        transcript: VerifierState<'_>,
+        ood: Option<(&[Gf], Gf)>,
+    ) -> Result<(), VerifyError> {
+        crate::utils::parallel::in_pool(|| self.verify_in_pool(claim, pcs, com, transcript, ood))
+    }
+
+    fn verify_in_pool(
         &self,
         claim: &LinearClaim,
         pcs: &Pcs,

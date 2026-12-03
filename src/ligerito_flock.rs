@@ -203,6 +203,27 @@ pub(crate) fn commit_rs_flock_from_rows(
     log_batch: usize,
     merkle_hash: HashKind,
 ) -> FlockCommitHint {
+    crate::utils::parallel::in_pool(|| {
+        commit_rs_flock_from_rows_in_pool(
+            p,
+            rows,
+            packed_cols,
+            log_inv_rate,
+            log_batch,
+            merkle_hash,
+        )
+    })
+}
+
+#[allow(clippy::arithmetic_side_effects)]
+fn commit_rs_flock_from_rows_in_pool(
+    p: &IntegerMatrixLayout,
+    rows: std::sync::Arc<Vec<Vec<u64>>>,
+    packed_cols: Option<Vec<Vec<u64>>>,
+    log_inv_rate: usize,
+    log_batch: usize,
+    merkle_hash: HashKind,
+) -> FlockCommitHint {
     let t_w = row_bit_vars(p);
     assert!(t_w >= LOG_PACKING, "packing needs t + log2(W) >= 7");
     let hi_count = 1usize << (t_w - LOG_PACKING);

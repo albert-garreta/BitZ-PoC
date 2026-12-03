@@ -853,6 +853,20 @@ impl BitZProver {
         transcript: &mut ProverState,
         ood: Option<(&[Gf], Gf)>,
     ) -> Result<(), ProveError> {
+        crate::utils::parallel::in_pool(|| {
+            self.prove_chained_in_pool(statement, pcs, hint, derived_rows, transcript, ood)
+        })
+    }
+
+    fn prove_chained_in_pool(
+        &self,
+        statement: &ChainedStatement<'_>,
+        pcs: &Pcs,
+        hint: &FlockCommitHint,
+        derived_rows: &[Vec<u64>],
+        transcript: &mut ProverState,
+        ood: Option<(&[Gf], Gf)>,
+    ) -> Result<(), ProveError> {
         let shape = statement.shape();
         if *self.params() != statement.claim_params || pcs.bit_len() != 1usize << shape.log_bits() {
             return Err(ProveError::Chained(ChainedError::ParameterMismatch));
@@ -911,6 +925,19 @@ impl BitZProver {
 impl BitZVerifier {
     /// Checks a [`BitZProver::prove_chained`] proof, consuming the transcript.
     pub fn verify_chained(
+        &self,
+        statement: &ChainedStatement<'_>,
+        pcs: &Pcs,
+        com: Root,
+        transcript: VerifierState<'_>,
+        ood: Option<(&[Gf], Gf)>,
+    ) -> Result<(), VerifyError> {
+        crate::utils::parallel::in_pool(|| {
+            self.verify_chained_in_pool(statement, pcs, com, transcript, ood)
+        })
+    }
+
+    fn verify_chained_in_pool(
         &self,
         statement: &ChainedStatement<'_>,
         pcs: &Pcs,
