@@ -1362,18 +1362,27 @@ pub fn sample_standalone_instance(
 /// `eq(b, r) mod q` over `b ∈ {0,1}^{r.len()}`; each coordinate is appended
 /// as the new lowest index bit, so `r[k]` ↔ index bit `r.len() − 1 − k`
 /// (both roles build the same table, so only consistency matters).
+///
+/// One buffer, doubled in place: a level turns parent `i` into the children
+/// `2i` and `2i + 1`, from the last parent down so that every parent is read
+/// before a child overwrites it. The coordinate is brought into Montgomery
+/// form once per level; the entries stay canonical residues (the seed is
+/// `1 mod q`, a product is reduced, and so is the difference), so each
+/// parent costs one Montgomery multiplication with no reduction of its
+/// operands.
 pub fn eq_table_mod_q(arith: &field::FpCtx<2>, r: &[u128]) -> Vec<u128> {
     let q = arith.modulus_u128();
-    let mut table = vec![1u128 % q];
-    for &coord in r {
-        let mut next = Vec::with_capacity(table.len() * 2);
-        for &v in &table {
-            let v1 = arith.mul_u128(v, coord);
+    let mut table = vec![0u128; 1usize << r.len()];
+    table[0] = 1u128 % q;
+    for (level, &coord) in r.iter().enumerate() {
+        let factor = arith.prepare_multiplier_u128(coord);
+        for parent in (0..1usize << level).rev() {
+            let v = table[parent];
+            let v1 = arith.mul_canonical_u128(v, &factor);
             let v0 = if v >= v1 { v - v1 } else { v + q - v1 };
-            next.push(v0);
-            next.push(v1);
+            table[2 * parent] = v0;
+            table[2 * parent + 1] = v1;
         }
-        table = next;
     }
     table
 }
@@ -1809,6 +1818,49 @@ mod support_tests {
             let point: Vec<Gf> = (0..vars).map(|_| rng.gf()).collect();
             let expected = crate::poly::utils::build_eq_x_r_vec(&point, &()).expect("eq");
             assert_eq!(build_eq_scaled(&point, Gf::one()), expected, "vars={vars}");
+        }
+    }
+    /// The in-place table equals the level-by-level definition (each
+    /// coordinate appended as the new lowest index bit, with general
+    /// multiplications), for one- and two-limb primes, for coordinates that
+    /// are not reduced, and down to the empty point.
+    #[test]
+    fn eq_table_mod_q_matches_the_level_by_level_definition() {
+        fn by_levels(arith: &field::FpCtx<2>, r: &[u128]) -> Vec<u128> {
+            let q = arith.modulus_u128();
+            let mut table = vec![1u128 % q];
+            for &coord in r {
+                let mut next = Vec::with_capacity(table.len() * 2);
+                for &v in &table {
+                    let v1 = arith.mul_u128(v, coord);
+                    let v0 = if v >= v1 { v - v1 } else { v + q - v1 };
+                    next.push(v0);
+                    next.push(v1);
+                }
+                table = next;
+            }
+            table
+        }
+        let mut rng = Xorshift(0x5eed_0003);
+        let mut transcript = Blake3Transcript::new();
+        let sampled = crate::prime_sampling::sample_prime_with_bits(&mut transcript, 113)
+            .expect("a 113-bit prime");
+        for q in [3u128, 17, (1 << 61) - 1, (1 << 100) - 15, sampled] {
+            let arith = field::FpCtx::from_prime_u128(q);
+            for vars in 0..=13usize {
+                let r: Vec<u128> = (0..vars)
+                    .map(|k| {
+                        let draw = u128::from(rng.next_u64()) | (u128::from(rng.next_u64()) << 64);
+                        // Every third coordinate is left unreduced.
+                        if k % 3 == 2 { draw } else { draw % q }
+                    })
+                    .collect();
+                assert_eq!(
+                    eq_table_mod_q(&arith, &r),
+                    by_levels(&arith, &r),
+                    "q={q} vars={vars}"
+                );
+            }
         }
     }
     #[test]
