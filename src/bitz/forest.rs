@@ -786,14 +786,10 @@ impl<'a> Forest<'a> {
     }
 
     /// [`Forest::fold_table`] into `buf`'s allocation (its contents are
-    /// dropped): each position's table is built in a stack buffer — the
-    /// `2^kk` factor tables, then their outer sum in place — and written
-    /// out once.
+    /// dropped), each position's table written once
+    /// ([`Forest::position_table`]).
     fn fold_table_in(&self, ell: usize, kk: usize, r: &[Gf], mut buf: Vec<Gf>) -> Tables {
-        let t = self.t;
-        let low_bits = t - ell - 1 - kk;
-        let positions = 1usize << (t - ell - kk);
-        let sub_entries = 1usize << (1usize << ell);
+        let positions = 1usize << (self.t - ell - kk);
         let len = 1usize << (1usize << (ell + kk));
         assert!(len <= 256, "a position table has at most 256 entries");
         let eq_v: Vec<Gf> = if kk == 0 {
@@ -805,47 +801,131 @@ impl<'a> Forest<'a> {
         buf.clear();
         buf.reserve(positions * len);
         let spare = &mut buf.spare_capacity_mut()[..positions * len];
-        cfg_chunks_mut!(spare, len)
+        // The shapes the prover builds at every size — a table-driven
+        // level's tables and level 3's value tables — are compiled with
+        // their loop bounds known; the others share one body.
+        match (ell, kk) {
+            (0, 3) => self.fold_tables_into::<0, 3>(&eq_v, spare),
+            (1, 2) => self.fold_tables_into::<1, 2>(&eq_v, spare),
+            (2, 1) => self.fold_tables_into::<2, 1>(&eq_v, spare),
+            (3, 0) => self.fold_tables_into::<3, 0>(&eq_v, spare),
+            _ => cfg_chunks_mut!(spare, len)
+                .enumerate()
+                .for_each(|(q, out)| self.position_table(ell, kk, &eq_v, q, out)),
+        }
+        // SAFETY: `position_table` wrote all `len` slots of every position.
+        unsafe { buf.set_len(positions * len) };
+        Tables { data: buf, len }
+    }
+
+    /// Every position's table of [`Forest::fold_table_in`] for a fixed
+    /// shape: `slots` holds `2^{2^{ELL+KK}}` of them per position.
+    fn fold_tables_into<const ELL: usize, const KK: usize>(
+        &self,
+        eq_v: &[Gf],
+        slots: &mut [MaybeUninit<Gf>],
+    ) {
+        cfg_chunks_mut!(slots, 1usize << (1usize << (ELL + KK)))
             .enumerate()
-            .for_each(|(q, out)| {
-                let p = q >> low_bits;
-                let y = q & ((1usize << low_bits) - 1);
-                let mut table = [Gf::zero(); 256];
-                let mut w = [Gf::zero(); 256];
-                let mut filled = 1usize;
-                for v in 0..(1usize << kk) {
-                    let base = y | (v << low_bits) | (p << (t - ell - 1));
-                    // W_v[sub] = eq_v[v] · Π_{u ∈ sub} A(base + u·2^{t−ell}).
-                    w[0] = eq_v[v];
-                    for u in 0..(1usize << ell) {
-                        let a = self.images[base | (u << (t - ell))];
-                        let lim = 1usize << u;
-                        for sub in 0..lim {
-                            w[sub | lim] = w[sub] * a;
-                        }
+            .for_each(|(q, out)| self.position_table(ELL, KK, eq_v, q, out));
+    }
+
+    /// Position `q`'s table of [`Forest::fold_table`] into the `out.len() =
+    /// 2^{2^{ell+kk}}` slots, every one of them written: the outer sum of
+    /// the position's `2^kk` factor tables. A single factor table (`kk = 0`)
+    /// is built straight in the output. A 256-entry outer sum is one
+    /// 16-entry outer sum over the factors in its index's low nibble plus
+    /// one over those in the high nibble: the two are built on the stack
+    /// and the table is written to the output once, in order
+    /// ([`kernels::outer_sum_256`]). The smaller outer sums are built on the
+    /// stack and copied.
+    #[inline(always)]
+    fn position_table(
+        &self,
+        ell: usize,
+        kk: usize,
+        eq_v: &[Gf],
+        q: usize,
+        out: &mut [MaybeUninit<Gf>],
+    ) {
+        let t = self.t;
+        let low_bits = t - ell - 1 - kk;
+        let nb = 1usize << ell;
+        let sub_entries = 1usize << nb;
+        let len = 1usize << (nb << kk);
+        assert_eq!(out.len(), len);
+        let p = q >> low_bits;
+        let y = q & ((1usize << low_bits) - 1);
+        // The leaf of factor `v`'s pattern bit `u`.
+        let image = |v: usize, u: usize| {
+            self.images[y | (v << low_bits) | (p << (t - ell - 1)) | (u << (t - ell))]
+        };
+        if kk == 0 {
+            // W_0[sub] = Π_{u ∈ sub} A(·), each block of `2^u` entries from
+            // the `2^u` before it.
+            out[0].write(eq_v[0]);
+            for u in 0..nb {
+                let a = image(0, u);
+                let (done, new) = out[..2 << u].split_at_mut(1 << u);
+                for (slot, value) in new.iter_mut().zip(done.iter()) {
+                    // SAFETY: the first `2^u` slots were written by the
+                    // steps before this one.
+                    slot.write(unsafe { value.assume_init_read() } * a);
+                }
+            }
+            return;
+        }
+        // W_v[sub] = eq_v[v] · Π_{u ∈ sub} A(·): `2^nb ≤ 16` entries. (This
+        // closure and the next are inlined so that a caller with a fixed
+        // shape gets their loops unrolled.)
+        let factor = {
+            #[inline(always)]
+            |v: usize, w: &mut [Gf; 16]| {
+                w[0] = eq_v[v];
+                for u in 0..nb {
+                    let a = image(v, u);
+                    let lim = 1usize << u;
+                    for sub in 0..lim {
+                        w[sub | lim] = w[sub] * a;
                     }
-                    if v == 0 {
-                        table[..sub_entries].copy_from_slice(&w[..sub_entries]);
-                    } else {
-                        // Outer sum: new[x | sub ≪ (v·2^ell)] = table[x] + w[sub],
-                        // the highest `sub` first so every block reads the old
-                        // first one.
-                        for sub in (0..sub_entries).rev() {
-                            for x in 0..filled {
-                                table[sub * filled + x] = table[x] + w[sub];
-                            }
+                }
+            }
+        };
+        // The outer sum of the factors `vs` (at most 16 entries): entry
+        // `Σ_i sub_i ≪ (i·2^ell)` is `Σ_i W_{vs.start+i}[sub_i]`.
+        let outer = {
+            #[inline(always)]
+            |vs: std::ops::Range<usize>| -> [Gf; 16] {
+                let mut table = [Gf::zero(); 16];
+                let mut w = [Gf::zero(); 16];
+                factor(vs.start, &mut table);
+                let mut filled = sub_entries;
+                for v in vs.start + 1..vs.end {
+                    factor(v, &mut w);
+                    // new[x | sub ≪ (i·2^ell)] = table[x] + w[sub], the
+                    // highest `sub` first so every block reads the old
+                    // first one.
+                    for sub in (0..sub_entries).rev() {
+                        for x in 0..filled {
+                            table[sub * filled + x] = table[x] + w[sub];
                         }
                     }
                     filled *= sub_entries;
                 }
-                debug_assert_eq!(filled, len);
-                for (slot, &value) in out.iter_mut().zip(&table[..len]) {
-                    slot.write(value);
-                }
-            });
-        // SAFETY: every one of the `positions · len` slots was written above.
-        unsafe { buf.set_len(positions * len) };
-        Tables { data: buf, len }
+                debug_assert_eq!(filled, len.min(16));
+                table
+            }
+        };
+        if len == 256 {
+            // Factors below `2^{kk−1}` are the index's low nibble.
+            let half = 1usize << (kk - 1);
+            kernels::outer_sum_256(&outer(0..half), &outer(half..2 * half), out);
+        } else {
+            let table = outer(0..1 << kk);
+            for (slot, &value) in out.iter_mut().zip(&table) {
+                slot.write(value);
+            }
+        }
     }
 
     /// Level `ell` in full: index `y·2^s + c`.

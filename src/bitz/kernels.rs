@@ -237,6 +237,10 @@ pub(crate) use backend::jit_fold_group;
 /// Multiply every value by the same scalar.
 pub(crate) use backend::scale_in_place;
 
+/// `out[x | y << 4] = lo[x] + hi[y]`: the 256-entry outer sum of two
+/// 16-entry tables, every slot written once, in index order.
+pub(crate) use backend::outer_sum_256;
+
 /// One group of a product level: `out[c] = tab[0][pat[0][m]] · tab[1][pat[1][m]]`
 /// over the `out.len()` columns.
 pub(crate) use backend::jit_product_group;
@@ -505,6 +509,15 @@ pub(crate) mod generic {
     pub(crate) fn scale_in_place(values: &mut [Gf], scalar: &Gf) {
         for value in values {
             *value = *value * *scalar;
+        }
+    }
+
+    pub(crate) fn outer_sum_256(lo: &[Gf; 16], hi: &[Gf; 16], out: &mut [MaybeUninit<Gf>]) {
+        assert_eq!(out.len(), 256);
+        for (row, &h) in out.chunks_exact_mut(16).zip(hi) {
+            for (slot, &l) in row.iter_mut().zip(lo) {
+                slot.write(l + h);
+            }
         }
     }
 
@@ -1103,6 +1116,24 @@ pub(crate) mod neon {
         }
     }
 
+    /// The sixteen `lo` entries stay in registers; each `hi` entry is
+    /// added to all of them and the row stored, four entries (one 64-byte
+    /// line) after another.
+    pub(crate) fn outer_sum_256(lo: &[Gf; 16], hi: &[Gf; 16], out: &mut [MaybeUninit<Gf>]) {
+        assert_eq!(out.len(), 256);
+        // SAFETY: plain NEON loads, XORs and stores; slot `16y + x` is
+        // below the 256 entries the assertion gives `out`.
+        unsafe {
+            let l: [uint64x2_t; 16] = std::array::from_fn(|x| ld(&lo[x]));
+            for (y, hy) in hi.iter().enumerate() {
+                let h = ld(hy);
+                for (x, &lx) in l.iter().enumerate() {
+                    st_uninit(out.get_unchecked_mut(16 * y + x), veorq_u64(lx, h));
+                }
+            }
+        }
+    }
+
     pub(crate) fn jit_product_group(tab: [&[Gf]; 2], pat: &[[u8; 64]; 2], out: &mut [MaybeUninit<Gf>]) {
         let width = out.len();
         assert!(width <= 64);
@@ -1658,6 +1689,21 @@ mod tests {
                 generic::scale_in_place(&mut portable, &scalar);
                 assert_eq!(portable, want, "portable n {n}");
             }
+        }
+    }
+
+    #[test]
+    fn outer_sum_256_matches_the_definition() {
+        for seed in [140u64, 141] {
+            let lo: [Gf; 16] = elements(16, seed).try_into().expect("16 entries");
+            let hi: [Gf; 16] = elements(16, seed + 10).try_into().expect("16 entries");
+            let want: Vec<Gf> = (0..256).map(|a| lo[a & 15] + hi[a >> 4]).collect();
+            let mut got = vec![MaybeUninit::new(Gf::zero()); 256];
+            outer_sum_256(&lo, &hi, &mut got);
+            assert_eq!(init(&[got])[0], want, "seed {seed}");
+            let mut portable = vec![MaybeUninit::new(Gf::zero()); 256];
+            generic::outer_sum_256(&lo, &hi, &mut portable);
+            assert_eq!(init(&[portable])[0], want, "portable seed {seed}");
         }
     }
 
