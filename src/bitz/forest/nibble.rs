@@ -322,6 +322,42 @@ pub(crate) fn select_pair(a: &[u16; 64], b: &[u16; 64], sa: &Selector, sb: &Sele
     out
 }
 
+/// [`select`] with level `ell`'s [`jit_selectors`] `sel`. Level 0's two
+/// patterns are the entries' low and high bytes, and level 1's first reads
+/// only nibbles 0 and 2 of an entry, its second only 1 and 3, so those
+/// levels skip the lookups that give nothing.
+#[inline(always)]
+pub(crate) fn select_jit(
+    ell: usize,
+    block: &[u16; 64],
+    sel: &[Selector; 2],
+    out: &mut [[u8; 64]; 2],
+) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        match ell {
+            0 => {
+                // The bytes are taken without the selectors, so they must be
+                // level 0's: the identity on each byte.
+                debug_assert!(
+                    sel.iter()
+                        .zip(&jit_selectors(0))
+                        .all(|(a, b)| a.tables == b.tables),
+                    "level 0's patterns with other selectors"
+                );
+                neon::split_bytes(block, out)
+            }
+            1 => neon::select_nibble_pairs(block, sel, out),
+            _ => neon::select(block, sel, out),
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        let _ = ell;
+        select(block, sel, out);
+    }
+}
+
 /// Level `ell`'s pattern of corner `p` (`ell + kk = 3`): bit
 /// `i = (v << ell) | u` is row `y + v·2^H + p·2^{t−ell−1} + u·2^{t−ell}`,
 /// i.e. entry bit `v + p·2^{3−ell} + u·2^{4−ell}`.
@@ -720,6 +756,67 @@ mod neon {
                 vst1q_u8(out[1].as_mut_ptr().add(16 * c), hh);
                 vst1q_u8(out[2].as_mut_ptr().add(16 * c), vbslq_u8(high, ll, hh));
                 vst1q_u8(out[3].as_mut_ptr().add(16 * c), vbslq_u8(high, hh, ll));
+            }
+        }
+    }
+
+    /// Level 0's selection: the entries' bytes, unzipped.
+    #[inline(always)]
+    pub(super) fn split_bytes(block: &[u16; 64], out: &mut [[u8; 64]; 2]) {
+        // SAFETY: as `select`.
+        unsafe {
+            let src = block.as_ptr().cast::<u8>();
+            for c in 0..4 {
+                let b0 = vld1q_u8(src.add(32 * c));
+                let b1 = vld1q_u8(src.add(32 * c + 16));
+                vst1q_u8(out[0].as_mut_ptr().add(16 * c), vuzp1q_u8(b0, b1));
+                vst1q_u8(out[1].as_mut_ptr().add(16 * c), vuzp2q_u8(b0, b1));
+            }
+        }
+    }
+
+    /// Level 1's selection: the first selector's tables for nibbles 1 and
+    /// 3 are zero and so are the second's for 0 and 2, so each pattern is
+    /// two `TBL`s and an `ORR`.
+    #[inline(always)]
+    pub(super) fn select_nibble_pairs(
+        block: &[u16; 64],
+        sel: &[Selector; 2],
+        out: &mut [[u8; 64]; 2],
+    ) {
+        debug_assert!(
+            [
+                sel[0].tables[1],
+                sel[0].tables[3],
+                sel[1].tables[0],
+                sel[1].tables[2]
+            ]
+            .iter()
+            .all(|t| t.iter().all(|&x| x == 0))
+        );
+        // SAFETY: as `select`.
+        unsafe {
+            let t0 = vld1q_u8(sel[0].tables[0].as_ptr());
+            let t2 = vld1q_u8(sel[0].tables[2].as_ptr());
+            let t1 = vld1q_u8(sel[1].tables[1].as_ptr());
+            let t3 = vld1q_u8(sel[1].tables[3].as_ptr());
+            let mask = vdupq_n_u8(0x0F);
+            let src = block.as_ptr().cast::<u8>();
+            for c in 0..4 {
+                let b0 = vld1q_u8(src.add(32 * c));
+                let b1 = vld1q_u8(src.add(32 * c + 16));
+                let lo = vuzp1q_u8(b0, b1);
+                let hi = vuzp2q_u8(b0, b1);
+                let p0 = vorrq_u8(
+                    vqtbl1q_u8(t0, vandq_u8(lo, mask)),
+                    vqtbl1q_u8(t2, vandq_u8(hi, mask)),
+                );
+                let p1 = vorrq_u8(
+                    vqtbl1q_u8(t1, vshrq_n_u8(lo, 4)),
+                    vqtbl1q_u8(t3, vshrq_n_u8(hi, 4)),
+                );
+                vst1q_u8(out[0].as_mut_ptr().add(16 * c), p0);
+                vst1q_u8(out[1].as_mut_ptr().add(16 * c), p1);
             }
         }
     }

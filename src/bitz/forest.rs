@@ -237,7 +237,7 @@ impl<'a> Forest<'a> {
     ) -> [[u8; 64]; 2] {
         let mut out = [[0u8; 64]; 2];
         match nib {
-            Some((rows, sel)) => nibble::select(rows.block(y, g), sel, &mut out),
+            Some((rows, sel)) => nibble::select_jit(ell, rows.block(y, g), sel, &mut out),
             None => {
                 let mut words = [0u64; 8];
                 for (p, block) in out.iter_mut().enumerate() {
@@ -679,9 +679,11 @@ impl<'a> Forest<'a> {
         let z = point[k + 1];
         let send_one = z == Gf::zero();
         let eq_y = eq_table(&external[s..s + low_bits - 2]);
-        // Scaling costs one multiply per table entry; the original fold
+        // Scaling costs one multiply per table entry (31 per 256-entry table
+        // for the nibble-additive tables of levels 0..2); the original fold
         // costs one per pair of tables per column. Require at least a 2x
-        // reduction in those multiplies to offset the table read/write pass.
+        // reduction in those multiplies, counted at one per table entry, to
+        // offset the table read/write pass.
         let pre_scaled = (1usize << s) >= 4 * tables.len;
         if pre_scaled {
             tables.scale_fold(low_bits, r1);
@@ -2158,6 +2160,9 @@ mod tests {
                     for g in 0..groups {
                         let mut got = [[0u8; 64]; 2];
                         nibble::select(rows.block(y, g), &sel, &mut got);
+                        let mut got_jit = [[0u8; 64]; 2];
+                        nibble::select_jit(ell, rows.block(y, g), &sel, &mut got_jit);
+                        assert_eq!(got_jit, got, "select_jit t={t} s={s} ell={ell} y={y} g={g}");
                         for (p, block) in got.iter().enumerate() {
                             forest.corner_words(ell, MATERIALISED_LEVEL - ell, p, y, g, &mut words);
                             assert_eq!(
@@ -2602,6 +2607,9 @@ mod tests {
             (9, 6),
             (10, 8),
             (11, 7),
+            // 1024 columns and more: the JIT folds read pre-scaled tables.
+            (6, 10),
+            (7, 12),
         ] {
             let (packed, images) = random_grid(t, s, (t * 1000 + s) as u64);
             let mut state = 0x5151_5eed ^ (t * 31 + s) as u64;
