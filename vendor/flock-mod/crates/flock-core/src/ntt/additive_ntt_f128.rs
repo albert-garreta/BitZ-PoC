@@ -937,11 +937,13 @@ fn butterfly_interleaved_block_par_rows(
         });
 }
 
-/// One quarter-row of the fused 2-layer butterfly, with the zero-twiddle
-/// short-circuit for outer block 0 (`t_outer = t_inner_a = 0` — only the
-/// (c,d) inner butterfly multiplies; the branch is per-row, not per-lane).
-/// The general case delegates to the arch-dispatched
-/// [`kernels::butterfly_fused_2layer`].
+/// The fused 2-layer butterfly on the first `len` lanes of rows `a, b, c, d`
+/// (one quarter-row each, or whole quarters: consecutive rows of a quarter
+/// are contiguous, so its lanes pair up with the other quarters' one to one),
+/// with the zero-twiddle short-circuit for outer block 0 (`t_outer =
+/// t_inner_a = 0` — only the (c,d) inner butterfly multiplies; the branch is
+/// per call, not per lane). The general case delegates to the
+/// arch-dispatched [`kernels::butterfly_fused_2layer`].
 #[inline(always)]
 fn fused_2layer_row_op(
     row_a: &mut [Gf128],
@@ -952,10 +954,10 @@ fn fused_2layer_row_op(
     t_inner_a: Gf128,
     t_inner_b: Gf128,
     zero_block: bool,
-    num_ntts: usize,
+    len: usize,
 ) {
     if zero_block {
-        for lane in 0..num_ntts {
+        for lane in 0..len {
             let a = row_a[lane];
             let b = row_b[lane];
             // Layer L with t_outer=0: a,b unchanged; c += a; d += b.
@@ -991,16 +993,11 @@ fn butterfly_interleaved_fused_2layer_serial(
     let (top_half, bot_half) = block.split_at_mut(2 * stride);
     let (q1, q2) = top_half.split_at_mut(stride);
     let (q3, q4) = bot_half.split_at_mut(stride);
-    for r in 0..quarter {
-        let off = r * num_ntts;
-        let (q1r, _) = q1[off..].split_at_mut(num_ntts);
-        let (q2r, _) = q2[off..].split_at_mut(num_ntts);
-        let (q3r, _) = q3[off..].split_at_mut(num_ntts);
-        let (q4r, _) = q4[off..].split_at_mut(num_ntts);
-        fused_2layer_row_op(
-            q1r, q2r, q3r, q4r, t_outer, t_inner_a, t_inner_b, zero_block, num_ntts,
-        );
-    }
+    // The rows of each quarter are contiguous, so the quarters pair up lane
+    // by lane as four flat slices: one call per block.
+    fused_2layer_row_op(
+        q1, q2, q3, q4, t_outer, t_inner_a, t_inner_b, zero_block, stride,
+    );
 }
 
 /// Fused 2-layer butterfly: combines layer L (twiddle `t_outer`, shared by
@@ -1107,13 +1104,12 @@ where
 ))]
 const DEEP_SPLIT_MIN_BYTES: usize = 256 << 10;
 
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-use field::gf128::kernels::aarch64::mul_polynomial_u64;
-
 /// Butterfly one interleaved block with a shared twiddle. Rows contain
 /// `num_ntts` independent lanes. Keep scalar lane dispatch: the historical
 /// explicit two-lane NEON experiment regressed by 10–30% by limiting ILP and
 /// adding load/store work. That observation is not a new performance result.
+/// The aarch64 kernels called here still take one lane at a time; they only
+/// prepare the twiddle once per call and keep the values in vector registers.
 fn butterfly_interleaved_block(
     block: &mut [Gf128],
     twiddle: Gf128,
@@ -1136,31 +1132,18 @@ fn butterfly_interleaved_block(
         }
         return;
     }
-    // Half-width-twiddle fast path (see `mul_polynomial_u64`): the deep layers
-    // this kernel serves are exactly where all twiddles are half-width.
+    // Half-width-twiddle fast path (see `kernels::butterfly_rows_half_width`):
+    // the deep layers this kernel serves are exactly where all twiddles are
+    // half-width. The rows of each half are contiguous, so the halves pair up
+    // lane by lane as two flat slices.
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     if twiddle.hi == 0 {
-        for r in 0..block_size_half {
-            let off_top = r * num_ntts;
-            let off_bot_r = off_top + off_bot;
-            for lane in 0..num_ntts {
-                let v = block[off_bot_r + lane];
-                let new_u = block[off_top + lane] + mul_polynomial_u64(v, twiddle.lo);
-                block[off_top + lane] = new_u;
-                block[off_bot_r + lane] = v + new_u;
-            }
-        }
+        let (top, bot) = block.split_at_mut(off_bot);
+        kernels::butterfly_rows_half_width(top, bot, twiddle.lo);
         return;
     }
     let (top, bot) = block.split_at_mut(off_bot);
-    for r in 0..block_size_half {
-        let o = r * num_ntts;
-        kernels::butterfly_row_pair(
-            &mut top[o..o + num_ntts],
-            &mut bot[o..o + num_ntts],
-            twiddle,
-        );
-    }
+    kernels::butterfly_row_pair(top, bot, twiddle);
 }
 
 /// Butterfly one top-layer block, fusing four layers `(L..L+4)`. `block` holds
