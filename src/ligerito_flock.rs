@@ -1363,28 +1363,77 @@ pub fn sample_standalone_instance(
 /// as the new lowest index bit, so `r[k]` ↔ index bit `r.len() − 1 − k`
 /// (both roles build the same table, so only consistency matters).
 ///
-/// One buffer, doubled in place: a level turns parent `i` into the children
-/// `2i` and `2i + 1`, from the last parent down so that every parent is read
-/// before a child overwrites it. The coordinate is brought into Montgomery
-/// form once per level; the entries stay canonical residues (the seed is
-/// `1 mod q`, a product is reduced, and so is the difference), so each
-/// parent costs one Montgomery multiplication with no reduction of its
-/// operands.
+/// One buffer, doubled in place (`expand_eq_mod_q`), with each coordinate
+/// brought into Montgomery form once. A table of `2^EQ_MOD_Q_PARALLEL_VARS`
+/// entries or more is built in two steps: the leading coordinates give the
+/// roots of the subtrees of the remaining ones, and every subtree then fills
+/// its own block of the table from its root, the blocks in parallel. A
+/// subtree's block holds exactly the entries the one-pass doubling derives
+/// from that root, by the same multiplications, so the table is the same.
 pub fn eq_table_mod_q(arith: &field::FpCtx<2>, r: &[u128]) -> Vec<u128> {
     let q = arith.modulus_u128();
+    let factors: Vec<field::Fp<2>> = r
+        .iter()
+        .map(|&coord| arith.prepare_multiplier_u128(coord))
+        .collect();
     let mut table = vec![0u128; 1usize << r.len()];
+    #[cfg(feature = "parallel")]
+    if r.len() >= EQ_MOD_Q_PARALLEL_VARS && rayon::current_num_threads() > 1 {
+        let top = r.len() - EQ_MOD_Q_SUBTREE_VARS;
+        let mut roots = vec![0u128; 1usize << top];
+        roots[0] = 1u128 % q;
+        expand_eq_mod_q(arith, &mut roots, &factors[..top]);
+        table
+            .par_chunks_mut(1usize << EQ_MOD_Q_SUBTREE_VARS)
+            .zip(roots.par_iter())
+            .for_each(|(subtree, &root)| {
+                subtree[0] = root;
+                expand_eq_mod_q(arith, subtree, &factors[top..]);
+            });
+        return table;
+    }
     table[0] = 1u128 % q;
-    for (level, &coord) in r.iter().enumerate() {
-        let factor = arith.prepare_multiplier_u128(coord);
+    expand_eq_mod_q(arith, &mut table, &factors);
+    table
+}
+
+/// The variables from which [`eq_table_mod_q`] expands its subtrees in
+/// parallel. Measured on an Apple M5 Pro (6 performance + 12 slower cores):
+/// a table of `2^14` entries takes 59 µs on one thread and 15 µs over the
+/// six performance cores when the caller is a pool worker (20 to 34 µs from
+/// a thread outside the pools); a table of `2^13` entries takes 30 µs on one
+/// thread and 17 to 34 µs in parallel from outside the pools, no clear gain.
+/// A wrong value costs speed only.
+#[cfg(feature = "parallel")]
+const EQ_MOD_Q_PARALLEL_VARS: usize = 14;
+
+/// The variables of one subtree of the parallel [`eq_table_mod_q`]: `2^10`
+/// entries, 3.5 µs of work. Subtrees of `2^9` to `2^12` entries measured
+/// alike on the same machine; a wrong value costs speed only.
+#[cfg(feature = "parallel")]
+const EQ_MOD_Q_SUBTREE_VARS: usize = 10;
+
+/// Doubles `table[0]` into `table[0]·eq(·, r)` over the `factors.len()`
+/// coordinates `r` whose Montgomery forms are `factors`, in place: a level
+/// turns parent `i` into the children `2i` and `2i + 1`, from the last parent
+/// down so that every parent is read before a child overwrites it.
+/// `table[0]` is a canonical residue (the seed `1 mod q`, or the root of a
+/// subtree, an entry of the smaller table), and the entries stay canonical
+/// (a product is reduced, and so is the difference), so each parent costs
+/// one Montgomery multiplication with no reduction of its operands.
+fn expand_eq_mod_q(arith: &field::FpCtx<2>, table: &mut [u128], factors: &[field::Fp<2>]) {
+    debug_assert_eq!(table.len(), 1usize << factors.len());
+    let q = arith.modulus_u128();
+    debug_assert!(table[0] < q, "a canonical seed");
+    for (level, factor) in factors.iter().enumerate() {
         for parent in (0..1usize << level).rev() {
             let v = table[parent];
-            let v1 = arith.mul_canonical_u128(v, &factor);
+            let v1 = arith.mul_canonical_u128(v, factor);
             let v0 = if v >= v1 { v - v1 } else { v + q - v1 };
             table[2 * parent] = v0;
             table[2 * parent + 1] = v1;
         }
     }
-    table
 }
 
 /// Round-0 (OOD sample) parameters: `Some` executes the round with
@@ -1823,7 +1872,8 @@ mod support_tests {
     /// The in-place table equals the level-by-level definition (each
     /// coordinate appended as the new lowest index bit, with general
     /// multiplications), for one- and two-limb primes, for coordinates that
-    /// are not reduced, and down to the empty point.
+    /// are not reduced, down to the empty point and on both sides of the
+    /// size from which the subtrees are expanded in parallel.
     #[test]
     fn eq_table_mod_q_matches_the_level_by_level_definition() {
         fn by_levels(arith: &field::FpCtx<2>, r: &[u128]) -> Vec<u128> {
@@ -1847,7 +1897,7 @@ mod support_tests {
             .expect("a 113-bit prime");
         for q in [3u128, 17, (1 << 61) - 1, (1 << 100) - 15, sampled] {
             let arith = field::FpCtx::from_prime_u128(q);
-            for vars in 0..=13usize {
+            for vars in 0..=16usize {
                 let r: Vec<u128> = (0..vars)
                     .map(|k| {
                         let draw = u128::from(rng.next_u64()) | (u128::from(rng.next_u64()) << 64);
@@ -1859,6 +1909,28 @@ mod support_tests {
                     eq_table_mod_q(&arith, &r),
                     by_levels(&arith, &r),
                     "q={q} vars={vars}"
+                );
+            }
+        }
+        // The subtrees in parallel on a pool of two threads whatever the
+        // machine, up to the 2^17-entry row table of n = 30.
+        #[cfg(feature = "parallel")]
+        {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .expect("two threads");
+            let arith = field::FpCtx::from_prime_u128(sampled);
+            for vars in [14usize, 17] {
+                let r: Vec<u128> = (0..vars)
+                    .map(|_| {
+                        (u128::from(rng.next_u64()) | (u128::from(rng.next_u64()) << 64)) % sampled
+                    })
+                    .collect();
+                assert_eq!(
+                    pool.install(|| eq_table_mod_q(&arith, &r)),
+                    by_levels(&arith, &r),
+                    "vars={vars}, two threads"
                 );
             }
         }
