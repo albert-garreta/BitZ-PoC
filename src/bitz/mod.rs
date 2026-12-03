@@ -251,7 +251,9 @@ impl BitZVerifier {
     ) -> Result<(), VerifyError> {
         transcript.public_message(&com.0);
         transcript.public_message(&self.params);
-        claim.absorb_into(&mut transcript);
+        let row_images = fold::row_images_alongside(self.comb(), claim, || {
+            claim.absorb_into(&mut transcript)
+        });
 
         let started = std::time::Instant::now();
         let shape = *self.params.shape();
@@ -261,7 +263,7 @@ impl BitZVerifier {
         transcript.start_native(native)
             .map_err(|_| VerifyError::Opening(crate::bitz::pcs::VerifyError::Internal))?;
         let fold = self
-            .receive_fold(claim, &mut transcript)
+            .receive_fold_with(claim, row_images, &mut transcript)
             .map_err(VerifyError::Fold)?;
         trace("v: fold", started);
         let started = std::time::Instant::now();
