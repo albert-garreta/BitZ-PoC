@@ -98,14 +98,12 @@ pub(crate) fn round_sums(
             let start = i * task;
             let end = (start + task).min(h);
             let ec = &w.eq_c[c0..c0 + (end - start)];
-            let (e, f) = round_sums_task(
-                &lo_l[start..end],
-                &hi_l[start..end],
-                &lo_r[start..end],
-                &hi_r[start..end],
-                ec,
-                send_one,
-            );
+            let (a0, a1, b0, b1) = (&lo_l[start..end], &hi_l[start..end], &lo_r[start..end], &hi_r[start..end]);
+            let (e, f) = if send_one {
+                round_sums_task::<true>(a0, a1, b0, b1, ec)
+            } else {
+                round_sums_task::<false>(a0, a1, b0, b1, ec)
+            };
             let wy = w.eq_y[y];
             (e * wy, f * wy)
         })
@@ -174,10 +172,19 @@ pub(crate) fn fused_fold_round(
         .map(|(i, (((((((a0, a1), a2), a3), b0), b1), b2), b3))| {
             let (y, c0) = w.task_pos(i);
             let ec = &w.eq_c[c0..c0 + a0.len()];
+            macro_rules! task {
+                ($left:expr) => {
+                    if send_one {
+                        fused_task::<{ $left }, true>(a0, a1, a2, a3, b0, b1, b2, b3, &rho, ec)
+                    } else {
+                        fused_task::<{ $left }, false>(a0, a1, a2, a3, b0, b1, b2, b3, &rho, ec)
+                    }
+                };
+            }
             let (e, f) = match left {
-                Left::Plain => fused_task::<PLAIN>(a0, a1, a2, a3, b0, b1, b2, b3, &rho, ec, send_one),
-                Left::Weigh => fused_task::<WEIGH>(a0, a1, a2, a3, b0, b1, b2, b3, &rho, ec, send_one),
-                Left::Weighted => fused_task::<WEIGHTED>(a0, a1, a2, a3, b0, b1, b2, b3, &rho, ec, send_one),
+                Left::Plain => task!(PLAIN),
+                Left::Weigh => task!(WEIGH),
+                Left::Weighted => task!(WEIGHTED),
             };
             let wy = w.eq_y[y];
             (e * wy, f * wy)
@@ -357,23 +364,22 @@ pub(crate) mod generic {
         v0 + rho * (v1 - v0)
     }
 
-    pub(crate) fn round_sums_task(
+    pub(crate) fn round_sums_task<const SEND_ONE: bool>(
         lo_l: &[Gf],
         hi_l: &[Gf],
         lo_r: &[Gf],
         hi_r: &[Gf],
         w: &[Gf],
-        send_one: bool,
     ) -> (Gf, Gf) {
         let mut sums = Sums::zero();
         for c in 0..w.len() {
-            sums.slot(w[c], lo_l[c], hi_l[c], lo_r[c], hi_r[c], send_one);
+            sums.slot(w[c], lo_l[c], hi_l[c], lo_r[c], hi_r[c], SEND_ONE);
         }
         sums.finish()
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn fused_task<const LEFT: u8>(
+    pub(crate) fn fused_task<const LEFT: u8, const SEND_ONE: bool>(
         q0_l: &mut [Gf],
         q1_l: &mut [Gf],
         q2_l: &[Gf],
@@ -384,8 +390,8 @@ pub(crate) mod generic {
         q3_r: &[Gf],
         rho: &Gf,
         w: &[Gf],
-        send_one: bool,
     ) -> (Gf, Gf) {
+        let send_one = SEND_ONE;
         let mut sums = Sums::zero();
         for c in 0..w.len() {
             let mut fl0 = fold(*rho, q0_l[c], q2_l[c]);
@@ -409,7 +415,7 @@ pub(crate) mod generic {
         sums.finish()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn jit_sums_group(
         tab: [&[Gf]; 4],
         pat: &[[u8; 64]; 4],
@@ -693,6 +699,7 @@ pub(crate) mod generic {
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon {
     use core::arch::aarch64::{uint64x2_t, vdupq_n_u64, veorq_u64, vextq_u64, vld1q_u64, vst1q_u64};
+    use core::arch::asm;
     use std::mem::MaybeUninit;
 
     use super::Gf;
@@ -799,6 +806,7 @@ pub(crate) mod neon {
 
     /// The Gruen slot: `end += (w·l_end)⊗r_end`, `inf += (w·(l1⊕l0))⊗(r1⊕r0)`
     /// with the outer products left unreduced.
+    #[cfg(test)]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn slot(
@@ -823,7 +831,7 @@ pub(crate) mod neon {
         }
     }
 
-    /// [`slot`] with the weight already in the left pair:
+    /// `slot` with the weight already in the left pair:
     /// `end += l_end⊗r_end`, `inf += (l1⊕l0)⊗(r1⊕r0)`, unreduced — the
     /// same products, since `w·l` was reduced where it was formed.
     #[inline(always)]
@@ -867,13 +875,125 @@ pub(crate) mod neon {
         }
     }
 
-    pub(crate) fn round_sums_task(
+    /// An unreduced sum of products kept in three limbs, `lo + X^64·mid +
+    /// X^128·hi`: a product goes in as its four partial products, without
+    /// the two shifts that place its middle limb, which [`to_elt3`] applies
+    /// once to the sum. The same field element as summing the 256-bit
+    /// products, since the placement is `F₂`-linear.
+    type Acc3 = (uint64x2_t, uint64x2_t, uint64x2_t);
+
+    #[inline(always)]
+    unsafe fn acc3_zero() -> Acc3 {
+        // SAFETY: a plain NEON constant.
+        unsafe {
+            let z = vdupq_n_u64(0);
+            (z, z, z)
+        }
+    }
+
+    /// The two 64-bit lanes of `v` exchanged, as one `ext`. Written as
+    /// `vextq_u64(v, v, 1)`, a swap whose result feeds two PMULLs is
+    /// compiled into two lane duplications instead, one more instruction
+    /// per product.
+    #[inline(always)]
+    unsafe fn swap(v: uint64x2_t) -> uint64x2_t {
+        let out: uint64x2_t;
+        // SAFETY: one register-to-register `ext`; no memory, stack or flags.
+        unsafe {
+            asm!(
+                "ext {o:v}.16b, {i:v}.16b, {i:v}.16b, #8",
+                i = in(vreg) v,
+                o = lateout(vreg) out,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        out
+    }
+
+    /// `acc += a ⊗ b`, unreduced, with `bs` the lanes of `b` exchanged.
+    #[inline(always)]
+    unsafe fn acc3_mul(acc: &mut Acc3, a: uint64x2_t, b: uint64x2_t, bs: uint64x2_t) {
+        // SAFETY: as `neon::pmull_lo`.
+        unsafe {
+            acc.0 = veorq_u64(acc.0, pmull_lo(a, b));
+            acc.1 = veorq_u64(acc.1, veorq_u64(pmull_lo(a, bs), pmull_hi(a, bs)));
+            acc.2 = veorq_u64(acc.2, pmull_hi(a, b));
+        }
+    }
+
+    /// The field element of a three-limb sum.
+    #[inline(always)]
+    unsafe fn to_elt3(acc: Acc3) -> Gf {
+        // SAFETY: as `neon::pmull_lo`.
+        unsafe {
+            let z = vdupq_n_u64(0);
+            let lo = veorq_u64(acc.0, vextq_u64::<1>(z, acc.1));
+            let hi = veorq_u64(acc.2, vextq_u64::<1>(acc.1, z));
+            to_elt((lo, hi))
+        }
+    }
+
+    /// [`mul_red`] with the lanes of `b` exchanged handed in as `bs`, so
+    /// that products by the same `b` share the swap.
+    #[inline(always)]
+    unsafe fn mul_red_swapped(
+        a: uint64x2_t,
+        b: uint64x2_t,
+        bs: uint64x2_t,
+        g: uint64x2_t,
+        z: uint64x2_t,
+    ) -> uint64x2_t {
+        // SAFETY: as `neon::pmull_lo`.
+        unsafe {
+            let t00 = pmull_lo(a, b);
+            let t11 = pmull_hi(a, b);
+            let mid = veorq_u64(pmull_lo(a, bs), pmull_hi(a, bs));
+            let t1 = fold_x64(mid, t11, g, z);
+            fold_x64(t00, t1, g, z)
+        }
+    }
+
+    /// The round sums of one column into the three-limb accumulators:
+    /// `end += (w·l_end)⊗r_end`, `inf += (w·(l1⊕l0))⊗(r1⊕r0)`, or without
+    /// the weight when it is `None` (the left pair carries it).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn slot3<const SEND_ONE: bool>(
+        w: Option<uint64x2_t>,
+        l0: uint64x2_t,
+        l1: uint64x2_t,
+        r0: uint64x2_t,
+        r1: uint64x2_t,
+        g: uint64x2_t,
+        z: uint64x2_t,
+        end: &mut Acc3,
+        inf: &mut Acc3,
+    ) {
+        // SAFETY: as `neon::pmull_lo`.
+        unsafe {
+            let (mut le, re) = if SEND_ONE { (l1, r1) } else { (l0, r0) };
+            let mut dl = veorq_u64(l1, l0);
+            let dr = veorq_u64(r1, r0);
+            if let Some(wc) = w {
+                let ws = swap(wc);
+                le = mul_red_swapped(le, wc, ws, g, z);
+                dl = mul_red_swapped(dl, wc, ws, g, z);
+            }
+            acc3_mul(end, le, re, swap(re));
+            acc3_mul(inf, dl, dr, swap(dr));
+        }
+    }
+
+    // The two kernels below keep a single set of accumulators: with three
+    // limbs each, two alternating sets measured slower (they crowd the
+    // vector registers that the column's values need).
+
+    pub(crate) fn round_sums_task<const SEND_ONE: bool>(
         lo_l: &[Gf],
         hi_l: &[Gf],
         lo_r: &[Gf],
         hi_r: &[Gf],
         w: &[Gf],
-        send_one: bool,
     ) -> (Gf, Gf) {
         let n = w.len();
         assert!(lo_l.len() >= n && hi_l.len() >= n && lo_r.len() >= n && hi_r.len() >= n);
@@ -882,59 +1002,38 @@ pub(crate) mod neon {
         unsafe {
             let g = vdupq_n_u64(0x87);
             let z = vdupq_n_u64(0);
-            let (mut ea, mut ia) = (acc_zero(), acc_zero());
-            let (mut eb, mut ib) = (acc_zero(), acc_zero());
+            let (mut end, mut inf) = (acc3_zero(), acc3_zero());
+            macro_rules! column {
+                ($c:expr) => {{
+                    let c = $c;
+                    slot3::<SEND_ONE>(
+                        Some(ld(w.get_unchecked(c))),
+                        ld(lo_l.get_unchecked(c)),
+                        ld(hi_l.get_unchecked(c)),
+                        ld(lo_r.get_unchecked(c)),
+                        ld(hi_r.get_unchecked(c)),
+                        g,
+                        z,
+                        &mut end,
+                        &mut inf,
+                    );
+                }};
+            }
             let mut c = 0usize;
             while c + 2 <= n {
-                slot(
-                    ld(w.get_unchecked(c)),
-                    ld(lo_l.get_unchecked(c)),
-                    ld(hi_l.get_unchecked(c)),
-                    ld(lo_r.get_unchecked(c)),
-                    ld(hi_r.get_unchecked(c)),
-                    send_one,
-                    g,
-                    z,
-                    &mut ea,
-                    &mut ia,
-                );
-                let d = c + 1;
-                slot(
-                    ld(w.get_unchecked(d)),
-                    ld(lo_l.get_unchecked(d)),
-                    ld(hi_l.get_unchecked(d)),
-                    ld(lo_r.get_unchecked(d)),
-                    ld(hi_r.get_unchecked(d)),
-                    send_one,
-                    g,
-                    z,
-                    &mut eb,
-                    &mut ib,
-                );
+                column!(c);
+                column!(c + 1);
                 c += 2;
             }
             if c < n {
-                slot(
-                    ld(w.get_unchecked(c)),
-                    ld(lo_l.get_unchecked(c)),
-                    ld(hi_l.get_unchecked(c)),
-                    ld(lo_r.get_unchecked(c)),
-                    ld(hi_r.get_unchecked(c)),
-                    send_one,
-                    g,
-                    z,
-                    &mut ea,
-                    &mut ia,
-                );
+                column!(c);
             }
-            acc_add(&mut ea, eb);
-            acc_add(&mut ia, ib);
-            (to_elt(ea), to_elt(ia))
+            (to_elt3(end), to_elt3(inf))
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn fused_task<const LEFT: u8>(
+    pub(crate) fn fused_task<const LEFT: u8, const SEND_ONE: bool>(
         q0_l: &mut [Gf],
         q1_l: &mut [Gf],
         q2_l: &[Gf],
@@ -945,7 +1044,6 @@ pub(crate) mod neon {
         q3_r: &[Gf],
         rho: &Gf,
         w: &[Gf],
-        send_one: bool,
     ) -> (Gf, Gf) {
         let n = w.len();
         assert!(
@@ -966,10 +1064,9 @@ pub(crate) mod neon {
             let (rl, rh) = prep_fixed(rho);
             let g = vdupq_n_u64(0x87);
             let z = vdupq_n_u64(0);
-            let (mut ea, mut ia) = (acc_zero(), acc_zero());
-            let (mut eb, mut ib) = (acc_zero(), acc_zero());
+            let (mut end, mut inf) = (acc3_zero(), acc3_zero());
             macro_rules! column {
-                ($c:expr, $end:expr, $inf:expr) => {{
+                ($c:expr) => {{
                     let c = $c;
                     let mut fl0 = fold1(rl, rh, g, z, ld(q0_l.get_unchecked(c)), ld(q2_l.get_unchecked(c)));
                     let mut fl1 = fold1(rl, rh, g, z, ld(q1_l.get_unchecked(c)), ld(q3_l.get_unchecked(c)));
@@ -977,36 +1074,32 @@ pub(crate) mod neon {
                     let fr1 = fold1(rl, rh, g, z, ld(q1_r.get_unchecked(c)), ld(q3_r.get_unchecked(c)));
                     if LEFT == super::WEIGH {
                         let wc = ld(w.get_unchecked(c));
-                        fl0 = mul_red(wc, fl0, g, z);
-                        fl1 = mul_red(wc, fl1, g, z);
+                        let ws = swap(wc);
+                        fl0 = mul_red_swapped(fl0, wc, ws, g, z);
+                        fl1 = mul_red_swapped(fl1, wc, ws, g, z);
                     }
                     st(q0_l.get_unchecked_mut(c), fl0);
                     st(q1_l.get_unchecked_mut(c), fl1);
                     st(q0_r.get_unchecked_mut(c), fr0);
                     st(q1_r.get_unchecked_mut(c), fr1);
-                    if LEFT == super::PLAIN {
-                        slot(ld(w.get_unchecked(c)), fl0, fl1, fr0, fr1, send_one, g, z, $end, $inf);
-                    } else {
-                        slot_weighted(fl0, fl1, fr0, fr1, send_one, $end, $inf);
-                    }
+                    let wc = if LEFT == super::PLAIN { Some(ld(w.get_unchecked(c))) } else { None };
+                    slot3::<SEND_ONE>(wc, fl0, fl1, fr0, fr1, g, z, &mut end, &mut inf);
                 }};
             }
             let mut c = 0usize;
             while c + 2 <= n {
-                column!(c, &mut ea, &mut ia);
-                column!(c + 1, &mut eb, &mut ib);
+                column!(c);
+                column!(c + 1);
                 c += 2;
             }
             if c < n {
-                column!(c, &mut ea, &mut ia);
+                column!(c);
             }
-            acc_add(&mut ea, eb);
-            acc_add(&mut ia, ib);
-            (to_elt(ea), to_elt(ia))
+            (to_elt3(end), to_elt3(inf))
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn jit_sums_group(
         tab: [&[Gf]; 4],
         pat: &[[u8; 64]; 4],
@@ -1114,7 +1207,7 @@ pub(crate) mod neon {
         unsafe { veorq_u64(a, veorq_u64(b, c)) }
     }
 
-    /// [`slot`] with the weight preprocessed: the same reduced `w·l`
+    /// `slot` with the weight preprocessed: the same reduced `w·l`
     /// values, by the fixed-scalar multiply.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
@@ -1697,15 +1790,38 @@ mod tests {
     #[test]
     fn round_sums_matches_the_reference() {
         for n in [1usize, 2, 3, 7, 64, 65, 200] {
+            let lo_l = elements(n, 11);
+            let hi_l = elements(n, 12);
+            let lo_r = elements(n, 13);
+            let hi_r = elements(n, 14);
+            let w = elements(n, 15);
+            let args = (&lo_l[..], &hi_l[..], &lo_r[..], &hi_r[..], &w[..]);
             for send_one in [false, true] {
-                let lo_l = elements(n, 11);
-                let hi_l = elements(n, 12);
-                let lo_r = elements(n, 13);
-                let hi_r = elements(n, 14);
-                let w = elements(n, 15);
-                let got = round_sums_task(&lo_l, &hi_l, &lo_r, &hi_r, &w, send_one);
-                let want = generic::round_sums_task(&lo_l, &hi_l, &lo_r, &hi_r, &w, send_one);
+                let (got, want) = if send_one {
+                    (
+                        round_sums_task::<true>(args.0, args.1, args.2, args.3, args.4),
+                        generic::round_sums_task::<true>(args.0, args.1, args.2, args.3, args.4),
+                    )
+                } else {
+                    (
+                        round_sums_task::<false>(args.0, args.1, args.2, args.3, args.4),
+                        generic::round_sums_task::<false>(args.0, args.1, args.2, args.3, args.4),
+                    )
+                };
                 assert_eq!(got, want, "n {n} send_one {send_one}");
+                // And the dispatcher over a whole region.
+                let region = round_sums(
+                    args.0,
+                    args.1,
+                    args.2,
+                    args.3,
+                    Weights {
+                        eq_c: &w,
+                        eq_y: &[Gf::one()],
+                    },
+                    send_one,
+                );
+                assert_eq!(region, want, "region n {n} send_one {send_one}");
             }
         }
     }
@@ -1714,31 +1830,13 @@ mod tests {
     fn fused_task_matches_fold_then_round() {
         for n in [1usize, 2, 3, 7, 64, 65, 200] {
             for send_one in [false, true] {
-                let mut q_l: Vec<Vec<Gf>> = (0..4).map(|i| elements(n, 20 + i)).collect();
-                let mut q_r: Vec<Vec<Gf>> = (0..4).map(|i| elements(n, 30 + i)).collect();
+                let q_l: Vec<Vec<Gf>> = (0..4).map(|i| elements(n, 20 + i)).collect();
+                let q_r: Vec<Vec<Gf>> = (0..4).map(|i| elements(n, 30 + i)).collect();
                 let w = elements(n, 40);
                 let rho = elements(1, 41)[0];
-                let mut want_l = q_l.clone();
-                let mut want_r = q_r.clone();
-                let (a0, rest) = q_l.split_at_mut(1);
-                let (a1, rest) = rest.split_at_mut(1);
-                let (b0, rest_r) = q_r.split_at_mut(1);
-                let (b1, rest_r) = rest_r.split_at_mut(1);
-                let got = fused_task::<PLAIN>(
-                    &mut a0[0], &mut a1[0], &rest[0], &rest[1], &mut b0[0], &mut b1[0], &rest_r[0],
-                    &rest_r[1], &rho, &w, send_one,
-                );
-                let (c0, rest) = want_l.split_at_mut(1);
-                let (c1, rest) = rest.split_at_mut(1);
-                let (d0, rest_r) = want_r.split_at_mut(1);
-                let (d1, rest_r) = rest_r.split_at_mut(1);
-                let want = generic::fused_task::<PLAIN>(
-                    &mut c0[0], &mut c1[0], &rest[0], &rest[1], &mut d0[0], &mut d1[0], &rest_r[0],
-                    &rest_r[1], &rho, &w, send_one,
-                );
+                let got = run_fused::<PLAIN>(&q_l, &q_r, &rho, &w, send_one, false);
+                let want = run_fused::<PLAIN>(&q_l, &q_r, &rho, &w, send_one, true);
                 assert_eq!(got, want, "n {n} send_one {send_one}");
-                assert_eq!(q_l, want_l);
-                assert_eq!(q_r, want_r);
             }
         }
     }
@@ -1758,15 +1856,13 @@ mod tests {
         let (a1, rest) = rest.split_at_mut(1);
         let (b0, rest_r) = r.split_at_mut(1);
         let (b1, rest_r) = rest_r.split_at_mut(1);
-        let args = (&mut a0[0][..], &mut a1[0][..], &rest[0][..], &rest[1][..]);
-        let sums = if portable {
-            generic::fused_task::<LEFT>(
-                args.0, args.1, args.2, args.3, &mut b0[0], &mut b1[0], &rest_r[0], &rest_r[1], rho, w, send_one,
-            )
-        } else {
-            fused_task::<LEFT>(
-                args.0, args.1, args.2, args.3, &mut b0[0], &mut b1[0], &rest_r[0], &rest_r[1], rho, w, send_one,
-            )
+        let (a0, a1, a2, a3) = (&mut a0[0][..], &mut a1[0][..], &rest[0][..], &rest[1][..]);
+        let (b0, b1, b2, b3) = (&mut b0[0][..], &mut b1[0][..], &rest_r[0][..], &rest_r[1][..]);
+        let sums = match (portable, send_one) {
+            (true, false) => generic::fused_task::<LEFT, false>(a0, a1, a2, a3, b0, b1, b2, b3, rho, w),
+            (true, true) => generic::fused_task::<LEFT, true>(a0, a1, a2, a3, b0, b1, b2, b3, rho, w),
+            (false, false) => fused_task::<LEFT, false>(a0, a1, a2, a3, b0, b1, b2, b3, rho, w),
+            (false, true) => fused_task::<LEFT, true>(a0, a1, a2, a3, b0, b1, b2, b3, rho, w),
         };
         (sums, l, r)
     }
