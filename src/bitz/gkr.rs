@@ -71,6 +71,21 @@ fn batch_inverse(xs: &[Gf]) -> Vec<Gf> {
     out
 }
 
+/// The field inversion that taking the column weights out of a left half
+/// costs besides its multiply per column (127 squarings and ten multiplies
+/// in a chain), counted in multiplies of a pass.
+const UNWEIGH_INVERSION: usize = 256;
+
+/// Whether a fused in-tree round of `slots` slots should start to carry the
+/// `columns` column weights in its left half: the in-tree rounds after it
+/// have `slots − columns` slots between them, each two multiplies cheaper
+/// on a weighted half, and the weights come out again at the first column
+/// round for one multiply per column and an inversion. An operation count,
+/// not a measured threshold; either answer gives the same proof.
+fn weighing_pays(slots: usize, columns: usize) -> bool {
+    2 * slots.saturating_sub(columns) > columns + UNWEIGH_INVERSION
+}
+
 /// The batched product tree: leaves at the bottom, `groups` roots at the
 /// top, product pairs `(i, i + half)` on the top index bit.
 pub struct GrandProductCircuit {
@@ -181,9 +196,7 @@ pub(crate) fn prove_layer_tensor(
 fn fold_halves(v: &mut [Gf], rho: Gf) {
     let half = v.len() / 2;
     let (lo, hi) = v.split_at_mut(half);
-    for (a, &b) in lo.iter_mut().zip(hi.iter()) {
-        *a = *a + rho * (b - *a);
-    }
+    kernels::fold_into(lo, hi, &rho);
 }
 
 /// The dense rounds from round `first` on, each round's fold deferred into
@@ -194,8 +207,9 @@ fn fold_halves(v: &mut [Gf], rho: Gf) {
 /// hold `2^{total − first + 1}` entries each (the unfolded table), else
 /// `2^{total − first}`. The folded tables occupy the prefixes. With
 /// `weighing`, the in-tree rounds keep the column weights in the left half
-/// (it arrives so when `Carried`), and the first column round divides them
-/// back out of its `2^s` entries.
+/// (it arrives so when `Carried`), and the first column round takes them
+/// back out of its `2^s` entries, up to one scalar that the messages and
+/// the final left value absorb.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_dense_rounds(
     ps: &mut ProverState,
@@ -229,6 +243,9 @@ pub(crate) fn prove_dense_rounds(
         !weighted || may_weigh,
         "a weighted left half on a layer that cannot carry weights"
     );
+    // Once the weights are out, the left half holds its values times a
+    // scalar; this is the inverse of that scalar.
+    let mut left_scale: Option<Gf> = None;
 
     for (round, z) in point.into_iter().enumerate().skip(first) {
         let remaining = total - 1 - round;
@@ -245,9 +262,19 @@ pub(crate) fn prove_dense_rounds(
                 mle_r = &mut mle_r[..2 * h];
             }
             assert_eq!(mle_l.len(), eq_c.len());
-            for (value, inverse) in mle_l.iter_mut().zip(batch_inverse(&eq_c)) {
-                *value = *value * inverse;
-            }
+            // A column and its complement take `z_j` in one weight and
+            // `1 − z_j` in the other for every coordinate `j`, so
+            // `eq_c[c]·eq_c[!c]` is the same `p = Π z_j(1 − z_j)` for every
+            // column `c`. Multiplying by the reversed table leaves `p` times
+            // the plain left half: independent multiplies and one inversion,
+            // where inverting the weights themselves is a serial chain. The
+            // round sums are linear in the left half, so `1/p` goes into
+            // `factor` and, at the end, into the left value. (`weighable`
+            // keeps `p` nonzero.)
+            let scale = (eq_c[0] * eq_c[eq_c.len() - 1]).inverse_or_zero();
+            kernels::multiply_reversed(mle_l, &eq_c);
+            factor = factor * scale;
+            left_scale = Some(scale);
             weighted = false;
         }
 
@@ -280,7 +307,7 @@ pub(crate) fn prove_dense_rounds(
                 let (q2_r, q3_r) = q23_r.split_at(h);
                 let left = if weighted {
                     kernels::Left::Weighted
-                } else if in_tree && may_weigh {
+                } else if in_tree && may_weigh && weighing_pays(h, eq_c.len()) {
                     weighted = true;
                     kernels::Left::Weigh
                 } else {
@@ -314,6 +341,9 @@ pub(crate) fn prove_dense_rounds(
     if let Some(rho) = pending {
         mle_l[0] = mle_l[0] + rho * (mle_l[1] - mle_l[0]);
         mle_r[0] = mle_r[0] + rho * (mle_r[1] - mle_r[0]);
+    }
+    if let Some(scale) = left_scale {
+        mle_l[0] = mle_l[0] * scale;
     }
     ps.prover_message(&[mle_l[0], mle_r[0]]);
     let r: Gf = ps.native_scalar(super::grinding::Stage::GkrClose);
@@ -407,10 +437,51 @@ mod tests {
         Gf::from_polynomial_words([next(), next()])
     }
 
+    /// The reversed weight table takes the column weights out of a row up
+    /// to the scalar `Π z_j(1 − z_j)`.
+    #[test]
+    fn reversed_weights_take_the_column_weights_out() {
+        let mut state = 0xCA77_1ED0;
+        for s in 1..=10 {
+            let coordinates: Vec<Gf> = (0..s).map(|_| field(&mut state)).collect();
+            let weights = eq_table(&coordinates);
+            let product = coordinates
+                .iter()
+                .fold(Gf::one(), |acc, &z| acc * z * (Gf::one() - z));
+            assert_eq!(weights[0] * weights[weights.len() - 1], product, "s={s}");
+            let scale = product.inverse_or_zero();
+            assert_eq!(product * scale, Gf::one());
+            let plain: Vec<Gf> = (0..weights.len()).map(|_| field(&mut state)).collect();
+            let mut row: Vec<Gf> = plain.iter().zip(&weights).map(|(&x, &w)| x * w).collect();
+            kernels::multiply_reversed(&mut row, &weights);
+            for (&got, &want) in row.iter().zip(&plain) {
+                assert_eq!(got * scale, want, "s={s}");
+            }
+        }
+    }
+
+    /// Weighing starts only where the in-tree rounds after it save more
+    /// multiplies than taking the weights out costs.
+    #[test]
+    fn weighing_needs_rounds_that_repay_it() {
+        // No in-tree round follows: nothing to save.
+        assert!(!weighing_pays(1 << 12, 1 << 12));
+        // One follows: `2·2^s` multiplies saved for `2^s` and the inversion.
+        assert!(weighing_pays(1 << 13, 1 << 12));
+        assert!(weighing_pays(1 << 10, 1 << 9));
+        assert!(!weighing_pays(1 << 9, 1 << 8));
+        // Narrow rows need more rounds to repay the inversion.
+        assert!(!weighing_pays(1 << 5, 1 << 2));
+        assert!(weighing_pays(1 << 8, 1 << 2));
+    }
+
     /// The dense rounds send the same bytes and reach the same point and
     /// claim whether the column weights ride in the left half or in every
     /// slot: from a plain start, from a half that arrives weighted with a
-    /// fold pending, and when a column coordinate is 0 or 1 (no weighing).
+    /// fold pending at every depth (down to the round before the first
+    /// column round), and when a column coordinate is 0 or 1 (no weighing).
+    /// The larger shapes are the ones where a plain start weighs
+    /// ([`weighing_pays`]).
     #[test]
     fn dense_rounds_weigh_identically() {
         for (tree, s) in [
@@ -422,6 +493,9 @@ mod tests {
             (6, 7),
             (3, 0),
             (0, 4),
+            (2, 8),
+            (3, 9),
+            (7, 4),
         ] {
             let total = tree + s;
             for special in [None, Some(Gf::zero()), Some(Gf::one())] {
@@ -431,6 +505,7 @@ mod tests {
                     external[s / 2] = value;
                 }
                 let point: Point = external.iter().rev().copied().collect();
+                let factor = field(&mut state);
                 let run =
                     |l: &[Gf], r: &[Gf], first: usize, pending: Option<Gf>, weighing: Weighing| {
                         let (mut l, mut r) = (l.to_vec(), r.to_vec());
@@ -443,7 +518,7 @@ mod tests {
                             &mut r,
                             first,
                             pending,
-                            Gf::one(),
+                            factor,
                             next_point,
                             s,
                             weighing,
@@ -458,29 +533,32 @@ mod tests {
                     run(&l, &r, 0, None, Weighing::On) == want,
                     "plain start {label}"
                 );
-                if tree == 0 {
-                    continue;
-                }
-                // One round in, its challenge pending: `2^total` entries per
-                // half, the low `s` index bits the column.
-                let rho = field(&mut state);
-                let want = run(&l, &r, 1, Some(rho), Weighing::Off);
-                assert!(
-                    run(&l, &r, 1, Some(rho), Weighing::On) == want,
-                    "pending start {label}"
-                );
-                if weighable(&external, s) {
-                    let eq_c = eq_table(&external[..s]);
-                    let mask = (1usize << s) - 1;
-                    let weighted: Vec<Gf> = l
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &x)| eq_c[i & mask] * x)
-                        .collect();
+                // `first` rounds in, the last one's challenge pending:
+                // `2^{total − first + 1}` entries per half, the low `s` index
+                // bits the column. At `first = tree` the first column round
+                // is the next one.
+                for first in 1..=tree {
+                    let len = 1usize << (total - first + 1);
+                    let (l, r) = (&l[..len], &r[..len]);
+                    let rho = field(&mut state);
+                    let want = run(l, r, first, Some(rho), Weighing::Off);
                     assert!(
-                        run(&weighted, &r, 1, Some(rho), Weighing::Carried) == want,
-                        "carried {label}"
+                        run(l, r, first, Some(rho), Weighing::On) == want,
+                        "pending start {first} {label}"
                     );
+                    if weighable(&external, s) {
+                        let eq_c = eq_table(&external[..s]);
+                        let mask = (1usize << s) - 1;
+                        let weighted: Vec<Gf> = l
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &x)| eq_c[i & mask] * x)
+                            .collect();
+                        assert!(
+                            run(&weighted, r, first, Some(rho), Weighing::Carried) == want,
+                            "carried {first} {label}"
+                        );
+                    }
                 }
             }
         }

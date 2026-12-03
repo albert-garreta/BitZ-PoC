@@ -259,6 +259,14 @@ pub(crate) use backend::scale_nibble_tables;
 /// 16-entry tables, every slot written once, in index order.
 pub(crate) use backend::outer_sum_256;
 
+/// `lo[i] + rho·(hi[i] − lo[i])` into `lo[i]`: a table folded onto its
+/// first half.
+pub(crate) use backend::fold_into;
+
+/// `values[i] · weights[n − 1 − i]` into `values[i]` over the `n` entries
+/// of both.
+pub(crate) use backend::multiply_reversed;
+
 /// One group of a product level: `out[c] = tab[0][pat[0][m]] · tab[1][pat[1][m]]`
 /// over the `out.len()` columns.
 pub(crate) use backend::jit_product_group;
@@ -599,6 +607,20 @@ pub(crate) mod generic {
             for (slot, &l) in row.iter_mut().zip(lo) {
                 slot.write(l + h);
             }
+        }
+    }
+
+    pub(crate) fn fold_into(lo: &mut [Gf], hi: &[Gf], rho: &Gf) {
+        assert_eq!(lo.len(), hi.len());
+        for (a, &b) in lo.iter_mut().zip(hi) {
+            *a = fold(*rho, *a, b);
+        }
+    }
+
+    pub(crate) fn multiply_reversed(values: &mut [Gf], weights: &[Gf]) {
+        assert_eq!(values.len(), weights.len());
+        for (value, &weight) in values.iter_mut().zip(weights.iter().rev()) {
+            *value = *value * weight;
         }
     }
 
@@ -1462,6 +1484,37 @@ pub(crate) mod neon {
         }
     }
 
+    pub(crate) fn fold_into(lo: &mut [Gf], hi: &[Gf], rho: &Gf) {
+        let n = lo.len();
+        assert_eq!(hi.len(), n);
+        // SAFETY: as `neon::pmull_lo`; every index is below `n`, the
+        // length of both slices.
+        unsafe {
+            let (rl, rh) = prep_fixed(rho);
+            let g = vdupq_n_u64(0x87);
+            let z = vdupq_n_u64(0);
+            for i in 0..n {
+                let folded = fold1(rl, rh, g, z, ld(lo.get_unchecked(i)), ld(hi.get_unchecked(i)));
+                st(lo.get_unchecked_mut(i), folded);
+            }
+        }
+    }
+
+    pub(crate) fn multiply_reversed(values: &mut [Gf], weights: &[Gf]) {
+        let n = values.len();
+        assert_eq!(weights.len(), n);
+        // SAFETY: as `neon::pmull_lo`; `i` and `n − 1 − i` are below `n`,
+        // the length of both slices.
+        unsafe {
+            let g = vdupq_n_u64(0x87);
+            let z = vdupq_n_u64(0);
+            for i in 0..n {
+                let product = mul_red(ld(weights.get_unchecked(n - 1 - i)), ld(values.get_unchecked(i)), g, z);
+                st(values.get_unchecked_mut(i), product);
+            }
+        }
+    }
+
     pub(crate) fn jit_product_group(tab: [&[Gf]; 2], pat: &[[u8; 64]; 2], out: &mut [MaybeUninit<Gf>]) {
         let width = out.len();
         assert!(width <= 64);
@@ -2121,6 +2174,30 @@ mod tests {
             let mut portable = vec![MaybeUninit::new(Gf::zero()); 256];
             generic::outer_sum_256(&lo, &hi, &mut portable);
             assert_eq!(init(&[portable])[0], want, "portable seed {seed}");
+        }
+    }
+
+    #[test]
+    fn fold_into_and_multiply_reversed_match_the_field() {
+        for n in [0usize, 1, 2, 3, 7, 64, 65, 255] {
+            let lo = elements(n, 190);
+            let hi = elements(n, 191);
+            for rho in [Gf::zero(), Gf::one(), elements(1, 192)[0]] {
+                let want: Vec<Gf> = lo.iter().zip(&hi).map(|(&a, &b)| a + rho * (b - a)).collect();
+                let mut got = lo.clone();
+                fold_into(&mut got, &hi, &rho);
+                assert_eq!(got, want, "fold n {n}");
+                let mut portable = lo.clone();
+                generic::fold_into(&mut portable, &hi, &rho);
+                assert_eq!(portable, want, "portable fold n {n}");
+            }
+            let want: Vec<Gf> = (0..n).map(|i| lo[i] * hi[n - 1 - i]).collect();
+            let mut got = lo.clone();
+            multiply_reversed(&mut got, &hi);
+            assert_eq!(got, want, "product n {n}");
+            let mut portable = lo.clone();
+            generic::multiply_reversed(&mut portable, &hi);
+            assert_eq!(portable, want, "portable product n {n}");
         }
     }
 
