@@ -497,9 +497,11 @@ impl Pcs {
         transcript.finish_native().map_err(|_| ProveError::Internal)?;
         let raw = ProverChallenger::new_ligerito(transcript, packed_target);
         let mut challenger = AtomicChallenger::new(raw, self.flock_plan.as_deref());
+        // Ligerito reads the committed message in place: its prover folds
+        // into buffers of its own and never writes the level-0 message.
         let ligerito = recursive_prover_with_basis(
             &self.prover_config,
-            packed.to_vec(),
+            packed,
             packed_basis,
             packed_target,
             &data.codeword,
