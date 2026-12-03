@@ -7,6 +7,7 @@
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+use std::borrow::Cow;
 
 use super::params::{LinearClaimGf, SumClaimGf};
 use super::pcs::{ProveError, VerifyError};
@@ -20,7 +21,35 @@ use crate::poly::utils::build_eq_x_r_vec;
 use crate::utils::wide_mul::WideMulAcc;
 use field::Gf128 as Gf;
 
-const PARALLEL_MIN_PAIRS: usize = 1 << 12;
+/// A sumcheck round of at least this many pairs splits its sums and its
+/// folds across the pool; a smaller one, and every round on a one-thread
+/// pool, runs inline and folds in place. Measured on an Apple M5 Pro (6
+/// performance + 12 slower cores): the 16 rounds over a `2^16`-entry table
+/// take 134 µs on the six performance cores with this gate, 140 to 146 µs
+/// with `2^12` or `2^13` pairs and 176 µs all inline; those over a
+/// `2^14`-entry table take 45 µs inline against 57 µs split from `2^12`
+/// pairs; on one thread inline rounds take 176 µs at `2^16` entries
+/// against 236 µs for the chunked ones. A wrong value costs speed only.
+#[cfg(feature = "parallel")]
+const PARALLEL_MIN_PAIRS: usize = 1 << 14;
+
+/// Pairs per task of a round that is split across the pool. Not swept (the
+/// split rounds measured at `PARALLEL_MIN_PAIRS` use it); a wrong value
+/// costs speed only.
+const ROUND_CHUNK_PAIRS: usize = 1 << 12;
+
+/// Whether a round of `pairs` pairs is split across the pool.
+fn splits(pairs: usize) -> bool {
+    #[cfg(feature = "parallel")]
+    {
+        pairs >= PARALLEL_MIN_PAIRS && rayon::current_num_threads() > 1
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = pairs;
+        false
+    }
+}
 
 /// A pending evaluation claim over the original committed bit polynomial.
 pub(crate) struct MleClaim {
@@ -176,7 +205,7 @@ pub(crate) fn prove(
     });
     super::trace("    sc combine cols", started);
     let started = std::time::Instant::now();
-    let mut rows = w1.to_vec();
+    let mut rows = Cow::Borrowed(w1);
     while combined.len() > 1 {
         let coefficients = round_polynomial(&combined, &rows);
         // In characteristic two, g(0) + g(1) = a1 + a2.
@@ -188,7 +217,7 @@ pub(crate) fn prove(
         target = evaluate_round(coefficients, challenge);
         point.push(challenge);
         fold(&mut combined, challenge);
-        fold(&mut rows, challenge);
+        fold_weights(&mut rows, challenge);
     }
 
     super::trace("    sc row rounds", started);
@@ -206,8 +235,8 @@ pub(crate) fn verify(
     claim: &LinearClaimGf,
     transcript: &mut VerifierState<'_>,
 ) -> Result<MleClaim, VerifyError> {
-    let mut rows = claim.row_weights().to_vec();
-    let mut columns = claim.column_weights().to_vec();
+    let mut rows = Cow::Borrowed(claim.row_weights());
+    let mut columns = Cow::Borrowed(claim.column_weights());
     let rounds = rows.len().ilog2() as usize + columns.len().ilog2() as usize;
     let mut point = Vec::with_capacity(rounds);
     let mut target = claim.target();
@@ -224,9 +253,9 @@ pub(crate) fn verify(
         target = evaluate_round(coefficients, challenge);
         point.push(challenge);
         if rows.len() > 1 {
-            fold(&mut rows, challenge);
+            fold_weights(&mut rows, challenge);
         } else {
-            fold(&mut columns, challenge);
+            fold_weights(&mut columns, challenge);
         }
     }
     let evaluation = transcript
@@ -409,45 +438,50 @@ fn prove_columns(
 /// their way (`a1 = Σ(w0·M0 + w1·M1) + a0 + a2` in characteristic two).
 fn round_polynomial(witness: &[Gf], weights: &[Gf]) -> [Gf; 3] {
     let pairs = witness.len() / 2;
-    let chunks = pairs.div_ceil(PARALLEL_MIN_PAIRS).max(1);
-    let partials: Vec<[Gf; 3]> = cfg_into_iter!(0..chunks)
-        .map(|chunk| {
-            let start = chunk * PARALLEL_MIN_PAIRS;
-            let end = (start + PARALLEL_MIN_PAIRS).min(pairs);
-            let zero = Gf::zero();
-            let mut at_zero = <Gf as WideMulAcc>::wide_zero(&zero);
-            let mut at_one = <Gf as WideMulAcc>::wide_zero(&zero);
-            let mut quadratic = <Gf as WideMulAcc>::wide_zero(&zero);
-            for pair_index in start..end {
-                let index = 2 * pair_index;
-                let (m0, m1) = (witness[index], witness[index + 1]);
-                let (w0, w1) = (weights[index], weights[index + 1]);
-                <Gf as WideMulAcc>::wide_add_assign(
-                    &mut at_zero,
-                    &<Gf as WideMulAcc>::mul_wide(&m0, &w0),
-                );
-                <Gf as WideMulAcc>::wide_add_assign(
-                    &mut at_one,
-                    &<Gf as WideMulAcc>::mul_wide(&m1, &w1),
-                );
-                <Gf as WideMulAcc>::wide_add_assign(
-                    &mut quadratic,
-                    &<Gf as WideMulAcc>::mul_wide(&(m0 + m1), &(w0 + w1)),
-                );
-            }
-            [
-                <Gf as WideMulAcc>::from_wide(at_zero),
-                <Gf as WideMulAcc>::from_wide(at_one),
-                <Gf as WideMulAcc>::from_wide(quadratic),
-            ]
-        })
-        .collect();
-    let [at_zero, at_one, quadratic] = partials
-        .into_iter()
-        .fold([Gf::zero(); 3], |[a, b, c], [x, y, z]| {
-            [a + x, b + y, c + z]
-        });
+    let [at_zero, at_one, quadratic] = if !splits(pairs) {
+        pair_sums(witness, weights)
+    } else {
+        let chunks = pairs.div_ceil(ROUND_CHUNK_PAIRS);
+        let partials: Vec<[Gf; 3]> = cfg_into_iter!(0..chunks)
+            .map(|chunk| {
+                let start = 2 * chunk * ROUND_CHUNK_PAIRS;
+                let end = (start + 2 * ROUND_CHUNK_PAIRS).min(2 * pairs);
+                pair_sums(&witness[start..end], &weights[start..end])
+            })
+            .collect();
+        partials
+            .into_iter()
+            .fold([Gf::zero(); 3], |[a, b, c], [x, y, z]| {
+                [a + x, b + y, c + z]
+            })
+    };
     [at_zero, at_zero + at_one + quadratic, quadratic]
+}
+
+/// `[Σ m0·w0, Σ m1·w1, Σ (m0 + m1)·(w0 + w1)]` over the pairs
+/// `(m0, m1)`, `(w0, w1)` of `witness` and `weights`, each sum reduced
+/// once.
+fn pair_sums(witness: &[Gf], weights: &[Gf]) -> [Gf; 3] {
+    debug_assert_eq!(witness.len(), weights.len());
+    let zero = Gf::zero();
+    let mut at_zero = <Gf as WideMulAcc>::wide_zero(&zero);
+    let mut at_one = <Gf as WideMulAcc>::wide_zero(&zero);
+    let mut quadratic = <Gf as WideMulAcc>::wide_zero(&zero);
+    for (m, w) in witness.chunks_exact(2).zip(weights.chunks_exact(2)) {
+        let (m0, m1) = (m[0], m[1]);
+        let (w0, w1) = (w[0], w[1]);
+        <Gf as WideMulAcc>::wide_add_assign(&mut at_zero, &<Gf as WideMulAcc>::mul_wide(&m0, &w0));
+        <Gf as WideMulAcc>::wide_add_assign(&mut at_one, &<Gf as WideMulAcc>::mul_wide(&m1, &w1));
+        <Gf as WideMulAcc>::wide_add_assign(
+            &mut quadratic,
+            &<Gf as WideMulAcc>::mul_wide(&(m0 + m1), &(w0 + w1)),
+        );
+    }
+    [
+        <Gf as WideMulAcc>::from_wide(at_zero),
+        <Gf as WideMulAcc>::from_wide(at_one),
+        <Gf as WideMulAcc>::from_wide(quadratic),
+    ]
 }
 
 fn evaluate_round([constant, linear, quadratic]: [Gf; 3], challenge: Gf) -> Gf {
@@ -455,16 +489,49 @@ fn evaluate_round([constant, linear, quadratic]: [Gf; 3], challenge: Gf) -> Gf {
 }
 
 /// Fixes the lowest remaining coordinate: `v'[i] = v[2i] + r·(v[2i] + v[2i+1])`.
+/// A round that is not split across the pool folds in place (entry `i` is
+/// written after entries `2i` and `2i + 1` are read), a split one into a
+/// new vector.
 fn fold(values: &mut Vec<Gf>, challenge: Gf) {
     let len = values.len() / 2;
-    let folded: Vec<Gf> = cfg_into_iter!(0..len, PARALLEL_MIN_PAIRS)
-        .map(|index| {
+    if splits(len) {
+        *values = folded(values, challenge);
+        return;
+    }
+    if !<Gf as WideMulAcc>::eqf_fold_in_place(values, &challenge, len) {
+        for index in 0..len {
             let zero = values[2 * index];
             let one = values[2 * index + 1];
-            zero + challenge * (zero + one)
-        })
-        .collect();
-    *values = folded;
+            values[index] = zero + challenge * (zero + one);
+        }
+    }
+    values.truncate(len);
+}
+
+/// [`fold`] into a new vector, leaving `values` as it is.
+fn folded(values: &[Gf], challenge: Gf) -> Vec<Gf> {
+    let fold_pair = |index: usize| {
+        let zero = values[2 * index];
+        let one = values[2 * index + 1];
+        zero + challenge * (zero + one)
+    };
+    let len = values.len() / 2;
+    if splits(len) {
+        return cfg_into_iter!(0..len, ROUND_CHUNK_PAIRS)
+            .map(fold_pair)
+            .collect();
+    }
+    (0..len).map(fold_pair).collect()
+}
+
+/// [`fold`] for weights that start out borrowed from the claim: the first
+/// fold reads the claim's table into a new half-length one, so the table
+/// is never copied whole.
+fn fold_weights(values: &mut Cow<'_, [Gf]>, challenge: Gf) {
+    match *values {
+        Cow::Borrowed(table) => *values = Cow::Owned(folded(table, challenge)),
+        Cow::Owned(ref mut table) => fold(table, challenge),
+    }
 }
 
 #[cfg(test)]
@@ -579,6 +646,62 @@ mod sum_tests {
             assert_eq!(a.finish().narg_string, b.finish().narg_string);
             assert_eq!(reduced_single.point, reduced_sum.point);
             assert_eq!(reduced_single.target, reduced_sum.target);
+        }
+    }
+
+    /// The round sums and the folds equal their definitions, inline and
+    /// split across a pool, on both sides of `PARALLEL_MIN_PAIRS` and on
+    /// pools of one, two and seven threads: `round_polynomial` against the
+    /// sums of reduced products, `fold`, `folded` and both arms of
+    /// `fold_weights` against `v[2i] + r·(v[2i] + v[2i+1])`.
+    #[test]
+    fn rounds_and_folds_match_the_definition_inline_and_split() {
+        fn definition(values: &[Gf], challenge: Gf) -> Vec<Gf> {
+            values
+                .chunks_exact(2)
+                .map(|pair| pair[0] + challenge * (pair[0] + pair[1]))
+                .collect()
+        }
+        fn check(state: &mut u64) {
+            for vars in [1usize, 2, 3, 13, 14, 15, 16] {
+                let len = 1usize << vars;
+                let witness: Vec<Gf> = (0..len).map(|_| random_gf(state)).collect();
+                let weights: Vec<Gf> = (0..len).map(|_| random_gf(state)).collect();
+                let challenge = random_gf(state);
+                let [mut a0, mut a1, mut a2] = [Gf::zero(); 3];
+                for (m, w) in witness.chunks_exact(2).zip(weights.chunks_exact(2)) {
+                    a0 += m[0] * w[0];
+                    a1 += m[1] * w[1];
+                    a2 += (m[0] + m[1]) * (w[0] + w[1]);
+                }
+                assert_eq!(
+                    round_polynomial(&witness, &weights),
+                    [a0, a0 + a1 + a2, a2],
+                    "vars={vars}"
+                );
+                let once = definition(&witness, challenge);
+                let mut in_place = witness.clone();
+                fold(&mut in_place, challenge);
+                assert_eq!(in_place, once, "vars={vars}");
+                assert_eq!(folded(&witness, challenge), once, "vars={vars}");
+                let mut borrowed = Cow::Borrowed(&witness[..]);
+                fold_weights(&mut borrowed, challenge);
+                assert_eq!(&*borrowed, &once[..], "vars={vars}");
+                if vars > 1 {
+                    fold_weights(&mut borrowed, challenge);
+                    assert_eq!(&*borrowed, &definition(&once, challenge)[..], "vars={vars}");
+                }
+            }
+        }
+        let mut state = 0x6a09_e667_f3bc_c908u64;
+        check(&mut state);
+        #[cfg(feature = "parallel")]
+        for threads in [1usize, 2, 7] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("test pool");
+            pool.install(|| check(&mut state));
         }
     }
 }
