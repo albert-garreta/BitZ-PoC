@@ -561,6 +561,81 @@ fn hash_pairs_level(read: &[Hash], write: &mut [Hash], kind: HashKind) {
     }
 }
 
+/// Least leaf bytes in a task of [`hash_subtrees`]: about a thousand
+/// compressions, some 15 µs, so that a small tree is not spread over more
+/// threads than it can keep busy. Measured on an Apple M5 Pro (6
+/// performance and 12 slower cores), commit at `n = 20..22` on 18 threads:
+/// 32 and 128 KiB took the same time as 64 KiB, within the noise. A wrong
+/// value costs speed only.
+const SUBTREE_MIN_BYTES: usize = 64 << 10;
+
+/// Tasks of [`hash_subtrees`] wanted per pool thread, so that the slower
+/// cores and the threads that start late even out.
+///
+/// Both measured on an Apple M5 Pro (6 performance and 12 slower cores) at
+/// n = 24 and 28 on 6 and 18 threads: halving or doubling either moved the
+/// Merkle times by less than the run-to-run noise. A wrong value costs
+/// speed only.
+const SUBTREE_TASKS_PER_THREAD: usize = 4;
+
+/// The most leaves of a tree that [`hash_subtrees`] hashes in one task, on
+/// the calling thread, as the level-by-level build did with a tree of one
+/// leaf group. Measured on an Apple M5 Pro (6 performance and 12 slower
+/// cores): spreading the 1024-leaf commit tree of n = 20 over the pool made
+/// the commit 0.025 ms slower on 18 threads and 0.01 ms slower on one (and
+/// 0.03 ms faster on six). A wrong value costs speed only.
+const SUBTREE_SERIAL_LEAVES: usize = BLAKE3_GROUP;
+
+/// Leaves per task of [`hash_subtrees`]: the whole tree up to
+/// [`SUBTREE_SERIAL_LEAVES`]; above, [`BLAKE3_GROUP`], halved while the tree
+/// gives fewer than [`SUBTREE_TASKS_PER_THREAD`] tasks per pool thread and a
+/// task keeps at least [`SUBTREE_MIN_BYTES`] of leaves.
+fn subtree_leaves(num_leaves: usize, leaf_size: usize) -> usize {
+    if num_leaves <= SUBTREE_SERIAL_LEAVES {
+        return num_leaves;
+    }
+    let wanted = SUBTREE_TASKS_PER_THREAD * rayon::current_num_threads();
+    let mut group = BLAKE3_GROUP.min(num_leaves);
+    while num_leaves / group < wanted && group / 2 * leaf_size >= SUBTREE_MIN_BYTES {
+        group /= 2;
+    }
+    group
+}
+
+/// Hash the leaves and the lower levels of the tree in one parallel pass:
+/// each task hashes `group` consecutive leaves and then the parents above
+/// them, level by level up to their subtree's root, while the children are
+/// still in cache, so the levels below the subtree roots need no parallel
+/// pass of their own. Each node is the same hash of the same children as in
+/// the level-by-level build, written to the same place.
+fn hash_subtrees(data: &[u8], leaf_size: usize, group: usize, tree: &mut [Hash], kind: HashKind) {
+    let num_leaves = data.len() / leaf_size;
+    let depth = group.trailing_zeros() as usize;
+    // Each task's part of the levels it hashes: level `l` (the leaves are
+    // level 0) is cut into parts of `group >> l` nodes, in task order.
+    let mut tasks: Vec<Vec<&mut [Hash]>> = (0..num_leaves / group)
+        .map(|_| Vec::with_capacity(depth + 1))
+        .collect();
+    let mut rest = tree;
+    for l in 0..=depth {
+        let (level, above) = rest.split_at_mut(num_leaves >> l);
+        for (parts, part) in tasks.iter_mut().zip(level.chunks_mut(group >> l)) {
+            parts.push(part);
+        }
+        rest = above;
+    }
+    tasks
+        .into_par_iter()
+        .zip(data.par_chunks(group * leaf_size))
+        .for_each(|(mut parts, leaves)| {
+            hash_leaves(leaves, leaf_size, &mut *parts[0], kind);
+            for l in 1..parts.len() {
+                let (below, above) = parts.split_at_mut(l);
+                hash_pairs_level(&*below[l - 1], &mut *above[0], kind);
+            }
+        });
+}
+
 /// Compute the Merkle root of `data` split into `num_leaves` equal-sized leaves.
 ///
 /// Multi-threaded via rayon. `num_leaves` must be a power of two and divide
@@ -626,11 +701,22 @@ fn merkle_tree_impl(data: &[u8], num_leaves: usize, kind: HashKind) -> Vec<Hash>
     let mut tree: Vec<Hash> = crate::alloc_uninit_vec(total_nodes);
 
     // 1. Leaves — fully parallel, SIMD-batched across leaves where possible.
-    hash_leaves(data, leaf_size, &mut tree[..num_leaves], kind);
-
-    // 2. Internal levels — parallel within a level, sequential across levels.
+    //    Batched BLAKE3 leaves also take the levels above them, up to the
+    //    roots of `group`-leaf subtrees, in the same tasks.
     let mut read_start = 0usize;
     let mut read_len = num_leaves;
+    if kind == HashKind::Blake3 && blake3_leaf_size_is_batchable(leaf_size) {
+        let group = subtree_leaves(num_leaves, leaf_size);
+        hash_subtrees(data, leaf_size, group, &mut tree, kind);
+        while read_len > num_leaves / group {
+            read_start += read_len;
+            read_len >>= 1;
+        }
+    } else {
+        hash_leaves(data, leaf_size, &mut tree[..num_leaves], kind);
+    }
+
+    // 2. Internal levels — parallel within a level, sequential across levels.
     while read_len > 1 {
         let next_len = read_len >> 1;
         // Split the buffer at the end of the current level so we get two
@@ -1089,6 +1175,34 @@ mod tests {
         }
         for count in [1usize, 7, 8, 9, 16] {
             check!(1024, &data, count);
+        }
+    }
+
+    /// `hash_subtrees` writes the leaves and every level up to the subtree
+    /// roots exactly as the sequential build does, for every group size
+    /// from single leaves to the whole tree, at several leaf sizes; and so
+    /// does `merkle_tree`, in one task or (the last tree) several.
+    #[test]
+    fn blake3_subtrees_match_sequential() {
+        for (leaf_size, n_leaves) in [(64, 256), (128, 512), (256, 64), (1024, 32), (256, 2048)] {
+            let data: Vec<u8> = (0..leaf_size * n_leaves)
+                .map(|i: usize| (i.wrapping_mul(0x9E3779B9) >> 7) as u8)
+                .collect();
+            let want = merkle_tree_sequential(&data, n_leaves, HashKind::Blake3);
+            let mut group = 1;
+            while group <= n_leaves {
+                let mut tree = vec![[0u8; 32]; 2 * n_leaves - 1];
+                hash_subtrees(&data, leaf_size, group, &mut tree, HashKind::Blake3);
+                let written: usize = (0..=group.trailing_zeros()).map(|l| n_leaves >> l).sum();
+                assert_eq!(
+                    tree[..written],
+                    want[..written],
+                    "leaf_size={leaf_size} n_leaves={n_leaves} group={group}"
+                );
+                group *= 2;
+            }
+            let tree = merkle_tree(&data, n_leaves, HashKind::Blake3);
+            assert_eq!(tree, want, "leaf_size={leaf_size} n_leaves={n_leaves}");
         }
     }
 
