@@ -356,13 +356,23 @@ fn verify_layer(vs: &mut VerifierState<'_>, mut claim: Gf, point: Point) -> Opti
     let mut prefix = one;
     let mut next_point: Point = VecDeque::new();
 
-    for z in point {
+    // Every round divides by its coordinate, and the whole point is known
+    // before the first round: one inversion for the layer instead of one per
+    // round. A zero coordinate stands as one here; its round takes the other
+    // branch and does not read its inverse.
+    let divisors: Vec<Gf> = point
+        .iter()
+        .map(|&z| if z == Gf::zero() { one } else { z })
+        .collect();
+    let inverses = batch_inverse(&divisors);
+
+    for (z, z_inverse) in point.into_iter().zip(inverses) {
         let [sum_endpoint, suminf]: [Gf; 2] = vs.prover_message().ok()?;
         let (sum0, sum1) = if z == Gf::zero() {
             (claim, sum_endpoint)
         } else {
             let eqjsum0 = (one - z) * sum_endpoint;
-            (sum_endpoint, (claim - eqjsum0) / z)
+            (sum_endpoint, (claim - eqjsum0) * z_inverse)
         };
         let r: Gf = vs.native_scalar(super::grinding::Stage::GkrRound).ok()?;
         next_point.push_back(r);
