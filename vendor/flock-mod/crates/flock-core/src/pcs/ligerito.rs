@@ -1823,21 +1823,6 @@ pub(crate) fn induce_sumcheck_enforced_sum(
     sum
 }
 
-/// **Succinct** evaluator for the induced basis poly's MLE at residual points.
-/// Replaces `induce_sumcheck_poly` + `partial_eval_lsb` in the verifier:
-/// instead of materializing the dense `2^log_msg_cols` basis_poly, evaluates
-/// its MLE directly using the closed-form identity:
-///   `MLE(basis_poly)(p) = Σ_i α^i · Π_k (1 + p[k] · (1 + Ŵ_k(q_i)))`
-/// where each `q_i` is the field embedding of `queries[i]`.
-///
-/// `ris_for_basis` is the fixed prefix of the residual point (the ris range
-/// that would have been passed to `partial_eval_lsb(basis_poly, ris_for_basis)`).
-/// Length must be `log_msg_cols - yr_log_n`. The function returns evaluations
-/// at `2^yr_log_n` points: `ris_for_basis ++ y_bits` for `y ∈ [0, 2^yr_log_n)`.
-///
-/// Cost: O(num_queries × yr_log_n × 2^yr_log_n + num_queries × log_msg_cols),
-/// vs the dense path's O(num_queries × log_msg_cols × 2^log_msg_cols). At m=30
-/// L0 with 221 queries, log_msg_cols=17, yr_log_n=4: ~18k ops vs ~500M ops.
 /// `⌈log₂ n⌉`. Number of bits needed to index `n` items. Used to size the
 /// per-level `alpha` slice for the eq-tensor basis-induction combination.
 #[inline]
@@ -1849,6 +1834,22 @@ pub(crate) fn ceil_log2(n: usize) -> usize {
     }
 }
 
+/// **Succinct** evaluator for the induced basis poly's MLE at residual points.
+/// Replaces `induce_sumcheck_poly` + `partial_eval_lsb` in the verifier:
+/// instead of materializing the dense `2^log_msg_cols` basis_poly, evaluates
+/// its MLE directly using the closed-form identity:
+///   `MLE(basis_poly)(p) = Σ_i eq(α, bin(i)) · Π_k (1 + p[k] · (1 + Ŵ_k(q_i)))`
+/// where each `q_i` is the field embedding of `queries[i]` and `bin(i)` the
+/// bits of `i`, least significant first.
+///
+/// `ris_for_basis` is the fixed prefix of the residual point (the ris range
+/// that would have been passed to `partial_eval_lsb(basis_poly, ris_for_basis)`).
+/// Length must be `log_msg_cols - yr_log_n`. The function returns evaluations
+/// at `2^yr_log_n` points: `ris_for_basis ++ y_bits` for `y ∈ [0, 2^yr_log_n)`.
+///
+/// Cost: O(num_queries × 2^yr_log_n + num_queries × log_msg_cols),
+/// vs the dense path's O(num_queries × log_msg_cols × 2^log_msg_cols). At m=30
+/// L0 with 221 queries, log_msg_cols=17, yr_log_n=4: ~20k ops vs ~500M ops.
 pub(crate) fn induce_sumcheck_evaluate_at_residual(
     log_msg_cols: usize,
     sks_vks: &[Gf128],
@@ -1876,16 +1877,26 @@ pub(crate) fn induce_sumcheck_evaluate_at_residual(
         table.into_iter().take(n_queries).collect()
     };
 
-    let inv_sks_vks: Vec<Gf128> = sks_vks
-        .iter()
-        .map(|&v| {
-            if v.is_zero() {
-                Gf128::ZERO
-            } else {
-                v.inverse_or_zero()
-            }
-        })
-        .collect();
+    // `1/s_k(v_k)` for every k from one inversion: the running products of
+    // the non-zero values, then back down from the inverse of them all. A
+    // zero keeps zero, as `inverse_or_zero` gives it.
+    let mut inv_sks_vks: Vec<Gf128> = Vec::with_capacity(sks_vks.len());
+    let mut running = Gf128::ONE;
+    for &v in sks_vks {
+        inv_sks_vks.push(running);
+        if !v.is_zero() {
+            running *= v;
+        }
+    }
+    let mut running_inv = running.inverse_or_zero();
+    for (slot, &v) in inv_sks_vks.iter_mut().zip(sks_vks.iter()).rev() {
+        if v.is_zero() {
+            *slot = Gf128::ZERO;
+        } else {
+            *slot *= running_inv;
+            running_inv *= v;
+        }
+    }
 
     let prefix_len = ris_for_basis.len();
 
@@ -1935,28 +1946,51 @@ pub(crate) fn induce_sumcheck_evaluate_at_residual(
         queries.iter().map(compute_query).collect()
     };
 
-    // For each residual position y, accumulate the suffix product per query.
-    let compute_y = |y: usize| -> Gf128 {
-        let mut sum = Gf128::ZERO;
-        for i in 0..n_queries {
-            let pq = &per_query[i];
-            let mut suffix_prod = Gf128::ONE;
-            for j in 0..yr_log_n {
-                let p_j = if (y >> j) & 1 == 1 {
-                    Gf128::ONE
-                } else {
-                    Gf128::ZERO
-                };
-                suffix_prod *= Gf128::ONE + p_j * (Gf128::ONE + pq.suffix_w[j]);
+    // One query's residual values. At position `y` the factor of suffix
+    // coordinate `j` is `1` where bit `j` of `y` is clear and `Ŵ_j(q)` where
+    // it is set (`1 + p·(1 + w)` in characteristic 2), so the `2^yr_log_n`
+    // values are the query's weight times the subset products of its suffix
+    // values: built by doubling, one multiply per value, and added to `out`.
+    let add_query = |out: &mut [Gf128], buf: &mut [Gf128], i: usize| {
+        let pq = &per_query[i];
+        buf[0] = alpha_pows[i] * pq.prefix_prod;
+        for (j, &w) in pq.suffix_w.iter().enumerate() {
+            let (done, next) = buf[..2 << j].split_at_mut(1 << j);
+            for (n, &d) in next.iter_mut().zip(done.iter()) {
+                *n = d * w;
             }
-            sum += alpha_pows[i] * pq.prefix_prod * suffix_prod;
         }
-        sum
+        for (o, &b) in out.iter_mut().zip(buf.iter()) {
+            *o += b;
+        }
     };
-    if yr_len > PAR_FLOOR {
-        (0..yr_len).into_par_iter().map(compute_y).collect()
+    if n_queries > PAR_FLOOR {
+        (0..n_queries)
+            .into_par_iter()
+            .fold(
+                || (vec![Gf128::ZERO; yr_len], vec![Gf128::ZERO; yr_len]),
+                |(mut out, mut buf), i| {
+                    add_query(&mut out, &mut buf, i);
+                    (out, buf)
+                },
+            )
+            .map(|(out, _)| out)
+            .reduce(
+                || vec![Gf128::ZERO; yr_len],
+                |mut a, b| {
+                    for (x, y) in a.iter_mut().zip(b) {
+                        *x += y;
+                    }
+                    a
+                },
+            )
     } else {
-        (0..yr_len).map(compute_y).collect()
+        let mut out = vec![Gf128::ZERO; yr_len];
+        let mut buf = vec![Gf128::ZERO; yr_len];
+        for i in 0..n_queries {
+            add_query(&mut out, &mut buf, i);
+        }
+        out
     }
 }
 
@@ -7537,6 +7571,45 @@ mod tests {
             .enumerate()
         {
             assert_eq!(s, d, "residual mismatch at y={i}");
+        }
+    }
+
+    /// The same comparison for every split of the point into a folded prefix
+    /// and a residual suffix (the two ends included), with one query and with
+    /// more queries than the serial path takes.
+    #[test]
+    fn induce_sumcheck_evaluate_at_residual_matches_dense_at_every_split() {
+        use crate::challenger::Challenger;
+        let log_msg_cols = 6;
+        let mut rng = crate::challenger::RandomChallenger::new(0x5EED_2026);
+        let sks_vks = eval_sk_at_vks(log_msg_cols);
+        for num_queries in [1usize, 5, 1100] {
+            let queries: Vec<usize> = (0..num_queries).map(|i| (i * 7 + 3) % (1 << 8)).collect();
+            let opened_rows: Vec<Vec<Gf128>> =
+                (0..num_queries).map(|_| vec![rng.sample_f128()]).collect();
+            let alpha: Vec<Gf128> = (0..ceil_log2(num_queries))
+                .map(|_| rng.sample_f128())
+                .collect();
+            let (basis_dense, _) =
+                induce_sumcheck_poly(log_msg_cols, &sks_vks, &opened_rows, &[], &queries, &alpha);
+            for yr_log_n in 0..=log_msg_cols {
+                let ris_for_basis: Vec<Gf128> = (0..log_msg_cols - yr_log_n)
+                    .map(|_| rng.sample_f128())
+                    .collect();
+                let dense_residual = partial_eval_lsb(&basis_dense, &ris_for_basis);
+                let succinct_residual = induce_sumcheck_evaluate_at_residual(
+                    log_msg_cols,
+                    &sks_vks,
+                    &queries,
+                    &alpha,
+                    &ris_for_basis,
+                    yr_log_n,
+                );
+                assert_eq!(
+                    succinct_residual, dense_residual,
+                    "queries {num_queries}, yr_log_n {yr_log_n}"
+                );
+            }
         }
     }
 
