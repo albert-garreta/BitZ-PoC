@@ -226,8 +226,9 @@ pub(crate) fn commit_rs_flock_from_rows(
             merkle_hash,
         );
     }
+    let commit_wide = bits >= wide_from::COMMIT_BITS && bits < wide_from::COMMIT_NARROW_BITS;
     crate::utils::parallel::in_pool(|| {
-        wide_if(bits >= wide_from::COMMIT_BITS, || {
+        wide_if(commit_wide, || {
             commit_rs_flock_from_rows_in_pool(
                 p,
                 rows,

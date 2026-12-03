@@ -393,8 +393,9 @@ pub fn wide_if<R: Send>(large: bool, task: impl FnOnce() -> R + Send) -> R {
 /// them the six-or-so performance cores are faster than all the cores,
 /// because the block's parallel regions are too short for the slower cores
 /// to help before the fast ones are done. Measured on an Apple M5 Pro (6
-/// performance and 12 slower cores, 18 threads) at `n = 20..28`, each block
-/// narrow against wide; a wrong value costs speed only.
+/// performance and 12 slower cores, 18 threads unless said otherwise) at
+/// `n = 20..30`, each block narrow against wide; a wrong value costs speed
+/// only.
 pub mod wide_from {
     /// A table-driven forest level (levels 0 to 3), by the committed bits
     /// `2^{t+s}`: each of them reads every bit.
@@ -412,6 +413,17 @@ pub mod wide_from {
     pub const COMBINE_BITS: usize = 27;
     /// The commitment (encoding and Merkle tree), by the committed bits.
     pub const COMMIT_BITS: usize = 25;
+    /// The committed bits from which the commitment runs narrow again:
+    /// flock's Merkle tree and transform still hop to all cores by their
+    /// own size gates, and the rest of the commitment is faster on the
+    /// performance cores (on all cores, the copy into the packed message
+    /// alone took 0.5 ms longer at `n = 28` than on one thread). Narrow,
+    /// the commitment took 10.6 to 10.8 ms at `n = 28` against 12.2 to 12.3
+    /// wide on 18 threads (11.9 against 13.5 on 8, 11.2 against 12.3 on
+    /// 12), 22.0 against 23.6 at `n = 29` and 33.6 against 38.5 at
+    /// `n = 30`; at `n = 27` it took 3.97 ms against 2.93 wide on 18
+    /// threads, 4.43 against 3.94 on 8.
+    pub const COMMIT_NARROW_BITS: usize = 28;
     /// The least committed bits at which the commitment enters a pool at
     /// all: below, flock's own size gates keep the encoding and the tree on
     /// one thread, and the move would only add its hand-off (14 µs on the
