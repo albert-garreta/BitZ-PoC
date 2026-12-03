@@ -13,7 +13,7 @@
 //! node sums, and folding with two challenges at once is the composition
 //! of the two folds. Only the first eligible pass of a layer takes two
 //! rounds, only over a table larger than the caches and only in a pool of
-//! three threads or more ([`opens`]).
+//! four threads or more ([`opens`]).
 //!
 //! Both passes read two or four input blocks per output block, a power of
 //! two apart and so competing for the same cache sets. A task therefore
@@ -59,17 +59,21 @@ const MIN_HALF_LOG: usize = 20;
 /// value costs speed only.
 const WINDOWS: usize = 1;
 
-/// Windows open only in pools of at least `MIN_THREADS` threads. On one
-/// and two threads a pass is bound more by its arithmetic than by memory
+/// Windows open only in pools of at least `MIN_THREADS` threads. On one to
+/// three threads a pass is bound more by its arithmetic than by memory
 /// traffic, and next to the fused round (three-limb sums, the left half
 /// weighed from the layer's first round) a window's node sums cost more
 /// than the sweep it saves: with windows, prove took 1.1 to 3.3 % longer at
-/// `n = 26..30` on one and two threads. At four and six threads it depends
-/// on the size (3 and 6 % less at `n = 26`, 1.3 to 2.1 % more at
-/// `n = 27, 28`); at 12 and 18 threads the windows take 1.4 to 4.1 % off
-/// the prove. Measured on an Apple M5 Pro (6 performance and 12 slower
-/// cores). A wrong value costs speed only.
-const MIN_THREADS: usize = 3;
+/// `n = 26..30` on one and two threads, and on three 1.8 to 3.3 % longer at
+/// `n = 27, 28` and 4.5 and 6.9 % at `n = 29, 30` (alike at `n = 25, 26`).
+/// At four to six threads it depends on the size (2.7 to 5.9 % less at
+/// `n = 26`; on four threads up to 1.7 % more at `n = 27..29`, on six from
+/// `n = 29`), and the loss follows `n` rather than the size of the pass:
+/// at `n = 28` on four threads passes of `2^20` and `2^21` entries lose
+/// too. At 12 and 18 threads the windows take 1.4 to 4.1 % off the prove.
+/// Measured on an Apple M5 Pro (6 performance and 12 slower cores). A
+/// wrong value costs speed only.
+const MIN_THREADS: usize = 4;
 
 /// A test's choice of the passes that take two rounds, whatever the size
 /// and the thread count: none, the first eligible one of a layer, or every
