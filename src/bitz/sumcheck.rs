@@ -12,7 +12,7 @@ use super::params::{LinearClaimGf, SumClaimGf};
 use super::pcs::{ProveError, VerifyError};
 use super::transcript::{ProverState, VerifierState};
 use crate::cfg_into_iter;
-use crate::ligerito::{xi_combined_rows, xi_combined_rows_packed};
+use crate::ligerito::{byte_table_sum, xi_combined_rows, xi_combined_rows_packed};
 use crate::utils::parallel::{wide_from, wide_if};
 
 use crate::pcs::IntegerMatrixLayout;
@@ -35,8 +35,8 @@ pub(crate) struct MleClaim {
 /// factors over the coordinates, `eq(b, point) = eq(b mod 64, point[..6]) ·
 /// eq(b div 64, point[6..])`, so a column's sum is `Σ_w eq_hi[w] · Σ_{j set
 /// in word w} eq_lo[j]`: the inner sums come out of one 32 KB byte table
-/// over `eq_lo` (eight lookups per word), the outer one is a multiply per
-/// word. Exact: the same field products regrouped.
+/// over `eq_lo` (eight lookups per word, [`byte_table_sum`]), the outer one
+/// is a multiply per word. Exact: the same field products regrouped.
 fn fold_rows_point(rows: &[Vec<u64>], point: &[Gf]) -> Vec<Gf> {
     const LOW: usize = 6;
     if point.len() < LOW {
@@ -53,23 +53,23 @@ fn fold_rows_point(rows: &[Vec<u64>], point: &[Gf]) -> Vec<Gf> {
     } else {
         build_eq_x_r_vec(&point[LOW..], &()).expect("high coordinates")
     };
-    // table[pos][byte] = Σ_{bits b of byte} eq_lo[8·pos + b].
-    let mut table = vec![[Gf::zero(); 256]; 8];
-    for (pos, tb) in table.iter_mut().enumerate() {
+    // table[256·pos + byte] = Σ_{bits b of byte} eq_lo[8·pos + b], one
+    // fixed-length table so that the eight lookups of a word carry no
+    // bounds checks.
+    let mut table = vec![Gf::zero(); 8 << 8];
+    for (pos, tb) in table.chunks_exact_mut(256).enumerate() {
         for byte in 1..256usize {
             tb[byte] = tb[byte & (byte - 1)] + eq_lo[(pos << 3) | byte.trailing_zeros() as usize];
         }
     }
+    let table: &[Gf; 8 << 8] = table.as_slice().try_into().expect("eight byte tables");
     cfg_into_iter!(rows, 16)
         .map(|row| {
             debug_assert_eq!(row.len(), eq_hi.len());
             let zero = Gf::zero();
             let mut acc = <Gf as WideMulAcc>::wide_zero(&zero);
-            for (word, &weight) in row.iter().zip(&eq_hi) {
-                let mut inner = zero;
-                for (pos, tb) in table.iter().enumerate() {
-                    inner += tb[((word >> (8 * pos)) & 0xFF) as usize];
-                }
+            for (&word, &weight) in row.iter().zip(&eq_hi) {
+                let inner = byte_table_sum(table, word);
                 <Gf as WideMulAcc>::wide_add_assign(
                     &mut acc,
                     &<Gf as WideMulAcc>::mul_wide(&weight, &inner),
