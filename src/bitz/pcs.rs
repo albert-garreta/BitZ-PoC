@@ -30,10 +30,12 @@ use super::params::{LinearClaimGf, SumClaimGf, Root, Shape};
 use super::sumcheck;
 use super::grinding::{Geometry, Policy, Schedule, Stage};
 use super::transcript::{ProverState, PublicTranscript, VerifierState};
+use crate::ligerito::xi_combined_rows_packed;
 use crate::ligerito_flock::{
     FlockCommitHint, add_ood_basis, commit_rs_ligerito_rows, ood_residual_evals,
 };
-use field::Gf128 as Gf;
+use crate::pcs::IntegerMatrixLayout;
+use field::{Gf128 as Gf, Gf128Product};
 
 const MLE_STATEMENT_LABEL: &[u8] = b"bitz/pcs/mle-opening/v1";
 const INNER_PRODUCT_STATEMENT_LABEL: &[u8] = b"bitz/pcs/bit-inner-product/v2";
@@ -439,7 +441,8 @@ impl Pcs {
     /// Their `prove_mle`: the 128 ring-switch claims, seven batching
     /// challenges, the dense packed basis, then Ligerito. The suffix eq
     /// table that the claims and the basis are folded against stays split
-    /// in two factors ([`SuffixEq`]).
+    /// in two factors ([`SuffixEq`]), and the claims are read off the
+    /// hint's packed columns when it has them ([`claims_from_columns`]).
     fn prove_mle(
         &self,
         hint: &FlockCommitHint,
@@ -452,17 +455,39 @@ impl Pcs {
         let packed = hint.packed_message();
         let ring_wide = self.params.m >= wide_from::RING_SWITCH_BITS;
         let prefix_tensor = build_eq(&ring_switch.point[..LOG_PACKING]);
-        let suffix = SuffixEq::new(&ring_switch.point[LOG_PACKING..]);
-        if suffix.len() != packed.len() {
+        let suffix_point = &ring_switch.point[LOG_PACKING..];
+        if Some(packed.len()) != 1usize.checked_shl(suffix_point.len() as u32) {
             return Err(ProveError::PackedWitnessLengthMismatch);
         }
-        let SuffixEq { lo, hi } = &suffix;
-        let claims = wide_if(ring_wide, || {
-            fold_1b_rows_split(packed, lo, hi, &PaddingSpec::dense(self.params.m))
+        // The claims `s_v[u] = Σ_j eq(j, suffix)·bit_u(P[j])`: from the
+        // hint's packed columns when it has built them (an opening of the
+        // committed grid has, for its sumcheck) and the grid has columns
+        // enough, from flock's fold of the packed message otherwise.
+        let layout = hint.row_layout();
+        let columns = hint.packed_cols_if_built().filter(|_| {
+            layout.col_vars >= CLAIMS_FROM_COLUMNS_MIN_COL_VARS
+                && layout.row_vars >= LOG_PACKING
+                && layout.row_vars + layout.col_vars == self.params.m
         });
-        let claims: [Gf; CLAIM_COUNT] = claims
-            .try_into()
-            .map_err(|_: Vec<Gf>| ProveError::Internal)?;
+        let (suffix, claims): (SuffixEq, [Gf; CLAIM_COUNT]) = match columns {
+            Some(columns) => {
+                let (eq_rows, eq_cols) =
+                    build_eq_split(suffix_point, layout.row_vars - LOG_PACKING);
+                let claims = claims_from_columns(layout, columns, &eq_rows, &eq_cols, ring_wide);
+                (SuffixEq { lo: eq_rows, hi: eq_cols }, claims)
+            }
+            None => {
+                let suffix = SuffixEq::new(suffix_point);
+                let SuffixEq { lo, hi } = &suffix;
+                let claims = wide_if(ring_wide, || {
+                    fold_1b_rows_split(packed, lo, hi, &PaddingSpec::dense(self.params.m))
+                });
+                let claims = claims
+                    .try_into()
+                    .map_err(|_: Vec<Gf>| ProveError::Internal)?;
+                (suffix, claims)
+            }
+        };
         if claim_check(&prefix_tensor, &claims) != target {
             return Err(ProveError::InvalidClaim);
         }
@@ -476,6 +501,7 @@ impl Pcs {
         // reduce_dense
         let batching_weights = build_eq(&batching_point);
         let mut packed_target = batch_claims(&claims, &batching_weights);
+        let SuffixEq { lo, hi } = &suffix;
         let mut packed_basis = wide_if(ring_wide, || {
             fold_b128_elems_split(lo, hi, &batching_weights)
         });
@@ -946,21 +972,23 @@ const SPLIT_MIN_VARS: usize = 4;
 /// `j·|lo| + i` of the table is `lo[i]·hi[j]`.
 ///
 /// The factors (flock's `build_eq_split` at `split_n_lo`, `2^10` and `2^11`
-/// entries for `2^28` committed bits) replace a `2^{m−7}`-entry table: no
-/// `2^{m−6}` multiplications to build it and no pass over it per consumer.
-/// The claims come from flock's split fold, which sums a block against `lo`
-/// and scales the block's 128 sums by its `hi` entry; the basis from its
-/// split fold, which forms each table entry with one multiplication and
-/// writes into a buffer of flock's scratch pool, where Ligerito returns it
-/// after its first fold. Both give the field elements of the folds against
-/// the full table: the table entry is that product, exactly, and the sums
-/// are the same sums regrouped.
+/// entries for `2^28` committed bits, or at the committed grid's row/column
+/// boundary when the claims come from its columns) replace a
+/// `2^{m−7}`-entry table: no `2^{m−6}` multiplications to build it and no
+/// pass over it per consumer. The claims come from flock's split fold,
+/// which sums a block against `lo` and scales the block's 128 sums by its
+/// `hi` entry; the basis from its split fold, which forms each table entry
+/// with one multiplication and writes into a buffer of flock's scratch
+/// pool, where Ligerito returns it after its first fold. Both give the
+/// field elements of the folds against the full table: the table entry is
+/// that product, exactly, and the sums are the same sums regrouped.
 struct SuffixEq {
     lo: Vec<Gf>,
     hi: Vec<Gf>,
 }
 
 impl SuffixEq {
+    /// The table split for flock's folds.
     fn new(suffix_point: &[Gf]) -> Self {
         assert!(
             suffix_point.len() >= SPLIT_MIN_VARS,
@@ -977,6 +1005,80 @@ impl SuffixEq {
         self.lo.len() * self.hi.len()
     }
 }
+
+/// The fewest column variables of the committed grid from which the
+/// ring-switch claims are read off its packed columns
+/// ([`claims_from_columns`]) rather than folded out of the packed message.
+/// On a grid of `2^t` rows by `2^s` columns the column pass writes a
+/// combination of `2^t` elements, `2^(7 - s)` times the packed message the
+/// fold reads, so the route gains with the columns. Measured on an Apple
+/// M5 Pro (6 performance + 12 slower cores), the claims alone on grids of
+/// 2^24 and 2^26 bits at 1, 6 and 18 threads and of 2^28 bits on all
+/// cores: from 2^8 columns the column route was the faster everywhere
+/// (2^24 bits: 0.51 against 0.99 ms at one thread, 0.15 against 0.20 at
+/// six; 2^28 bits: 1.19 against 1.41); at 2^7 columns it lost on all cores
+/// at 2^28 bits (1.48 against 1.39), at 2^6 with more than one thread, at
+/// 2^5 everywhere. The reference shape has 2^8 columns or more from n = 18.
+/// A wrong value costs speed only.
+const CLAIMS_FROM_COLUMNS_MIN_COL_VARS: usize = 8;
+
+/// The 128 ring-switch claims `s_v[u] = Σ_j eq(j, suffix)·bit_u(P[j])` from
+/// the committed grid's packed columns, `2^t` rows by `2^s` columns.
+///
+/// Element `c·2^{t−7} + i` of the packed message `P` holds rows
+/// `128i..128i+127` of column `c`, and the suffix point is the row
+/// coordinates above the seventh followed by the column coordinates, so
+/// with `eq_rows`, `eq_cols` the eq tables of those two parts the weight of
+/// that element is `eq_rows[i]·eq_cols[c]` and
+///
+/// `s_v[u] = Σ_i eq_rows[i]·C[128i + u]`, `C[b] = Σ_c eq_cols[c]·bit(c, b)`.
+///
+/// `C` is the sumcheck's column combination at the column point: one pass
+/// of byte-table lookups over the packed columns, eight per 64 bits, where
+/// flock's fold of the packed message takes 32 per 128 bits and a bit
+/// transpose. The outer sums are `2^t` multiplications, unreduced partial
+/// sums per task of [`CLAIM_ROWS_PER_TASK`] weights, added up and reduced
+/// once per claim. Each claim is the same sum of the same products as the
+/// fold's, regrouped, so the same field element.
+fn claims_from_columns(
+    layout: &IntegerMatrixLayout,
+    columns: &[Vec<u64>],
+    eq_rows: &[Gf],
+    eq_cols: &[Gf],
+    wide: bool,
+) -> [Gf; CLAIM_COUNT] {
+    #[cfg(feature = "parallel")]
+    use rayon::prelude::*;
+    wide_if(wide, || {
+        let combined = xi_combined_rows_packed(layout, columns, eq_cols);
+        debug_assert_eq!(combined.len(), eq_rows.len() * CLAIM_COUNT);
+        let partials: Vec<[Gf128Product; CLAIM_COUNT]> =
+            crate::cfg_chunks!(combined, CLAIM_COUNT * CLAIM_ROWS_PER_TASK)
+                .zip(crate::cfg_chunks!(eq_rows, CLAIM_ROWS_PER_TASK))
+                .map(|(blocks, weights)| {
+                    let mut sums = [Gf128Product::zero(); CLAIM_COUNT];
+                    for (block, &weight) in blocks.chunks_exact(CLAIM_COUNT).zip(weights) {
+                        for (sum, &value) in sums.iter_mut().zip(block) {
+                            *sum ^= weight.mul_unreduced(value);
+                        }
+                    }
+                    sums
+                })
+                .collect();
+        let mut sums = [Gf128Product::zero(); CLAIM_COUNT];
+        for partial in &partials {
+            for (sum, &value) in sums.iter_mut().zip(partial) {
+                *sum ^= value;
+            }
+        }
+        sums.map(Gf128Product::reduce)
+    })
+}
+
+/// Weights per task of the outer sums of [`claims_from_columns`]: 2^14
+/// multiplications, a few microseconds, and a 4 KB partial per task. Not
+/// swept; a wrong value costs speed only.
+const CLAIM_ROWS_PER_TASK: usize = 128;
 
 /// A validated MLE point for ring switching.
 struct RingSwitch<'a> {
@@ -1359,6 +1461,7 @@ fn leading_zero_bits(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ligerito::pack_columns_from_rows;
     use flock_core::pcs::ring_switch::{fold_1b_rows_naive, fold_b128_elems};
 
     /// SplitMix64: the tests' source of bits and field elements.
@@ -1418,5 +1521,32 @@ mod tests {
     #[should_panic(expected = "split eq table needs at least")]
     fn suffix_eq_refuses_a_short_suffix() {
         SuffixEq::new(&[Gf::zero(); SPLIT_MIN_VARS - 1]);
+    }
+
+    /// The claims read off the packed columns are flock's fold of the
+    /// packed message against the full suffix table, on random bits and a
+    /// random point, for grids on both sides of every chunk size involved.
+    #[test]
+    fn column_claims_match_the_fold_of_the_packed_message() {
+        let mut state = 0x5EED_0002u64;
+        for (t, s) in [
+            (7, 0), (7, 3), (7, 6), (7, 9), (8, 7), (9, 6), (10, 5), (11, 8), (12, 1), (16, 1),
+        ] {
+            let layout = IntegerMatrixLayout { row_vars: t, col_vars: s };
+            let rows: Vec<Vec<u64>> = (0..layout.cols())
+                .map(|_| (0..layout.rows() / 64).map(|_| next_word(&mut state)).collect())
+                .collect();
+            // The packed message as the commitment lays it out.
+            let packed: Vec<Gf> = rows
+                .iter()
+                .flat_map(|row| row.chunks_exact(2).map(|pair| Gf { lo: pair[0], hi: pair[1] }))
+                .collect();
+            let columns = pack_columns_from_rows(&layout, &rows);
+            let point: Vec<Gf> = (0..t - LOG_PACKING + s).map(|_| next_gf(&mut state)).collect();
+            let expected = fold_1b_rows_naive(&packed, &build_eq(&point));
+            let (eq_rows, eq_cols) = build_eq_split(&point, t - LOG_PACKING);
+            let claims = claims_from_columns(&layout, &columns, &eq_rows, &eq_cols, false);
+            assert_eq!(claims.to_vec(), expected, "t = {t}, s = {s}");
+        }
     }
 }

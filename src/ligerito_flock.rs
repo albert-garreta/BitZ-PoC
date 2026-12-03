@@ -167,6 +167,11 @@ impl FlockCommitHint {
             .get_or_init(|| crate::ligerito::pack_columns_from_rows(&self.row_layout, &self.rows))
     }
 
+    /// That packing, when a consumer has built it already.
+    pub(crate) fn packed_cols_if_built(&self) -> Option<&[Vec<u64>]> {
+        self.packed_cols.get().map(Vec::as_slice)
+    }
+
     /// The flock prover data (codeword + Merkle tree) behind the commitment.
     pub fn flock_prover_data(&self) -> &ProverData {
         &self.prover_data
@@ -175,6 +180,12 @@ impl FlockCommitHint {
     /// The packed message in flock representation, `2^{m_p}` elements.
     pub fn packed_message(&self) -> &[Gf128] {
         &self.p_msg
+    }
+
+    /// The grid the committed bits are laid out in: element `c·2^{t−7} + i`
+    /// of the packed message holds rows `128i..128i+127` of column `c`.
+    pub(crate) fn row_layout(&self) -> &IntegerMatrixLayout {
+        &self.row_layout
     }
 
     pub(crate) fn matches_rows(&self, rows: &std::sync::Arc<Vec<Vec<u64>>>) -> bool {
