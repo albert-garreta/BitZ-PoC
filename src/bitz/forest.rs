@@ -1134,7 +1134,7 @@ impl<'a> Forest<'a> {
         let groups = cols.div_ceil(64);
         let rows = 1usize << (low_bits - 1);
         debug_assert_eq!(eq_y.len(), rows);
-        let eq_t = transposed_eq(eq_c);
+        let eq_t = transposed_weights(eq_c);
         let sel = nibble::jit_selectors(ell);
         let nib = self.nibbles().map(|rows| (rows, &sel));
         let row = |y1: usize, bk: &mut kernels::SumBuckets| {
@@ -1244,7 +1244,7 @@ impl<'a> Forest<'a> {
         let (e_half, o_half) = out.split_at_mut(half);
         let (e_lo, e_hi) = e_half.split_at_mut(half / 2);
         let (o_lo, o_hi) = o_half.split_at_mut(half / 2);
-        let eq_t = transposed_eq(eq_c);
+        let eq_t = transposed_weights(eq_c);
         let sel = nibble::jit_selectors(ell);
         let nib = self.nibbles().map(|rows| (rows, &sel));
         let partials: Vec<(Gf, Gf)> = cfg_chunks_mut!(e_lo, cols)
@@ -1972,6 +1972,15 @@ fn transposed_eq(eq_c: &[Gf]) -> Vec<Gf> {
         }
     }
     out
+}
+
+/// [`transposed_eq`] in the form the table rounds multiply by
+/// ([`kernels::ColWeight`]).
+fn transposed_weights(eq_c: &[Gf]) -> Vec<kernels::ColWeight> {
+    transposed_eq(eq_c)
+        .iter()
+        .map(kernels::ColWeight::new)
+        .collect()
 }
 
 /// Bit-slices `words` (one 64-column word per pattern bit, at most 8) into

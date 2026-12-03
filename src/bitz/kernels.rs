@@ -204,6 +204,13 @@ pub(crate) use backend::Sums;
 #[cfg(test)]
 pub(crate) use backend::jit_sums_group;
 
+/// A column weight in the form the table rounds multiply by. A level's
+/// weights are the same for every row, so they are prepared once
+/// (preprocessed for the fixed-scalar multiply on aarch64, the plain element
+/// elsewhere) and the kernels take a group's 64 in transposed order, zero
+/// past the group's last column.
+pub(crate) use backend::ColWeight;
+
 /// The per-task scratch of the bucketed first table round: three
 /// 256-entry tables of unreduced accumulators, keyed by an E pattern —
 /// `end` (the endpoint corner's), `inf_lo` and `inf_hi` (E_lo's and
@@ -401,6 +408,16 @@ pub(crate) mod generic {
         }
     }
 
+    /// The weight itself.
+    #[derive(Clone, Copy)]
+    pub(crate) struct ColWeight(Gf);
+
+    impl ColWeight {
+        pub(crate) fn new(w: &Gf) -> Self {
+            Self(*w)
+        }
+    }
+
     pub(crate) struct SumBuckets {
         end: Vec<Wide>,
         inf_lo: Vec<Wide>,
@@ -429,7 +446,7 @@ pub(crate) mod generic {
     pub(crate) fn jit_bucket_group(
         tab_o: [&[Gf]; 2],
         pat: &[[u8; 64]; 4],
-        eq_t: &[Gf],
+        eq_t: &[ColWeight],
         send_one: bool,
         bk: &mut SumBuckets,
     ) {
@@ -438,7 +455,7 @@ pub(crate) mod generic {
             let (a_lo, a_hi) = (pat[0][m] as usize, pat[1][m] as usize);
             let o_lo = tab_o[0][pat[2][m] as usize];
             let o_hi = tab_o[1][pat[3][m] as usize];
-            let w = eq_t[m];
+            let w = eq_t[m].0;
             let (a_end, o_end) = if send_one { (a_hi, o_hi) } else { (a_lo, o_lo) };
             <Gf as WideMulAcc>::wide_add_assign(&mut bk.end[a_end], &<Gf as WideMulAcc>::mul_wide(&w, &o_end));
             let d = <Gf as WideMulAcc>::mul_wide(&w, &(o_hi - o_lo));
@@ -469,7 +486,7 @@ pub(crate) mod generic {
         tab: [&[Gf]; 8],
         pat: &[[u8; 64]; 8],
         rho: &Gf,
-        eq_t: &[Gf],
+        eq_t: &[ColWeight],
         send_one: bool,
         out_l: [&mut [MaybeUninit<Gf>]; 2],
         out_r: [&mut [MaybeUninit<Gf>]; 2],
@@ -490,9 +507,10 @@ pub(crate) mod generic {
             let mut fl1 = combine(v(0b001), v(0b011));
             let fr0 = combine(v(0b100), v(0b110));
             let fr1 = combine(v(0b101), v(0b111));
+            let w = eq_t[m].0;
             if WEIGH_LEFT {
-                fl0 = eq_t[m] * fl0;
-                fl1 = eq_t[m] * fl1;
+                fl0 = w * fl0;
+                fl1 = w * fl1;
             }
             out_l0[c].write(fl0);
             out_l1[c].write(fl1);
@@ -501,7 +519,7 @@ pub(crate) mod generic {
             if WEIGH_LEFT {
                 sums.slot_weighted(fl0, fl1, fr0, fr1, send_one);
             } else {
-                sums.slot(eq_t[m], fl0, fl1, fr0, fr1, send_one);
+                sums.slot(w, fl0, fl1, fr0, fr1, send_one);
             }
         }
     }
@@ -940,8 +958,107 @@ pub(crate) mod neon {
         }
     }
 
-    /// Three 256-entry tables of unreduced `(lo, hi)` accumulators, flat
-    /// `[u64; 4]` words: `end`, then `inf_lo`, then `inf_hi`.
+    /// The weight preprocessed for the fixed-scalar multiply
+    /// ([`prep_fixed`]): the words of `rl = [R0.lo, R1.lo]`, then those of
+    /// `rh = [R0.hi, R1.hi]`, with `R0` the weight and `R1 = X^64·R0`.
+    #[derive(Clone, Copy)]
+    #[repr(C, align(16))]
+    pub(crate) struct ColWeight([u64; 4]);
+
+    impl ColWeight {
+        pub(crate) fn new(w: &Gf) -> Self {
+            // SAFETY: as `neon::pmull_lo`; `out` holds the four words of
+            // the two vectors.
+            unsafe {
+                let (rl, rh) = prep_fixed(w);
+                let mut out = [0u64; 4];
+                vst1q_u64(out.as_mut_ptr(), rl);
+                vst1q_u64(out.as_mut_ptr().add(2), rh);
+                Self(out)
+            }
+        }
+
+        /// The `(rl, rh)` operands of [`mul_fixed_wide`], each loaded whole.
+        #[inline(always)]
+        unsafe fn load(&self) -> (uint64x2_t, uint64x2_t) {
+            // SAFETY: four valid words.
+            unsafe {
+                (
+                    whole(vld1q_u64(self.0.as_ptr())),
+                    whole(vld1q_u64(self.0.as_ptr().add(2))),
+                )
+            }
+        }
+    }
+
+    /// `v`, held whole in one register. A fixed-scalar product reads one
+    /// lane of each prepared vector per PMULL, and left alone the compiler
+    /// loads every lane on its own (`ldr d` and `ld1r`: four loads per
+    /// weight); the empty `asm!` takes the full register, so a weight is
+    /// one pair of 16-byte loads.
+    #[inline(always)]
+    fn whole(mut v: uint64x2_t) -> uint64x2_t {
+        // SAFETY: the template is empty: no instruction, no memory access.
+        unsafe {
+            core::arch::asm!("/* {0:v} */", inout(vreg) v, options(pure, nomem, nostack, preserves_flags));
+        }
+        v
+    }
+
+    /// `a ⊕ b ⊕ c`, one EOR3 where the target has it.
+    #[inline(always)]
+    pub(super) unsafe fn xor3(a: uint64x2_t, b: uint64x2_t, c: uint64x2_t) -> uint64x2_t {
+        #[cfg(target_feature = "sha3")]
+        // SAFETY: the `sha3` feature is enabled for the whole build.
+        unsafe {
+            core::arch::aarch64::veor3q_u64(a, b, c)
+        }
+        #[cfg(not(target_feature = "sha3"))]
+        // SAFETY: as `xor3_two_eors`.
+        unsafe {
+            xor3_two_eors(a, b, c)
+        }
+    }
+
+    /// [`xor3`] without EOR3, for targets without `sha3`; compiled on every
+    /// target so that the tests compare it with EOR3.
+    #[cfg_attr(target_feature = "sha3", allow(dead_code))]
+    #[inline(always)]
+    pub(super) unsafe fn xor3_two_eors(a: uint64x2_t, b: uint64x2_t, c: uint64x2_t) -> uint64x2_t {
+        // SAFETY: plain NEON XORs.
+        unsafe { veorq_u64(a, veorq_u64(b, c)) }
+    }
+
+    /// [`slot`] with the weight preprocessed: the same reduced `w·l`
+    /// values, by the fixed-scalar multiply.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn slot_fixed(
+        w: (uint64x2_t, uint64x2_t),
+        l0: uint64x2_t,
+        l1: uint64x2_t,
+        r0: uint64x2_t,
+        r1: uint64x2_t,
+        send_one: bool,
+        g: uint64x2_t,
+        z: uint64x2_t,
+        end: &mut Acc,
+        inf: &mut Acc,
+    ) {
+        // SAFETY: as `neon::pmull_lo`.
+        unsafe {
+            let (le, re) = if send_one { (l1, r1) } else { (l0, r0) };
+            let el = mul_fixed(le, w.0, w.1, g, z);
+            acc_add(end, clmul_256(el, re));
+            let ed = mul_fixed(veorq_u64(l1, l0), w.0, w.1, g, z);
+            acc_add(inf, clmul_256(ed, veorq_u64(r1, r0)));
+        }
+    }
+
+    /// Three 256-entry tables of unreduced accumulators, flat `[u64; 4]`
+    /// words: `end`, then `inf_lo`, then `inf_hi`. An accumulator is a sum
+    /// of fixed-scalar products in their `(t_lo, t_mid)` form
+    /// ([`mul_fixed_wide`]), of value `t_lo + X^64·t_mid`.
     pub(crate) struct SumBuckets {
         data: Vec<[u64; 4]>,
     }
@@ -958,21 +1075,38 @@ pub(crate) mod neon {
         }
     }
 
-    /// `bucket[idx] ^= (lo, hi)` on the flat word array.
+    /// The four partial products of `a` times a prepared weight `(wl, wh)`,
+    /// `[p0, p1, p2, p3]` with `t_lo = p0 ⊕ p1` and `t_mid = p2 ⊕ p3`: the
+    /// product of [`mul_fixed_wide`], before its two XORs.
     #[inline(always)]
-    unsafe fn bucket_xor(base: *mut u64, idx: usize, lo: uint64x2_t, hi: uint64x2_t) {
-        // SAFETY: the caller keeps `idx` below the table's 256 entries.
+    fn fixed_parts(a: uint64x2_t, wl: uint64x2_t, wh: uint64x2_t) -> [uint64x2_t; 4] {
+        [pmull_lo(a, wl), pmull_hi(a, wl), pmull_lo(a, wh), pmull_hi(a, wh)]
+    }
+
+    /// `bucket[idx] ^= (t_lo, t_mid)` on the flat word array, for the
+    /// [`fixed_parts`] `p` of one product: two EOR3s.
+    ///
+    /// # Safety
+    /// `base` must point to a table of 256 buckets of four `u64` words each,
+    /// valid for reads and writes, and `idx` must be below 256.
+    #[inline(always)]
+    unsafe fn bucket_add(base: *mut u64, idx: usize, p: [uint64x2_t; 4]) {
+        // SAFETY: by the contract above, the four words of bucket `idx`,
+        // `base + 4·idx .. base + 4·idx + 4`, lie inside the table.
         unsafe {
-            let p = base.add(4 * idx);
-            vst1q_u64(p, veorq_u64(vld1q_u64(p), lo));
-            vst1q_u64(p.add(2), veorq_u64(vld1q_u64(p.add(2)), hi));
+            let q = base.add(4 * idx);
+            vst1q_u64(q, xor3(vld1q_u64(q), p[0], p[1]));
+            vst1q_u64(q.add(2), xor3(vld1q_u64(q.add(2)), p[2], p[3]));
         }
     }
 
+    /// The weight is the fixed operand of both products of a term (four
+    /// PMULLs each, no operand shuffles), which stay in their unreduced
+    /// `(t_lo, t_mid)` form in the buckets.
     pub(crate) fn jit_bucket_group(
         tab_o: [&[Gf]; 2],
         pat: &[[u8; 64]; 4],
-        eq_t: &[Gf],
+        eq_t: &[ColWeight],
         send_one: bool,
         bk: &mut SumBuckets,
     ) {
@@ -990,13 +1124,12 @@ pub(crate) mod neon {
                 let (a_lo, a_hi) = (pat[0][m] as usize, pat[1][m] as usize);
                 let o_lo = ld(tab_o[0].get_unchecked(pat[2][m] as usize));
                 let o_hi = ld(tab_o[1].get_unchecked(pat[3][m] as usize));
-                let w = ld(eq_t.get_unchecked(m));
+                let (wl, wh) = eq_t.get_unchecked(m).load();
                 let (a_end, o_end) = if send_one { (a_hi, o_hi) } else { (a_lo, o_lo) };
-                let (pl, ph) = clmul_256(w, o_end);
-                bucket_xor(end, a_end, pl, ph);
-                let (dl, dh) = clmul_256(w, veorq_u64(o_hi, o_lo));
-                bucket_xor(inf_lo, a_lo, dl, dh);
-                bucket_xor(inf_hi, a_hi, dl, dh);
+                bucket_add(end, a_end, fixed_parts(o_end, wl, wh));
+                let d = fixed_parts(veorq_u64(o_hi, o_lo), wl, wh);
+                bucket_add(inf_lo, a_lo, d);
+                bucket_add(inf_hi, a_hi, d);
             }
         }
     }
@@ -1006,16 +1139,19 @@ pub(crate) mod neon {
         assert_eq!(bk.data.len(), 3 * 256);
         // SAFETY: as `neon::pmull_lo`; indices below 256.
         unsafe {
+            let g = vdupq_n_u64(0x87);
+            let z = vdupq_n_u64(0);
+            // A bucket's `t_mid` is below `X^127`, so one fold reduces it.
             let contract = |t: &[Gf], table: &[[u64; 4]]| -> Acc {
                 let mut acc_a = acc_zero();
                 let mut acc_b = acc_zero();
                 let mut a = 0usize;
                 while a < 256 {
                     let e0 = table.get_unchecked(a);
-                    let v0 = reduce_256(vld1q_u64(e0.as_ptr()), vld1q_u64(e0.as_ptr().add(2)));
+                    let v0 = fold_x64(vld1q_u64(e0.as_ptr()), vld1q_u64(e0.as_ptr().add(2)), g, z);
                     acc_add(&mut acc_a, clmul_256(ld(t.get_unchecked(a)), v0));
                     let e1 = table.get_unchecked(a + 1);
-                    let v1 = reduce_256(vld1q_u64(e1.as_ptr()), vld1q_u64(e1.as_ptr().add(2)));
+                    let v1 = fold_x64(vld1q_u64(e1.as_ptr()), vld1q_u64(e1.as_ptr().add(2)), g, z);
                     acc_add(&mut acc_b, clmul_256(ld(t.get_unchecked(a + 1)), v1));
                     a += 2;
                 }
@@ -1035,7 +1171,7 @@ pub(crate) mod neon {
         tab: [&[Gf]; 8],
         pat: &[[u8; 64]; 8],
         rho: &Gf,
-        eq_t: &[Gf],
+        eq_t: &[ColWeight],
         send_one: bool,
         out_l: [&mut [MaybeUninit<Gf>]; 2],
         out_r: [&mut [MaybeUninit<Gf>]; 2],
@@ -1067,10 +1203,10 @@ pub(crate) mod neon {
                         let mut fl1 = combine(v(0b001), v(0b011));
                         let fr0 = combine(v(0b100), v(0b110));
                         let fr1 = combine(v(0b101), v(0b111));
-                        let wm = ld(eq_t.get_unchecked(m));
+                        let wm = eq_t.get_unchecked(m).load();
                         if WEIGH_LEFT {
-                            fl0 = mul_red(wm, fl0, g, z);
-                            fl1 = mul_red(wm, fl1, g, z);
+                            fl0 = mul_fixed(fl0, wm.0, wm.1, g, z);
+                            fl1 = mul_fixed(fl1, wm.0, wm.1, g, z);
                         }
                         st_uninit(out_l0.get_unchecked_mut(c), fl0);
                         st_uninit(out_l1.get_unchecked_mut(c), fl1);
@@ -1079,7 +1215,7 @@ pub(crate) mod neon {
                         if WEIGH_LEFT {
                             slot_weighted(fl0, fl1, fr0, fr1, send_one, $end, $inf);
                         } else {
-                            slot(wm, fl0, fl1, fr0, fr1, send_one, g, z, $end, $inf);
+                            slot_fixed(wm, fl0, fl1, fr0, fr1, send_one, g, z, $end, $inf);
                         }
                     }
                 }};
@@ -1289,6 +1425,15 @@ mod tests {
             .collect()
     }
 
+    /// The weights as the kernels take them, and as their portable twins do.
+    fn weights(w: &[Gf]) -> Vec<ColWeight> {
+        w.iter().map(ColWeight::new).collect()
+    }
+
+    fn portable_weights(w: &[Gf]) -> Vec<generic::ColWeight> {
+        w.iter().map(generic::ColWeight::new).collect()
+    }
+
     fn elements(n: usize, seed: u64) -> Vec<Gf> {
         let mut state = seed | 1;
         (0..n)
@@ -1474,6 +1619,8 @@ mod tests {
             let mut want = Sums::zero();
             let mut bk = SumBuckets::new();
             bk.clear();
+            let mut portable = generic::SumBuckets::new();
+            portable.clear();
             for g in 0..5 {
                 let mut pats = [[0u8; 64]; 4];
                 for p in pats.iter_mut() {
@@ -1483,11 +1630,16 @@ mod tests {
                 }
                 let eq = elements(64, 90 + g);
                 let tab4: [&[Gf]; 4] = std::array::from_fn(|i| &tabs[i][..]);
+                let tab_o = [&tabs[2][..], &tabs[3][..]];
                 jit_sums_group(tab4, &pats, &eq, send_one, &mut want);
-                jit_bucket_group([&tabs[2][..], &tabs[3][..]], &pats, &eq, send_one, &mut bk);
+                jit_bucket_group(tab_o, &pats, &weights(&eq), send_one, &mut bk);
+                generic::jit_bucket_group(tab_o, &pats, &portable_weights(&eq), send_one, &mut portable);
             }
-            let got = jit_bucket_finish([&tabs[0][..], &tabs[1][..]], send_one, &bk);
-            assert_eq!(got, want.finish(), "send_one {send_one}");
+            let tab_e = [&tabs[0][..], &tabs[1][..]];
+            let want = want.finish();
+            assert_eq!(jit_bucket_finish(tab_e, send_one, &bk), want, "send_one {send_one}");
+            let got = generic::jit_bucket_finish(tab_e, send_one, &portable);
+            assert_eq!(got, want, "portable send_one {send_one}");
         }
     }
 
@@ -1525,8 +1677,8 @@ mod tests {
                     let (l0, l1) = l.split_at_mut(1);
                     let (r0, r1) = r.split_at_mut(1);
                     jit_fold_group::<false, false>(
-                        tab8, &pats, &rho, &w, send_one, [&mut l0[0], &mut l1[0]], [&mut r0[0], &mut r1[0]],
-                        &mut got,
+                        tab8, &pats, &rho, &weights(&w), send_one, [&mut l0[0], &mut l1[0]],
+                        [&mut r0[0], &mut r1[0]], &mut got,
                     );
                 }
                 let mut want = generic::Sums::zero();
@@ -1535,8 +1687,8 @@ mod tests {
                     let (l0, l1) = l.split_at_mut(1);
                     let (r0, r1) = r.split_at_mut(1);
                     generic::jit_fold_group::<false, false>(
-                        tab8, &pats, &rho, &w, send_one, [&mut l0[0], &mut l1[0]], [&mut r0[0], &mut r1[0]],
-                        &mut want,
+                        tab8, &pats, &rho, &portable_weights(&w), send_one,
+                        [&mut l0[0], &mut l1[0]], [&mut r0[0], &mut r1[0]], &mut want,
                     );
                 }
                 assert_eq!(got.finish(), want.finish(), "fold n {n}");
@@ -1574,7 +1726,7 @@ mod tests {
                         let (l0, l1) = l.split_at_mut(1);
                         let (r0, r1) = r.split_at_mut(1);
                         generic::jit_fold_group::<false, false>(
-                            tab8, &pats, &rho, &w, send_one,
+                            tab8, &pats, &rho, &portable_weights(&w), send_one,
                             [&mut l0[0], &mut l1[0]], [&mut r0[0], &mut r1[0]], &mut want,
                         );
                     }
@@ -1587,14 +1739,14 @@ mod tests {
                         let got = if portable {
                             let mut sums = generic::Sums::zero();
                             generic::jit_fold_group::<true, false>(
-                                scaled8, &pats, &rho, &w, send_one,
+                                scaled8, &pats, &rho, &portable_weights(&w), send_one,
                                 [&mut l0[0], &mut l1[0]], [&mut r0[0], &mut r1[0]], &mut sums,
                             );
                             sums.finish()
                         } else {
                             let mut sums = Sums::zero();
                             jit_fold_group::<true, false>(
-                                scaled8, &pats, &rho, &w, send_one,
+                                scaled8, &pats, &rho, &weights(&w), send_one,
                                 [&mut l0[0], &mut l1[0]], [&mut r0[0], &mut r1[0]], &mut sums,
                             );
                             sums.finish()
@@ -1626,11 +1778,17 @@ mod tests {
             let (out_l, out_r) = ([&mut l0[0][..], &mut l1[0][..]], [&mut r0[0][..], &mut r1[0][..]]);
             if portable {
                 let mut sums = generic::Sums::zero();
-                generic::jit_fold_group::<PRE, WEIGH_L>(tab, pats, rho, w, send_one, out_l, out_r, &mut sums);
+                let w = portable_weights(w);
+                generic::jit_fold_group::<PRE, WEIGH_L>(
+                    tab, pats, rho, &w, send_one, out_l, out_r, &mut sums,
+                );
                 sums.finish()
             } else {
                 let mut sums = Sums::zero();
-                jit_fold_group::<PRE, WEIGH_L>(tab, pats, rho, w, send_one, out_l, out_r, &mut sums);
+                let w = weights(w);
+                jit_fold_group::<PRE, WEIGH_L>(
+                    tab, pats, rho, &w, send_one, out_l, out_r, &mut sums,
+                );
                 sums.finish()
             }
         };
@@ -1716,6 +1874,36 @@ mod tests {
             product_into(&a, &b, &mut got);
             let want: Vec<Gf> = a.iter().zip(&b).map(|(&x, &y)| x * y).collect();
             assert_eq!(init(&[got])[0], want, "n {n}");
+        }
+    }
+
+    /// `xor3` (one EOR3 where the build has `sha3`) and its two-EOR path for
+    /// targets without it both give the XOR of the words.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn xor3_paths_match_the_word_xor() {
+        use core::arch::aarch64::{vld1q_u64, vst1q_u64};
+
+        let mut state = 0x0E03_5EED_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in 0..64 {
+            let words: [[u64; 2]; 3] = std::array::from_fn(|_| [next(), next()]);
+            let want: [u64; 2] = std::array::from_fn(|k| words[0][k] ^ words[1][k] ^ words[2][k]);
+            let (mut got, mut two_eors) = ([0u64; 2], [0u64; 2]);
+            // SAFETY: NEON is enabled for the whole build, and each load and
+            // store is of one `[u64; 2]`.
+            unsafe {
+                let [a, b, c] = words.map(|w| vld1q_u64(w.as_ptr()));
+                vst1q_u64(got.as_mut_ptr(), neon::xor3(a, b, c));
+                vst1q_u64(two_eors.as_mut_ptr(), neon::xor3_two_eors(a, b, c));
+            }
+            assert_eq!(got, want, "xor3 {i}");
+            assert_eq!(two_eors, want, "two EORs {i}");
         }
     }
 }
