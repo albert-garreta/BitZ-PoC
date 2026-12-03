@@ -316,7 +316,7 @@ impl ProverState {
             self.public_message(NATIVE_BLOCK);
             self.public_message(&block.frame());
             let seed = super::codec::gf_to_bytes(self.verifier_message::<Gf>());
-            let nonce = super::clock_grind(super::GRIND_NATIVE, || grinding::grind(&seed, block.bits));
+            let nonce = super::clock_grind(super::GRIND_NATIVE, block.bits, || grinding::grind(&seed, block.bits));
             self.prover_message(&nonce.to_le_bytes());
         }
     }

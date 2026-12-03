@@ -112,7 +112,7 @@ use bitz::ligerito_flock::{
     OodRoundParams, ood_round_params, standalone_q_bits, weakest_fold_round_grinding,
 };
 use bitz::pcs::{IntegerMatrixLayout, smallest_generator};
-use bitz::piop::spartan::{IopSecurityProfile, Lambda100, Lambda128};
+use bitz::piop::spartan::{IopSecurityProfile, Lambda100, Lambda128, Lambda128TwoPrime};
 use bitz::transcript::Blake3Transcript;
 use flock_core::pcs::ligerito::LigeritoSecurityConfig;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -358,6 +358,16 @@ struct Opts {
     mul_sweep: Option<(Vec<usize>, String)>,
     /// `--lambda`: the IOP security profile for `--mul` (100 or 128).
     lambda: u32,
+    /// `--two-prime`: Strategy 2 for `--mul` at `--lambda 128`
+    /// (`Lambda128TwoPrime`: full-width fingerprint prime, one grinded
+    /// reduction draw).
+    two_prime: bool,
+    /// `--mul-seed <s>`: XORed into the operand seed (other proofs, other
+    /// proof-of-work draws; 0 = the bench's witness).
+    mul_seed: u64,
+    /// `--mul-split <k>`: shift the opening's row/column split by `k`
+    /// (`t - k` rows; 0 = the default `t`).
+    mul_split: i8,
     /// `--cooldown <s>`: idle seconds between the sweep's child processes
     /// (lets the OS reclaim the previous shape's memory and the chip cool).
     cooldown_s: u64,
@@ -387,6 +397,9 @@ fn parse_args() -> Opts {
         mul: None,
         mul_sweep: None,
         lambda: 100,
+        two_prime: false,
+        mul_seed: 0,
+        mul_split: 0,
         cooldown_s: 0,
         sweep_threads: None,
         rep_cooldown_s: 0,
@@ -440,6 +453,19 @@ fn parse_args() -> Opts {
             }
             "--lambda" => {
                 o.lambda = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            "--two-prime" => o.two_prime = true,
+            "--mul-seed" => {
+                o.mul_seed = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            "--mul-split" => {
+                o.mul_split = args
                     .next()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or_else(|| usage());
@@ -1915,6 +1941,10 @@ const MUL_PROVE_STEP_ROWS: &[StepRow] = &[
     ),
     step("Spartan PIOP (step3:piop_prove)", &["step3:piop_prove"]),
     step("bitification (step4:bitify_prove)", &["step4:bitify_prove"]),
+    step(
+        "Strategy 2 reduction: lift + grinded draw (step5_0:reduce_prove)",
+        &["step5_0:reduce_prove"],
+    ),
     step("BitZ opening (step5:open_prove)", &["step5:open_prove"]),
     substep("grand products", PAPER_GP_LABELS, &[]),
     substep("ring switch (incl. sumcheck)", PAPER_RS_LABELS, &[]),
@@ -1924,6 +1954,7 @@ const MUL_PROVE_TOP_LABELS: &[&str] = &[
     "step2:project_prove",
     "step3:piop_prove",
     "step4:bitify_prove",
+    "step5_0:reduce_prove",
     "step5:open_prove",
 ];
 const MUL_VERIFY_STEP_ROWS: &[StepRow] = &[
@@ -2152,11 +2183,15 @@ fn mul_prove_e2e(
 
 /// `--mul <e>`: dispatch on the compile-time security profile.
 fn run_mul_shape(o: &Opts, e: usize) {
-    match o.lambda {
-        100 => mul_shape::<Lambda100>(o, e),
-        128 => mul_shape::<Lambda128>(o, e),
-        other => {
-            eprintln!("--lambda must be 100 or 128 for --mul (got {other})");
+    match (o.lambda, o.two_prime) {
+        (100, false) => mul_shape::<Lambda100>(o, e),
+        (128, false) => mul_shape::<Lambda128>(o, e),
+        (128, true) => mul_shape::<Lambda128TwoPrime>(o, e),
+        (other, two_prime) => {
+            eprintln!(
+                "--lambda must be 100 or 128 for --mul, --two-prime needs 128 (got {other}, \
+                 two-prime {two_prime})"
+            );
             exit(2);
         }
     }
@@ -2169,7 +2204,7 @@ fn mul_shape<P: IopSecurityProfile>(o: &Opts, e: usize) {
     }
 
     let multiplications = 1usize << e;
-    let shape_seed = MUL_ROOT_SEED ^ (e as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let shape_seed = MUL_ROOT_SEED ^ (e as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ o.mul_seed;
     let mut rng = StdRng::seed_from_u64(shape_seed);
 
     // The operand pairs are the application's input (drawn in the bench's
@@ -2186,10 +2221,12 @@ fn mul_shape<P: IopSecurityProfile>(o: &Opts, e: usize) {
     // packing of the assignment for the BitZ commitment is part of Step 1
     // (the Commit column), not of this.
     let gen_witness = || {
-        MulWitness::<u32>::from_inputs(&inputs).unwrap_or_else(|err| {
-            eprintln!("witness: {err}");
-            exit(1)
-        })
+        MulWitness::<u32>::from_inputs(&inputs)
+            .and_then(|witness| witness.with_split_shift(o.mul_split))
+            .unwrap_or_else(|err| {
+                eprintln!("witness: {err}");
+                exit(1)
+            })
     };
     black_box(gen_witness());
     let mut witness_ms_v = Vec::with_capacity(o.reps);
@@ -2312,10 +2349,15 @@ fn mul_shape<P: IopSecurityProfile>(o: &Opts, e: usize) {
     let mut psteps = StepTable::default();
     let mut vsteps = StepTable::default();
     let mut last: Option<(Proof, usize, usize, String)> = None;
+    // Proof-of-work searches per timed rep (diagnostic): native schedule,
+    // Ligerito, Spartan side (prime, PIOP and reduction draws).
+    let mut grind_v: Vec<[bitz::bitz::GrindTally; 3]> = Vec::with_capacity(o.reps);
     for rep in 0..o.reps {
         let recording = bitz::observability::Recording::start().expect("start CLI mul trial");
         bitz::bitz::record_phases(true);
+        let _ = bitz::bitz::take_grind_clock();
         let (proof, hint) = mul_prove_e2e(&relation, &witness);
+        grind_v.push(bitz::bitz::take_grind_clock());
         let native_prove = take_native_phases();
 
         let mut vt = Blake3Transcript::new();
@@ -2376,7 +2418,11 @@ fn mul_shape<P: IopSecurityProfile>(o: &Opts, e: usize) {
     // the serialized BitZ opening split into non-Ligerito | Ligerito.
     let spartan_elements = proof.spartan_payload_elements();
     let boundary_nonces = proof.grinding_nonce_count(sec) - sec.native_grinding_nonce_count();
-    let piop_bytes = spartan_elements * 16 + boundary_nonces * std::mem::size_of::<u64>();
+    // Strategy 2 also sends the integer lift mu' (40 bytes) and the
+    // reduction draw's nonce.
+    let reduction_bytes = proof.reduction().map_or(0, |_| 40 + std::mem::size_of::<u64>());
+    let piop_bytes =
+        spartan_elements * 16 + boundary_nonces * std::mem::size_of::<u64>() + reduction_bytes;
     let open_bytes = proof.bitz().to_bytes().len();
     let open_lig_bytes = proof.bitz().transcript.hints.len();
     let total_bytes = piop_bytes + open_bytes;
@@ -2389,10 +2435,11 @@ fn mul_shape<P: IopSecurityProfile>(o: &Opts, e: usize) {
     let s3 = m(&["step3:piop_prove"]);
     let s4 = m(&["step4:bitify_prove"]);
     let s5 = m(&["step5:open_prove"]);
+    let s50 = m(&["step5_0:reduce_prove"]);
     let gp = m(PAPER_GP_LABELS);
     let rs = m(PAPER_RS_LABELS);
     let lig = m(PAPER_LIG_LABELS);
-    let residual = prove_med - (commit_med + s2 + s3 + s4 + s5);
+    let residual = prove_med - (commit_med + s2 + s3 + s4 + s50 + s5);
 
     println!(
         "commit:  {commit_med:9.2} ms   (median of {}; bit-pack + BitZ commit, inside prove)",
@@ -2418,10 +2465,11 @@ fn mul_shape<P: IopSecurityProfile>(o: &Opts, e: usize) {
     );
     println!(
         "    paper buckets: commit {commit_med:.2} | PIOP incl. projection {:.2} | bitify {s4:.2} | \
-         grand products {gp:.2} | ring switch (incl. sumcheck) {rs:.2} | Ligerito {lig:.2} | \
-         residual {residual:.2} ms",
+         Strategy 2 reduction {s50:.2} | grand products {gp:.2} | ring switch (incl. sumcheck) \
+         {rs:.2} | Ligerito {lig:.2} | residual {residual:.2} ms",
         s2 + s3
     );
+    print_mul_grinding(&prove_ms_v, &grind_v);
     println!("verify:  {verify_med:9.2} ms");
     print_steps(
         &vsteps,
@@ -2439,6 +2487,28 @@ fn mul_shape<P: IopSecurityProfile>(o: &Opts, e: usize) {
         (open_bytes - open_lig_bytes) as f64 / 1e3,
         open_lig_bytes as f64 / 1e3,
     );
+    println!(
+        "grinding bits: initial {} | PIOP draws {} each ({} nonces) | terminal {} | reduction {} \
+         (q' in [2^{}, 2^{:.2}]) | forest {} | ring switch {}",
+        sec.initial_grinding_bits,
+        bitz::piop::spartan::protocol::piop_wrap_bits(sec),
+        proof.piop_nonces().len(),
+        sec.terminal_grinding_bits,
+        sec.reduction.map_or(0, |r| r.grinding_bits),
+        sec.reduction.map_or(0, |r| 127 - r.min.leading_zeros()),
+        sec.reduction.map_or(0.0, |r| (r.max as f64).log2()),
+        sec.forest_round_grinding_bits,
+        sec.ring_switch_grinding_bits,
+    );
+    for term in &sec.accounting.terms {
+        println!(
+            "    term {:<34} {:7.2} b (grinding {}{})",
+            term.name,
+            term.bits,
+            term.grinding_bits,
+            if term.floor { ", floor" } else { "" }
+        );
+    }
     println!(
         "security: profile {} target λ={} b, achieved {:.1} b (binding term: {}) | ligerito \
          round-by-round target {} b ({lig_regime} regime, rate 1/{}, initial k={}, {lig_hash} Merkle) | \
@@ -2496,6 +2566,63 @@ fn mul_shape<P: IopSecurityProfile>(o: &Opts, e: usize) {
         proof_open_lig_bytes: open_lig_bytes,
     };
     println!("{}", r.to_line());
+}
+
+/// The grinding split of the timed reps: per source the median time, the
+/// searches and the hashes against the expected `Σ 2^bits`; the prover
+/// without its searches; and each source at its mean cost (pooled time per
+/// hash times the expected hashes), as one `GRIND {json}` line too.
+fn print_mul_grinding(prove_ms: &[f64], grind: &[[bitz::bitz::GrindTally; 3]]) {
+    const NAMES: [&str; 3] = ["native", "ligerito", "piop"];
+    let ms = |tally: &bitz::bitz::GrindTally| tally.nanos as f64 / 1e6;
+    let without: Vec<f64> = prove_ms
+        .iter()
+        .zip(grind)
+        .map(|(prove, tallies)| prove - tallies.iter().map(ms).sum::<f64>())
+        .collect();
+    let mut expected_total = 0.0;
+    let mut parts = Vec::new();
+    let mut json = Vec::new();
+    for (source, name) in NAMES.iter().enumerate() {
+        let column: Vec<bitz::bitz::GrindTally> = grind.iter().map(|tallies| tallies[source]).collect();
+        let nanos: u64 = column.iter().map(|tally| tally.nanos).sum();
+        let hashes: u64 = column.iter().map(|tally| tally.hashes).sum();
+        let expected: u64 = column.iter().map(|tally| tally.expected).sum();
+        let mean_ms = if hashes == 0 {
+            0.0
+        } else {
+            nanos as f64 / 1e6 * expected as f64 / hashes as f64 / column.len() as f64
+        };
+        expected_total += mean_ms;
+        let last = column.last().copied().unwrap_or_default();
+        parts.push(format!(
+            "{name} {:.2} ms ({} searches, {} hashes vs {} expected) -> mean {mean_ms:.2}",
+            median(column.iter().map(ms).collect()),
+            last.searches,
+            last.hashes,
+            last.expected,
+        ));
+        json.push(format!(
+            "\"{name}\":[{}]",
+            column
+                .iter()
+                .map(|tally| format!("[{},{},{},{}]", tally.nanos, tally.hashes, tally.searches, tally.expected))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    let without_med = median(without);
+    println!("grind:   {}", parts.join(" | "));
+    println!(
+        "         prove without grinding {without_med:.2} ms (median) | grinding at its mean \
+         {expected_total:.2} ms | prove at mean grinding {:.2} ms",
+        without_med + expected_total
+    );
+    println!(
+        "GRIND {{\"prove_ms\":[{}],{}}}",
+        prove_ms.iter().map(|value| format!("{value:.4}")).collect::<Vec<_>>().join(","),
+        json.join(",")
+    );
 }
 
 /// `--mul-sweep`: the multiplication table (one child per `e`).

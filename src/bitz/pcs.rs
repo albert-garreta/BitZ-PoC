@@ -2150,7 +2150,7 @@ impl Challenger for ProverChallenger<'_> {
         let nonce = if bits == 0 {
             find_pow(&seed, bits)
         } else {
-            super::clock_grind(super::GRIND_FLOCK, || find_pow(&seed, bits))
+            super::clock_grind(super::GRIND_FLOCK, bits, || find_pow(&seed, bits))
         };
         self.transcript.prover_message(&nonce.to_le_bytes());
         nonce

@@ -323,6 +323,9 @@ pub enum PrimeStrategy {
     /// Strategy 2: a full-width fingerprint prime and a Step-5.0 reduction
     /// prime.
     TwoPrime,
+    /// Either: the profile picks the strategy, and [`prove`] / [`verify`]
+    /// run the reduced discharge exactly when it carries a Step-5.0 prime.
+    Either,
 }
 
 /// The optional steps of the statement phase and the PIOP.
@@ -923,8 +926,12 @@ pub fn instantiate_profile<P: IopSecurityProfile, S: RelationSpec>(
 ) -> Result<IopSecurityParams, ProtocolError> {
     let security = P::instantiate(&spec.instance_facts())?;
     let two_prime = security.projection_full_width || security.reduction.is_some();
-    let expected = spec.schedule().strategy == PrimeStrategy::TwoPrime;
-    if two_prime != expected {
+    let supported = match spec.schedule().strategy {
+        PrimeStrategy::Single => !two_prime,
+        PrimeStrategy::TwoPrime => two_prime,
+        PrimeStrategy::Either => true,
+    };
+    if !supported {
         return Err(ProtocolError::UnsupportedProfile);
     }
     Ok(security)
@@ -1133,14 +1140,18 @@ pub fn commit<S: RelationSpec>(
     Ok(hint)
 }
 
-/// Proves a one-prime relation, selecting direct or virtual discharge from
-/// the prepared relation's public map. Strategy 2 uses `prove_reduced`.
+/// Proves the relation, selecting direct or virtual discharge from the
+/// prepared relation's public map; a Strategy-2 profile (one carrying a
+/// Step-5.0 reduction prime) runs [`prove_reduced`].
 pub fn prove<T: Transcript + Send, S: RelationSpec>(
     transcript: &mut T,
     prepared: &PreparedRelation<S>,
     witness: &S::Witness,
     hint: &FlockCommitHint,
 ) -> Result<Proof, ProtocolError> {
+    if prepared.prefix.security.reduction.is_some() {
+        return prove_reduced(transcript, prepared, witness, hint);
+    }
     prove_with_opener(
         transcript,
         &prepared.prefix,
@@ -1177,6 +1188,9 @@ pub fn verify<T: Transcript + Send, S: RelationSpec>(
     commitment: &Commitment,
     proof: &Proof,
 ) -> Result<(), ProtocolError> {
+    if prepared.prefix.security.reduction.is_some() {
+        return verify_reduced(transcript, prepared, commitment, proof);
+    }
     verify_with_opener(
         transcript,
         &prepared.prefix,

@@ -239,7 +239,15 @@ where
 /// Finds the smallest `u64` nonce satisfying `bits` for an explicit seed.
 pub fn find_grinding_nonce(seed: &GrindingSeed, bits: u32) -> Result<u64, GrindingError> {
     validate_difficulty(bits)?;
+    let mut found = Err(GrindingError::NonceSpaceExhausted);
+    crate::bitz::clock_grind(crate::bitz::GRIND_PIOP, bits, || {
+        found = search_grinding_nonce(seed, bits);
+        found.as_ref().map_or(0, |nonce| *nonce)
+    });
+    found
+}
 
+fn search_grinding_nonce(seed: &GrindingSeed, bits: u32) -> Result<u64, GrindingError> {
     #[cfg(feature = "parallel")]
     {
         // Below this point the pool broadcast exceeds the expected search.

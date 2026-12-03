@@ -298,6 +298,14 @@ pub trait IopSecurityProfile: 'static {
     /// strict `>= LAMBDA` validation while still reporting full accounting.
     /// Never set this for a production profile.
     const DESIGN_ONLY: bool = false;
+    /// Strategy 2 only: the Step-5.0 reduction prime is drawn from
+    /// `[2^(b - span), q_max]`, `b` the derived width; `1` is the dyadic
+    /// `[2^(b-1), q_max]`. A wider interval holds more primes, while a
+    /// defect below `2^D` still has at most `floor(D / (b - span))` prime
+    /// divisors in it (see [`reduction_draw_bits`]).
+    const REDUCTION_SPAN_BITS: u32 = 1;
+    /// Largest single grinding difficulty this profile may derive.
+    const MAX_GRINDING_BITS: u32 = MAX_DERIVED_GRINDING_BITS;
 
     /// Derives and validates the runtime parameters for one shape.
     fn instantiate(facts: &IopInstanceFacts) -> Result<IopSecurityParams, ProfileError> {
@@ -309,9 +317,21 @@ pub trait IopSecurityProfile: 'static {
             Self::FOREST_ROUND_GRINDING_BITS,
             Self::RING_SWITCH_GRINDING_BITS,
             Self::DESIGN_ONLY,
+            ReductionDraw {
+                span_bits: Self::REDUCTION_SPAN_BITS,
+                max_grinding_bits: Self::MAX_GRINDING_BITS,
+            },
             facts,
         )
     }
+}
+
+/// The Step-5.0 draw policy of a profile (see
+/// [`IopSecurityProfile::REDUCTION_SPAN_BITS`]) and its grinding cap.
+#[derive(Clone, Copy, Debug)]
+struct ReductionDraw {
+    span_bits: u32,
+    max_grinding_bits: u32,
 }
 
 /// The default target: near-zero grinding, every controllable term
@@ -340,6 +360,26 @@ impl IopSecurityProfile for Lambda128 {
     const LIGERITO_TARGET_BITS: usize = 128;
     const FOREST_ROUND_GRINDING_BITS: u32 = derive_forest_grinding(128);
     const RING_SWITCH_GRINDING_BITS: u32 = derive_ring_switch_grinding(128);
+}
+
+/// Strategy 2 at λ = 128 (the paper's §B.3): the PIOP over a full-width
+/// `[2^127, 2^128)` fingerprint prime, so each PIOP draw needs only a few
+/// grinding bits, then ONE grinded Step-5.0 draw of the reduction prime from
+/// `[2^(b-8), q_max]`, `b` the opening's width rule. Forest, ring switch
+/// and Ligerito target as [`Lambda128`]. The single reduction grind is
+/// shape-dependent (25 bits at a direct opening with `t = 15`), so this
+/// profile allows up to 26 bits.
+pub struct Lambda128TwoPrime;
+
+impl IopSecurityProfile for Lambda128TwoPrime {
+    const NAME: &'static str = "lambda128-two-prime";
+    const LAMBDA: u32 = 128;
+    const PRIME_POLICY: PrimePolicy = PrimePolicy::TwoFullWidthFingerprint;
+    const LIGERITO_TARGET_BITS: usize = 128;
+    const FOREST_ROUND_GRINDING_BITS: u32 = derive_forest_grinding(128);
+    const RING_SWITCH_GRINDING_BITS: u32 = derive_ring_switch_grinding(128);
+    const REDUCTION_SPAN_BITS: u32 = 8;
+    const MAX_GRINDING_BITS: u32 = 26;
 }
 
 /// Matched MultiSwap target, with a full-width fingerprint and a
@@ -462,6 +502,24 @@ pub fn log2_prime_count_lower_bound(interval_bits: u32) -> f64 {
     b + density.log2()
 }
 
+/// `-log₂` error of a draw from the primes in `[min, max]` against a
+/// nonzero integer defect `< 2^defect`: a prime above `2^⌊log₂ min⌋` divides
+/// it at most `⌊defect / ⌊log₂ min⌋⌋` times, over at least
+/// `π(max) - π(min) > max/ln max - 1.25506·min/ln min` primes
+/// (Rosser–Schoenfeld: `π(x) > x/ln x` for `x >= 17`,
+/// `π(x) < 1.25506·x/ln x` for `x > 1`). Infinite when no bad prime exists.
+pub fn reduction_draw_bits(defect_log2: u32, min: u128, max: u128) -> f64 {
+    let low_bits = 127 - min.leading_zeros();
+    let divisors = defect_log2 / low_bits.max(1);
+    if divisors == 0 {
+        return f64::INFINITY;
+    }
+    let (min, max) = (min as f64, max as f64);
+    let count = max / max.ln() - 1.25506 * min / min.ln();
+    assert!(count > 1.0, "reduction interval holds no provable prime");
+    count.log2() - f64::from(divisors).log2()
+}
+
 fn ceil_pos(value: f64) -> u32 {
     if value <= 0.0 { 0 } else { value.ceil() as u32 }
 }
@@ -485,6 +543,7 @@ fn derive_params(
     forest_round_grinding_bits: u32,
     ring_switch_grinding_bits: u32,
     design_only: bool,
+    reduction_draw: ReductionDraw,
     facts: &IopInstanceFacts,
 ) -> Result<IopSecurityParams, ProfileError> {
     let lambda_f = f64::from(lambda);
@@ -521,12 +580,12 @@ fn derive_params(
     };
     let grind = |raw_bits: f64, term: &'static str| -> Result<u32, ProfileError> {
         let bits = ceil_pos(lambda_f - raw_bits);
-        if bits > MAX_DERIVED_GRINDING_BITS && !design_only {
+        if bits > reduction_draw.max_grinding_bits && !design_only {
             return Err(ProfileError::GrindingTooExpensive {
                 profile: profile_name,
                 term,
                 bits,
-                cap: MAX_DERIVED_GRINDING_BITS,
+                cap: reduction_draw.max_grinding_bits,
             });
         }
         Ok(bits)
@@ -592,9 +651,16 @@ fn derive_params(
         PrimePolicy::SingleDerived => None,
         PrimePolicy::TwoFullWidthFingerprint => {
             let width = derived_width(true)?;
-            let (min, max) = interval_endpoints(width);
-            let raw =
-                projection_draw_bits(facts.step50_magnitude_log2, width).unwrap_or(f64::INFINITY);
+            let (dyadic_min, max) = interval_endpoints(width);
+            let span = reduction_draw.span_bits.clamp(1, width - 1);
+            let (min, raw) = if span == 1 {
+                let raw = projection_draw_bits(facts.step50_magnitude_log2, width)
+                    .unwrap_or(f64::INFINITY);
+                (dyadic_min, raw)
+            } else {
+                let min = 1u128 << (width - span);
+                (min, reduction_draw_bits(facts.step50_magnitude_log2, min, max))
+            };
             let grinding_bits = grind(raw, "step5_0:reduction-draw")?;
             terms.push(SoundnessTerm {
                 name: "step5_0:reduction-draw",

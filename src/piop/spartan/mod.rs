@@ -81,7 +81,8 @@ pub use piop::{
     verify_spartan_proof, verify_spartan_univariate_skip_proof, verify_spartan_with_mle_claim,
 };
 pub use profile::{
-    IopInstanceFacts, IopSecurityParams, IopSecurityProfile, Lambda100, Lambda128, Limber112,
+    IopInstanceFacts, IopSecurityParams, IopSecurityProfile, Lambda100, Lambda128,
+    Lambda128TwoPrime, Limber112,
     Limber114, PrimePolicy, ProfileError, ReductionPrimeParams, Sha128ReferenceSchedule,
     SoundnessAccounting, SoundnessTerm,
 };

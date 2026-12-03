@@ -581,10 +581,10 @@ fn bitz(args: &Args, fixture: &Fixture, mode: OuterMode) -> Result<()> {
         })?;
         let size_marks = bitz::bitz::take_size_marks();
         bitz::bitz::record_size_marks(false);
-        let [native_grind, flock_grind] = bitz::bitz::take_grind_clock();
+        let [native_grind, flock_grind, _] = bitz::bitz::take_grind_clock();
         let grind_clock = json!({
-            "native_ms": native_grind.0 as f64 / 1e6, "native_hashes": native_grind.1, "native_searches": native_grind.2,
-            "flock_ms": flock_grind.0 as f64 / 1e6, "flock_hashes": flock_grind.1, "flock_searches": flock_grind.2,
+            "native_ms": native_grind.nanos as f64 / 1e6, "native_hashes": native_grind.hashes, "native_searches": native_grind.searches,
+            "flock_ms": flock_grind.nanos as f64 / 1e6, "flock_hashes": flock_grind.hashes, "flock_searches": flock_grind.searches,
         });
         drop(e2e);
         let codec = timed!(recording, "benchmark:codec");
