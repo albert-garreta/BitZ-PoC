@@ -94,12 +94,13 @@ fn weighing_pays(slots: usize, columns: usize) -> bool {
 /// instead of leaving that to the fused round after it: the stores write
 /// back the left half that the round only reads, and the round after it
 /// saves two multiplies per slot. The rounds of levels 4 and up at
-/// `n = 24..28` took 8-12 % less at 1 and 2 threads and 2-8 % less at 4;
-/// at 6 threads the large levels gained or lost from run to run, and on
-/// all 18 cores, where they are memory-bound, they lost 6 %. Measured on an
-/// Apple M5 Pro (6 performance and 12 slower cores); a wrong value costs
-/// speed only.
-pub(crate) const WEIGH_FIRST_ROUND_MAX_THREADS: usize = 4;
+/// `n = 24..28` took 8-12 % less at 1 and 2 threads, 2-8 % less at 4 and,
+/// at 5, 2-8 % less at `n = 26` and 3 % less in level 4 at `n = 28` (the
+/// prove 0.1-1.3 % less); at 6 threads the large levels gained or lost
+/// from run to run, and on all 18 cores, where they are memory-bound, they
+/// lost 6 %. Measured on an Apple M5 Pro (6 performance and 12 slower
+/// cores); a wrong value costs speed only.
+pub(crate) const WEIGH_FIRST_ROUND_MAX_THREADS: usize = 5;
 
 /// Whether the first round of a layer should weigh its left half, by the
 /// width of the pool it runs in.
