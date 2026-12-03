@@ -533,9 +533,11 @@ def main():
                              "log = BitZ logarithmic (fold bits committed, one merged Ligerito run), "
                              "structured = the structured (chained) opening up to 2^7 extended to every size, "
                              "structured-log = both")
-    parser.add_argument("--bitz-modulus", choices=["default", "split"], default="default",
+    parser.add_argument("--bitz-modulus", choices=["default", "split", "reduce"], default="default",
                         help="BitZ's projection modulus: default = the widest one fold carries (113 bits at most), "
-                             "split = [2^125, 2^126) with the opening's row weights in halves")
+                             "split = [2^125, 2^126) with the opening's row weights in halves, "
+                             "reduce = [2^125, 2^126) for the PIOP and Round 1 re-projecting the claim to a prime "
+                             "below the opening's no-wrap bound (Strategy 2)")
     parser.add_argument("--binius-rates", nargs="+", type=int, choices=[1, 2, 3], default=None,
                         help="log inverse rate per Binius-family case: 1 = rate 1/2, 3 = rate 1/8")
     parser.add_argument("--threads", nargs="+", type=int, default=[1, 10])
@@ -634,6 +636,9 @@ def main():
         if args.bitz_modulus == "split" and case["method"].startswith("bitz"):
             # Every row of the run must report the split modulus.
             case["split_modulus"] = True
+        if args.bitz_modulus == "reduce" and case["method"].startswith("bitz"):
+            # Strategy 2: every row must report Round 1's reduced modulus.
+            case["reduce_modulus"] = True
         if args.bitz_opener != "bitz" and case["method"].startswith("bitz") and case["log_compressions"] >= 8:
             case["opener"] = {"log": "bitz-log", "structured": "bitz-structured",
                               "structured-log": "bitz-structured-log"}[args.bitz_opener]

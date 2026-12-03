@@ -12,15 +12,23 @@ use crate::{
 use field::Uint;
 
 const MAGIC: &[u8] = b"BITZSW02";
+/// A proof with Round 1 (reduced modulus): the header carries its integer
+/// claim value and grinding nonce after the two Spartan nonces.
+const MAGIC_ROUND1: &[u8] = b"BITZSR01";
+const ROUND1_BYTES: usize = super::bitz::ROUND1_VALUE_BYTES + 8;
 
 impl Sha256EcdsaProof {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.bytes(MAGIC);
+        w.bytes(if self.round1.is_some() { MAGIC_ROUND1 } else { MAGIC });
         let field = field::FpCtx::from_prime_u128(self.modulus);
         w.u128(self.modulus);
         w.bytes(&self.initial_nonce.to_le_bytes());
         w.bytes(&self.batch_nonce.to_le_bytes());
+        if let Some(round1) = &self.round1 {
+            w.bytes(&round1.value);
+            w.bytes(&round1.nonce.to_le_bytes());
+        }
         write_rounds(&mut w, &self.outer.sumcheck, &field);
         for x in [
             &self.outer.az_mle_claim,
@@ -36,6 +44,11 @@ impl Sha256EcdsaProof {
         w.len(opening.len());
         w.bytes(&opening);
         w.into_vec()
+    }
+
+    /// Round 1's grinding nonce under a reduced modulus (diagnostic only).
+    pub fn round1_nonce(&self) -> Option<u64> {
+        self.round1.as_ref().map(|round1| round1.nonce)
     }
 
     /// Bytes of each part of [`Self::to_bytes`], in its order (diagnostic
@@ -58,14 +71,18 @@ impl Sha256EcdsaProof {
                 w.u128(u128::from(field.to_integer(x)));
             }
         });
-        vec![
+        let mut parts = vec![
             ("header", MAGIC.len() + 16 + 8 + 8),
             ("outer sumcheck", outer),
             ("outer nonces", part(&|w| write_nonces(w, &self.outer_nonces))),
             ("inner sumcheck", part(&|w| write_rounds(w, &self.inner, &field))),
             ("inner nonces", part(&|w| write_nonces(w, &self.inner_nonces))),
             ("opening", 8 + self.opening.to_bytes().len()),
-        ]
+        ];
+        if self.round1.is_some() {
+            parts.insert(1, ("round 1", ROUND1_BYTES));
+        }
+        parts
     }
 
     /// [`Self::to_bytes`]'s length by part (diagnostic only): Spartan's parts
@@ -108,9 +125,14 @@ impl Sha256EcdsaProof {
     /// re-derives it from the bound commitment, relation and public statement.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(bytes);
-        if r.take(MAGIC.len()).map_err(error)? != MAGIC {
+        let magic = r.take(MAGIC.len()).map_err(error)?;
+        let reduced = if magic == MAGIC {
+            false
+        } else if magic == MAGIC_ROUND1 {
+            true
+        } else {
             return Err(error("invalid proof version"));
-        }
+        };
         let q = r.u128().map_err(error)?;
         if !super::relation::MODULUS_RANGE.contains(&q) {
             return Err(error("invalid encoded modulus"));
@@ -119,6 +141,17 @@ impl Sha256EcdsaProof {
         F::validate_config(&cfg).map_err(error)?;
         let initial_nonce = u64::from_le_bytes(r.take(8).map_err(error)?.try_into().unwrap());
         let batch_nonce = u64::from_le_bytes(r.take(8).map_err(error)?.try_into().unwrap());
+        let round1 = if reduced {
+            let value = r
+                .take(super::bitz::ROUND1_VALUE_BYTES)
+                .map_err(error)?
+                .try_into()
+                .unwrap();
+            let nonce = u64::from_le_bytes(r.take(8).map_err(error)?.try_into().unwrap());
+            Some(super::bitz::Round1Proof { value, nonce })
+        } else {
+            None
+        };
         let sumcheck = read_rounds(&mut r, q, &cfg)?;
         let az_mle_claim = read_field(&mut r, q, &cfg)?;
         let bz_mle_claim = read_field(&mut r, q, &cfg)?;
@@ -146,6 +179,7 @@ impl Sha256EcdsaProof {
             inner,
             inner_nonces,
             opening,
+            round1,
         })
     }
 }

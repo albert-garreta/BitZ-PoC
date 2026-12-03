@@ -20,10 +20,14 @@ use super::{Config, F, PreparedSha256Ecdsa, Result, error, security::Sha256Ecdsa
 use crate::ligerito::packed_vars;
 use crate::ligerito_flock::{FlockCommitHint, ProverOod, VerifierOod};
 use crate::piop::spartan::matrix::eq_table;
+use crate::piop::spartan::absorb_spartan_message;
 use crate::piop::spartan::protocol::{
     bitz_generator,
     bitz_opener::{BitZOpeningProof, fork_tag},
+    check_boundary, grind_boundary,
 };
+use crate::prime_sampling::sample_prime_in_interval;
+use crypto_bigint::{NonZero, U128, U384};
 use crate::transcript::traits::Transcript;
 use crate::bitz::{
     BitZParams, BitZProver, BitZVerifier, ChainedStatement, LinearClaim, Pcs,
@@ -42,6 +46,125 @@ const SESSION: &[u8] = b"bitz/sha256-ecdsa/bitz/v1";
 const LOG_SESSION: &[u8] = b"bitz/sha256-ecdsa/bitz-log/v1";
 const CHAINED_LOG_SESSION: &[u8] = b"bitz/sha256-ecdsa/bitz-chained-log/v1";
 const CHAINED_SESSION: &[u8] = b"bitz/sha256-ecdsa/bitz-chained/v1";
+const ROUND1_GRINDING_DOMAIN: &[u8] = b"bitz/sha256-ecdsa/round1/v1";
+/// Bytes of Round 1's integer claim value (little-endian, below `2^384`).
+pub(crate) const ROUND1_VALUE_BYTES: usize = 48;
+
+/// Round 1 of the opening under a reduced modulus (Strategy 2,
+/// [`PreparedSha256Ecdsa::with_reduced_modulus`]): the terminal claim's value
+/// over the integers and the grinding nonce before the opening's prime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Round1Proof {
+    /// `T = Σ_j v_j Σ_i w_i h_ij` with the weights lifted to `[0, q_1)`.
+    pub(crate) value: [u8; ROUND1_VALUE_BYTES],
+    /// Proof of work before `q_2` is drawn.
+    pub(crate) nonce: u64,
+}
+
+/// `T = Σ_j v_j Σ_i w_i h_ij` over the integers for weights below `2^126`:
+/// every column folded with the row weights' low and high 64-bit halves
+/// (each fold below `2^{64 + t}`), recombined and weighted exactly.
+fn round1_value(shape: &Shape, columns: &[Vec<u64>], rows: &[u128], cols: &[u128]) -> U384 {
+    let mask = u128::from(u64::MAX);
+    let low: Vec<u128> = rows.iter().map(|&w| w & mask).collect();
+    let high: Vec<u128> = rows.iter().map(|&w| w >> 64).collect();
+    let low = crate::bitz::fold::fold_columns(shape, columns, &low);
+    let high = crate::bitz::fold::fold_columns(shape, columns, &high);
+    cols.iter()
+        .zip(low.iter().zip(&high))
+        .fold(U384::ZERO, |total, (&v, (&l, &h))| {
+            let fold = U384::from_u128(l).wrapping_add(&U384::from_u128(h).shl_vartime(64));
+            total.wrapping_add(&U384::from_u128(v).wrapping_mul(&fold))
+        })
+}
+
+fn reduce_value(value: &U384, q: u128) -> u128 {
+    u128::from(value.rem_vartime(&NonZero::<U128>::new_unwrap(U128::from_u128(q))))
+}
+
+fn absorb_round1_value<T: Transcript>(t: &mut T, value: &U384) {
+    absorb_spartan_message(t, b"round1-value", value.to_le_bytes().as_ref());
+}
+
+/// Round 1's draw, after the value and the grinding boundary: `q_2` from
+/// [`PreparedSha256Ecdsa::round1_interval`], then the claim reduced mod `q_2`.
+fn round1_draw<T: Transcript>(
+    t: &mut T,
+    prepared: &PreparedSha256Ecdsa,
+    value: &U384,
+    rows: Vec<u128>,
+    cols: Vec<u128>,
+) -> Result<(u128, Vec<u128>, Vec<u128>, u128)> {
+    let (min, max) = prepared.round1_interval();
+    let q = sample_prime_in_interval(t, min, max).map_err(error)?;
+    absorb_spartan_message(t, b"round1-q", &q.to_le_bytes());
+    let rows = rows.into_iter().map(|w| w % q).collect();
+    let cols = cols.into_iter().map(|v| v % q).collect();
+    Ok((q, rows, cols, reduce_value(value, q)))
+}
+
+/// Prover side of Round 1 over the claim grid `columns` (`shape`'s bit
+/// rows): the claim `(rows, cols, target)` modulo `q_1` becomes one modulo
+/// the returned `q_2`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn round1_prove<T: Transcript>(
+    t: &mut T,
+    prepared: &PreparedSha256Ecdsa,
+    security: &Sha256EcdsaSecurity,
+    shape: &Shape,
+    columns: &[Vec<u64>],
+    rows: Vec<u128>,
+    cols: Vec<u128>,
+    target: u128,
+    modulus: u128,
+) -> Result<(u128, Vec<u128>, Vec<u128>, u128, Option<Round1Proof>)> {
+    let _scope = tracing::info_span!("ecdsa:round1_prove").entered();
+    let value = round1_value(shape, columns, &rows, &cols);
+    if reduce_value(&value, modulus) != target {
+        return Err(error("Round 1: the claim's integer value does not reduce to its target"));
+    }
+    absorb_round1_value(t, &value);
+    let nonce = {
+        let _grind = tracing::info_span!("ecdsa:round1_grinding_prove").entered();
+        grind_boundary(t, ROUND1_GRINDING_DOMAIN, security.round1).map_err(error)?
+    };
+    let (q, rows, cols, target) = round1_draw(t, prepared, &value, rows, cols)?;
+    let mut bytes = [0u8; ROUND1_VALUE_BYTES];
+    bytes.copy_from_slice(value.to_le_bytes().as_ref());
+    Ok((q, rows, cols, target, Some(Round1Proof { value: bytes, nonce })))
+}
+
+/// Verifier side of Round 1: `0 <= T <= cells·(q_1 − 1)^2`, `T ≡ target
+/// (mod q_1)`, the grinding boundary, then the same draw as the prover.
+#[allow(clippy::too_many_arguments)]
+fn round1_verify<T: Transcript>(
+    t: &mut T,
+    prepared: &PreparedSha256Ecdsa,
+    security: &Sha256EcdsaSecurity,
+    shape: &Shape,
+    rows: Vec<u128>,
+    cols: Vec<u128>,
+    target: u128,
+    modulus: u128,
+    proof: Option<&Round1Proof>,
+) -> Result<(u128, Vec<u128>, Vec<u128>, u128)> {
+    let _scope = tracing::info_span!("ecdsa:round1_verify").entered();
+    let proof = proof.ok_or_else(|| error("Round 1: missing integer claim value"))?;
+    let value = U384::from_le_slice(&proof.value);
+    let largest = U384::from_u128(modulus - 1);
+    let bound = largest
+        .wrapping_mul(&largest)
+        .wrapping_mul(&U384::from_u128(1u128 << shape.log_bits()));
+    if value > bound {
+        return Err(error("Round 1: integer claim value out of range"));
+    }
+    if reduce_value(&value, modulus) != target {
+        return Err(error("Round 1: integer claim value does not match the claim"));
+    }
+    absorb_round1_value(t, &value);
+    check_boundary(t, ROUND1_GRINDING_DOMAIN, security.round1, proof.nonce).map_err(error)?;
+    round1_draw(t, prepared, &value, rows, cols)
+}
 
 fn residues(values: Vec<F>, cfg: &Config) -> Vec<u128> {
     values
@@ -331,19 +454,33 @@ pub(super) fn prove_opening<T: Transcript + Send>(
     modulus: u128,
     ood: ProverOod,
     security: &Sha256EcdsaSecurity,
-) -> Result<BitZOpeningProof> {
+) -> Result<(BitZOpeningProof, Option<Round1Proof>)> {
     let _scope = tracing::info_span!("ecdsa:bitz_prove").entered();
     let ood = ood.opening_claim(t, hint);
-    let tag = fork_tag(t);
+    let mut round1 = None;
     let state = if let Some(chained) = &prepared.bitz {
-        let (params, pcs) = chained_setup(chained, modulus, security, prepared.split_modulus)?;
         let (rows, cols) = block_weights(&chained.geometry, point, scale, cfg)?;
-        let claim = opening_claim(prepared, &params, rows, cols, target)?;
-        let statement = chained_statement(prepared, chained, params, &claim)?;
         let started = std::time::Instant::now();
         let derived = chained.geometry.derived_rows(&prepared.h_layout, h_rows);
-        let derived = if prepared.split_modulus { split_rows(&derived) } else { derived };
         crate::bitz::trace("derived rows (block layout)", started);
+        let (modulus, rows, cols, target) = if prepared.reduce_modulus {
+            let shape = chained
+                .geometry
+                .shape()
+                .map_err(|e| error(format!("block shape: {e:?}")))?;
+            let (q, rows, cols, target, proof) = round1_prove(
+                t, prepared, security, &shape, &derived, rows, cols, target, modulus,
+            )?;
+            round1 = proof;
+            (q, rows, cols, target)
+        } else {
+            (modulus, rows, cols, target)
+        };
+        let tag = fork_tag(t);
+        let (params, pcs) = chained_setup(chained, modulus, security, prepared.split_modulus)?;
+        let claim = opening_claim(prepared, &params, rows, cols, target)?;
+        let statement = chained_statement(prepared, chained, params, &claim)?;
+        let derived = if prepared.split_modulus { split_rows(&derived) } else { derived };
         if let DenseOpening::Log { mu_ladder, a, min_mu_log_bits } = prepared.dense_opening {
             let shape = *params.shape();
             let opener = planless_log_opener(
@@ -368,10 +505,13 @@ pub(super) fn prove_opening<T: Transcript + Send>(
                 ood.as_ref().map(|claim| claim.as_claim().base().ok_or_else(|| error("BitZ-log runs over GF(2^128) only"))).transpose()?,
             )
             .map_err(|e| error(format!("bitz structured log prove: {e:?}")))?;
-            return Ok(BitZOpeningProof {
-                transcript: state.finish(),
-                ood: ood.map(|claim| claim.round),
-            });
+            return Ok((
+                BitZOpeningProof {
+                    transcript: state.finish(),
+                    ood: ood.map(|claim| claim.round),
+                },
+                round1,
+            ));
         }
         let mut state = build_prover(CHAINED_SESSION, &tag);
         BitZProver::new(params, WINDOW)
@@ -386,6 +526,7 @@ pub(super) fn prove_opening<T: Transcript + Send>(
             .map_err(|e| error(format!("bitz prove: {e:?}")))?;
         state
     } else if let DenseOpening::Log { mu_ladder, a, min_mu_log_bits } = prepared.dense_opening {
+        let tag = fork_tag(t);
         let (params, committed, opener) =
             dense_log_setup(prepared, modulus, security, mu_ladder, a, min_mu_log_bits)?;
         let (rows, cols) = native_weights(prepared, point, scale, cfg)?;
@@ -407,8 +548,26 @@ pub(super) fn prove_opening<T: Transcript + Send>(
         .map_err(|e| error(format!("bitz log prove: {e:?}")))?;
         state
     } else {
-        let (params, committed, pcs) = dense_setup(prepared, modulus, security)?;
         let (rows, cols) = native_weights(prepared, point, scale, cfg)?;
+        let (modulus, rows, cols, target) = if prepared.reduce_modulus {
+            let (q, rows, cols, target, proof) = round1_prove(
+                t,
+                prepared,
+                security,
+                &native_shape(prepared)?,
+                h_rows,
+                rows,
+                cols,
+                target,
+                modulus,
+            )?;
+            round1 = proof;
+            (q, rows, cols, target)
+        } else {
+            (modulus, rows, cols, target)
+        };
+        let tag = fork_tag(t);
+        let (params, committed, pcs) = dense_setup(prepared, modulus, security)?;
         let claim = opening_claim(prepared, &params, rows, cols, target)?;
         let mut state = build_prover(SESSION, &tag);
         let prover = BitZProver::new(params, WINDOW);
@@ -427,10 +586,13 @@ pub(super) fn prove_opening<T: Transcript + Send>(
         .map_err(|e| error(format!("bitz prove: {e:?}")))?;
         state
     };
-    Ok(BitZOpeningProof {
-        transcript: state.finish(),
-        ood: ood.map(|claim| claim.round),
-    })
+    Ok((
+        BitZOpeningProof {
+            transcript: state.finish(),
+            ood: ood.map(|claim| claim.round),
+        },
+        round1,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -446,6 +608,7 @@ pub(super) fn verify_opening<T: Transcript + Send>(
     modulus: u128,
     ood: VerifierOod,
     security: &Sha256EcdsaSecurity,
+    round1: Option<&Round1Proof>,
 ) -> Result<()> {
     let _scope = tracing::info_span!("ecdsa:bitz_verify").entered();
     let committed = prepared
@@ -455,10 +618,19 @@ pub(super) fn verify_opening<T: Transcript + Send>(
     let ood = ood
         .opening_claim(t, packed_vars(committed), proof.ood.as_ref())
         .map_err(|e| error(format!("{e:?}")))?;
-    let tag = fork_tag(t);
     if let Some(chained) = &prepared.bitz {
-        let (params, pcs) = chained_setup(chained, modulus, security, prepared.split_modulus)?;
         let (rows, cols) = block_weights(&chained.geometry, point, scale, cfg)?;
+        let (modulus, rows, cols, target) = if prepared.reduce_modulus {
+            let shape = chained
+                .geometry
+                .shape()
+                .map_err(|e| error(format!("block shape: {e:?}")))?;
+            round1_verify(t, prepared, security, &shape, rows, cols, target, modulus, round1)?
+        } else {
+            (modulus, rows, cols, target)
+        };
+        let tag = fork_tag(t);
+        let (params, pcs) = chained_setup(chained, modulus, security, prepared.split_modulus)?;
         let claim = opening_claim(prepared, &params, rows, cols, target)?;
         let statement = chained_statement(prepared, chained, params, &claim)?;
         if let DenseOpening::Log { mu_ladder, a, min_mu_log_bits } = prepared.dense_opening {
@@ -496,6 +668,7 @@ pub(super) fn verify_opening<T: Transcript + Send>(
             )
             .map_err(|e| error(format!("bitz verify: {e:?}")))
     } else if let DenseOpening::Log { mu_ladder, a, min_mu_log_bits } = prepared.dense_opening {
+        let tag = fork_tag(t);
         let (params, committed, opener) =
             dense_log_setup(prepared, modulus, security, mu_ladder, a, min_mu_log_bits)?;
         let (rows, cols) = native_weights(prepared, point, scale, cfg)?;
@@ -515,8 +688,24 @@ pub(super) fn verify_opening<T: Transcript + Send>(
         )
         .map_err(|e| error(format!("bitz log verify: {e:?}")))
     } else {
-        let (params, committed, pcs) = dense_setup(prepared, modulus, security)?;
         let (rows, cols) = native_weights(prepared, point, scale, cfg)?;
+        let (modulus, rows, cols, target) = if prepared.reduce_modulus {
+            round1_verify(
+                t,
+                prepared,
+                security,
+                &native_shape(prepared)?,
+                rows,
+                cols,
+                target,
+                modulus,
+                round1,
+            )?
+        } else {
+            (modulus, rows, cols, target)
+        };
+        let tag = fork_tag(t);
+        let (params, committed, pcs) = dense_setup(prepared, modulus, security)?;
         let claim = opening_claim(prepared, &params, rows, cols, target)?;
         let state = build_verifier(SESSION, &tag, &proof.transcript);
         let verifier = BitZVerifier::new(params, WINDOW);
@@ -532,5 +721,57 @@ pub(super) fn verify_opening<T: Transcript + Send>(
             verifier.verify_virtual(&statement, &pcs, Root(commitment.root), state, ood_claim)
         }
         .map_err(|e| error(format!("bitz verify: {e:?}")))
+    }
+}
+
+#[cfg(test)]
+mod round1_tests {
+    use super::*;
+    use num_bigint::BigUint;
+
+    struct Xorshift(u64);
+    impl Xorshift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below_2_126(&mut self) -> u128 {
+            ((u128::from(self.next()) << 64) | u128::from(self.next())) >> 2
+        }
+    }
+
+    fn big(value: &U384) -> BigUint {
+        BigUint::from_bytes_le(value.to_le_bytes().as_ref())
+    }
+
+    /// Round 1's value is the claim over the integers, bit by bit, and its
+    /// residues are the naive ones (weights up to `2^126 − 1`, so the halves
+    /// and the recombination carry across the 64- and 128-bit boundaries).
+    #[test]
+    fn round1_value_is_the_exact_integer_claim() {
+        let shape = Shape::new(10, 3).unwrap();
+        let mut rng = Xorshift(0x0123_4567_89ab_cdef);
+        let mut rows: Vec<u128> = (0..shape.rows()).map(|_| rng.below_2_126()).collect();
+        rows[0] = (1u128 << 126) - 1;
+        let cols: Vec<u128> = (0..shape.columns()).map(|_| rng.below_2_126()).collect();
+        let mut columns: Vec<Vec<u64>> = (0..shape.columns())
+            .map(|_| (0..shape.rows() / 64).map(|_| rng.next()).collect())
+            .collect();
+        columns[0].iter_mut().for_each(|word| *word = u64::MAX);
+        let mut naive = BigUint::from(0u8);
+        for (j, column) in columns.iter().enumerate() {
+            for (i, &w) in rows.iter().enumerate() {
+                if column[i / 64] >> (i % 64) & 1 == 1 {
+                    naive += BigUint::from(w) * BigUint::from(cols[j]);
+                }
+            }
+        }
+        let value = round1_value(&shape, &columns, &rows, &cols);
+        assert_eq!(big(&value), naive);
+        for q in [(1u128 << 113) - 199, (1u128 << 125) + 1, 3] {
+            assert_eq!(BigUint::from(reduce_value(&value, q)), &naive % BigUint::from(q));
+        }
     }
 }

@@ -282,6 +282,10 @@ struct BitzDetails {
     /// The warm-up proof's encoded length by part (`Sha256EcdsaProof::size_breakdown`).
     #[serde(skip_serializing_if = "Option::is_none")]
     size_parts: Option<Vec<(String, usize)>>,
+    /// Round 1's grinding nonce under a reduced modulus (Strategy 2): the
+    /// smallest valid nonce, so the search hashed `nonce + 1` candidates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    round1_nonce: Option<u64>,
     security: Value,
     circuit: Value,
 }
@@ -333,6 +337,10 @@ struct ResultRecord<'a, D> {
     /// The projection modulus is split ([`bitz::piop::spartan::ecdsa_sha256`]'s
     /// `with_split_modulus`): `q ∈ [2^125, 2^126)`, row weights in halves.
     split_modulus: bool,
+    /// Strategy 2 (`with_reduced_modulus`): `q_1 ∈ [2^125, 2^126)` for the
+    /// PIOP, Round 1 re-projects the claim to `q_2` below the opening's
+    /// no-wrap bound, one batch of grand products.
+    reduce_modulus: bool,
     /// The statement's curve and the exact verifier circuit this row ran,
     /// so no two rows are compared without the runner checking both.
     curve: &'a str,
@@ -374,6 +382,7 @@ fn result_record<'a, D>(
         method: &args.method,
         opener: OPENER.get().copied().unwrap_or("bitz"),
         split_modulus: SPLIT_MODULUS.get().copied().unwrap_or(false),
+        reduce_modulus: REDUCE_MODULUS.get().copied().unwrap_or(false),
         curve: &args.curve,
         circuit_profile,
         zk: false,
@@ -422,6 +431,9 @@ const SPARTAN_CIRCUIT_PROFILE: &str = "sha256-chain-p256/spartan2-t256/v1";
 static OPENER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 /// Whether the run's relation drew a split modulus (`BITZ_ECDSA_MODULUS=split`).
 static SPLIT_MODULUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// Whether the run's relation reduced its modulus in Round 1
+/// (`BITZ_ECDSA_MODULUS=reduce`).
+static REDUCE_MODULUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// The logarithmic opening's knobs: fold-bit ladder, recursive split, claim
 /// rows, fold commitment floor.
@@ -525,14 +537,16 @@ fn bitz(args: &Args, fixture: &Fixture, mode: OuterMode) -> Result<()> {
             .and_then(|p| {
                 let p = match std::env::var("BITZ_ECDSA_MODULUS").as_deref() {
                     Ok("split") => p.with_split_modulus()?,
+                    Ok("reduce") => p.with_reduced_modulus()?,
                     Ok("default") | Err(_) => p,
                     Ok(other) => {
                         return Err(Sha256EcdsaError(format!(
-                            "BITZ_ECDSA_MODULUS={other}: expected split or default"
+                            "BITZ_ECDSA_MODULUS={other}: expected split, reduce or default"
                         )));
                     }
                 };
                 let _ = SPLIT_MODULUS.set(p.split_modulus());
+                let _ = REDUCE_MODULUS.set(p.reduce_modulus());
                 Ok(p)
             })
     })?;
@@ -650,6 +664,7 @@ fn bitz(args: &Args, fixture: &Fixture, mode: OuterMode) -> Result<()> {
                     phases_seconds: phases,
                     verify_phases_seconds: verify_phases,
                     size_parts,
+                    round1_nonce: proof.round1_nonce(),
                     security: json!({"model": "round-by-round-economic", "economic_bits": security.compute_economic_security_bits(),
                     "statistical_bits_lower_bound": security.compute_statistical_security_bits(), "projection_bits": prepared.projection_bits(),
                     // Each challenge block: raw soundness bits, proof-of-work bits, occurrences per proof.
@@ -866,6 +881,7 @@ mod reporting_tests {
                 phases_seconds: vec![("commit".into(), 0.003)],
                 verify_phases_seconds: vec![],
                 size_parts: None,
+                round1_nonce: None,
                 security: json!({"bits":100}),
                 circuit: json!({}),
             },

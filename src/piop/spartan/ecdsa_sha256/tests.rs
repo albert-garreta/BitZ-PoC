@@ -1146,6 +1146,127 @@ fn split_modulus_proves_at_128_bits_with_little_grinding() {
     }
 }
 
+/// Strategy 2 (`with_reduced_modulus`) at 2^7: the PIOP modulus from
+/// `[2^125, 2^126)` (Spartan blocks grind at most 12 bits) and Round 1's prime
+/// from `[2^106, q_max]` with `q_max` the 14-row fold gate's largest modulus;
+/// against a `2^274` defect (2^22 claim cells, `(q_1 − 1)^2 < 2^252`) at most
+/// two of those primes divide it, so the draw errs with probability at most
+/// `2^-106.6` and grinds 22 bits at λ = 128.
+#[test]
+fn reduced_modulus_grinds_22_bits_before_round1_at_2_7() {
+    use crate::ligerito_flock::LigeritoSelection;
+    let prepared =
+        prepare_sha256_ecdsa_on(EcdsaCircuit::Secp256k1BiniusMatched, 7, 128, OuterMode::Split)
+            .unwrap()
+            .with_ligerito(LigeritoSelection::CustomJohnsonExt { log_inv_rate: 3, initial_k: 4 })
+            .unwrap()
+            .with_reduced_modulus()
+            .unwrap();
+    assert!(prepared.reduce_modulus());
+    assert_eq!(prepared.projection_bits(), 126);
+    assert_eq!(prepared.opening_rows(), 14);
+    assert_eq!(prepared.opening_claim_bits(), 22);
+    let (min, max) = prepared.round1_interval();
+    assert_eq!(min, 1u128 << 106);
+    let gate = (1u128 << 14) + 1;
+    assert!((max - 1).checked_mul(gate).unwrap() <= u128::MAX - 1);
+    assert!(max.checked_mul(gate).is_none_or(|v| v > u128::MAX - 1));
+    let security = prepared.security().unwrap();
+    assert!(security.compute_economic_security_bits() >= 128.0 - 1e-9);
+    let round1 = security.blocks.iter().find(|b| b.label == "round1-prime").unwrap();
+    assert_eq!(round1.grinding_bits, 22);
+    assert!(-round1.failure_probability_bound.log2() > 106.6);
+    for block in &security.blocks {
+        if ["prime+tau", "rho+sigma+gamma", "outer-round", "inner-round"].contains(&block.label.as_str()) {
+            assert!(block.grinding_bits <= 12, "{} grinds {} bits", block.label, block.grinding_bits);
+        }
+    }
+    // The split and reduced modes exclude each other.
+    assert!(prepared.with_split_modulus().is_err());
+}
+
+/// Strategy 2 end to end at 128 bits with the GF(2^256) Ligerito opening:
+/// structured (2^7) and dense (2^8) openings, codec round trip, and the
+/// verifier refuses a shifted Round-1 value, a wrong nonce and a missing
+/// Round 1.
+#[test]
+#[ignore = "end-to-end SHA-256 + ECDSA with Round 1 (Strategy 2); run with --ignored"]
+fn reduced_modulus_proves_at_128_bits() {
+    use crate::ligerito_flock::LigeritoSelection;
+    use crate::transcript::Blake3Transcript;
+    use crypto_bigint::U384;
+    for i in [7usize, 8] {
+        let (statement, message) = secp256k1_fixture_at(i as u8);
+        let prepared =
+            prepare_sha256_ecdsa_on(EcdsaCircuit::Secp256k1BiniusMatched, i, 128, OuterMode::Split)
+                .unwrap()
+                .with_ligerito(LigeritoSelection::CustomJohnsonExt { log_inv_rate: 3, initial_k: 4 })
+                .unwrap()
+                .with_reduced_modulus()
+                .unwrap();
+        let witness = generate_sha256_ecdsa_witness(&prepared, &statement, &message).unwrap();
+        let hint = commit_sha256_ecdsa(&prepared, &witness).unwrap();
+        let proof =
+            prove_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &witness, &hint, 4)
+                .unwrap();
+        assert!(proof.modulus >= 1u128 << 125 && proof.modulus < 1u128 << 126, "2^{i}");
+        assert!(proof.round1.is_some(), "2^{i}");
+        let bytes = proof.to_bytes();
+        let decoded = Sha256EcdsaProof::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.to_bytes(), bytes);
+        let verify = |p: &Sha256EcdsaProof| {
+            verify_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &hint.commitment, p)
+        };
+        verify(&decoded).unwrap();
+        let mut bad = decoded.clone();
+        let round1 = bad.round1.as_mut().unwrap();
+        let shifted = U384::from_le_slice(&round1.value).wrapping_add(&U384::ONE);
+        round1.value.copy_from_slice(shifted.to_le_bytes().as_ref());
+        assert!(verify(&bad).is_err(), "2^{i}: Round-1 value + 1");
+        let mut bad = decoded.clone();
+        bad.round1.as_mut().unwrap().nonce ^= 1;
+        assert!(verify(&bad).is_err(), "2^{i}: Round-1 nonce");
+        let mut bad = decoded.clone();
+        bad.round1 = None;
+        assert!(verify(&bad).is_err(), "2^{i}: no Round 1");
+        eprintln!("REDUCE i={i} bytes={}", bytes.len());
+    }
+}
+
+/// At λ = 100 Round 1 needs no grinding, so a value shifted by `q_1` passes
+/// the range and residue checks and the (empty) boundary: the opening, over
+/// the prime the shifted value draws, must refuse it.
+#[test]
+#[ignore = "end-to-end SHA-256 + ECDSA with Round 1 (Strategy 2); run with --ignored"]
+fn reduced_modulus_refuses_a_value_shifted_by_the_modulus() {
+    use crate::transcript::Blake3Transcript;
+    use crypto_bigint::U384;
+    let (statement, message) = secp256k1_fixture_at(7);
+    let prepared =
+        prepare_sha256_ecdsa_on(EcdsaCircuit::Secp256k1BiniusMatched, 7, 100, OuterMode::Split)
+            .unwrap()
+            .with_reduced_modulus()
+            .unwrap();
+    let security = prepared.security().unwrap();
+    let round1 = security.blocks.iter().find(|b| b.label == "round1-prime").unwrap();
+    assert_eq!(round1.grinding_bits, 0);
+    let witness = generate_sha256_ecdsa_witness(&prepared, &statement, &message).unwrap();
+    let hint = commit_sha256_ecdsa(&prepared, &witness).unwrap();
+    let proof =
+        prove_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &witness, &hint, 4)
+            .unwrap();
+    let verify = |p: &Sha256EcdsaProof| {
+        verify_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &hint.commitment, p)
+    };
+    verify(&proof).unwrap();
+    let mut bad = proof.clone();
+    let round1 = bad.round1.as_mut().unwrap();
+    let shifted = U384::from_le_slice(&round1.value).wrapping_add(&U384::from_u128(proof.modulus));
+    round1.value.copy_from_slice(shifted.to_le_bytes().as_ref());
+    let error = verify(&bad).unwrap_err();
+    assert!(!error.to_string().contains("Round 1"), "the shift must pass Round 1's checks: {error}");
+}
+
 /// Grinding cost per hash (`HASHRATE` lines): the Spartan boundary search,
 /// sixteen 20-bit searches on one thread and on ten. A search's work is its
 /// smallest valid nonce plus one, a draw with mean `2^bits`.

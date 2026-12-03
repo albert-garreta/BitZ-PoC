@@ -634,6 +634,12 @@ pub struct PreparedSha256Ecdsa {
     /// takes its row weights in halves ([`crate::bitz::split`]); see
     /// [`PreparedSha256Ecdsa::with_split_modulus`].
     pub(crate) split_modulus: bool,
+    /// Strategy 2 of the paper's §B.3: the projection modulus `q_1` is drawn
+    /// from `[2^125, 2^126)` and the opening's Round 1 lifts the terminal
+    /// claim to the integers and re-projects it to a prime `q_2` below the
+    /// opening's no-wrap bound; see
+    /// [`PreparedSha256Ecdsa::with_reduced_modulus`].
+    pub(crate) reduce_modulus: bool,
 }
 
 /// How the dense (virtual) BitZ opening carries its `2^s` column folds.
@@ -735,7 +741,7 @@ impl PreparedSha256Ecdsa {
     /// opening's integer folds below the generator's order,
     /// `(2^t + 1)(q - 1) < 2^128 - 1` for `2^t` claim rows, i.e. `b = 127 - t`.
     pub(crate) fn modulus_bits(&self) -> u32 {
-        if self.split_modulus {
+        if self.split_modulus || self.reduce_modulus {
             return SPLIT_MODULUS_BITS;
         }
         let t = match &self.bitz {
@@ -754,8 +760,8 @@ impl PreparedSha256Ecdsa {
         mu_ladder: crate::bitz::logarithmic::MuLadder,
         a: Option<usize>,
     ) -> Result<Self, super::Sha256EcdsaError> {
-        if self.split_modulus {
-            return Err(error("BitZ logarithmic does not take a split modulus"));
+        if self.split_modulus || self.reduce_modulus {
+            return Err(error("BitZ logarithmic does not take a split or reduced modulus"));
         }
         self.dense_opening = DenseOpening::Log { mu_ladder, a, min_mu_log_bits: None };
         Ok(self)
@@ -826,6 +832,9 @@ impl PreparedSha256Ecdsa {
         if matches!(self.dense_opening, DenseOpening::Log { .. }) {
             return Err(error("BitZ logarithmic does not take a split modulus"));
         }
+        if self.reduce_modulus {
+            return Err(error("a split modulus excludes Round 1's reduction"));
+        }
         self.split_modulus = true;
         if self.bitz.is_none() {
             let bits = self.h_layout.row_vars + self.h_layout.col_vars;
@@ -842,6 +851,62 @@ impl PreparedSha256Ecdsa {
     /// Whether [`Self::with_split_modulus`] is on.
     pub fn split_modulus(&self) -> bool {
         self.split_modulus
+    }
+
+    /// Strategy 2 of the paper's §B.3: draws the projection modulus `q_1`
+    /// from `[2^125, 2^126)`, so the Spartan side's challenge terms clear 128
+    /// bits with a few bits of grinding, and runs the opening's Round 1
+    /// (Construction 3.4): the prover sends the terminal claim's value `T`
+    /// over the integers (row and column weights lifted to `[0, q_1)`), the
+    /// verifier checks `0 <= T <= cells·(q_1 − 1)^2` and `T ≡ target (mod
+    /// q_1)`, and after a grinding boundary both draw `q_2` from
+    /// [`Self::round1_interval`] and open the claim reduced mod `q_2` with one
+    /// batch of grand products. Refused with BitZ logarithmic or a split
+    /// modulus.
+    pub fn with_reduced_modulus(mut self) -> Result<Self, super::Sha256EcdsaError> {
+        if matches!(self.dense_opening, DenseOpening::Log { .. }) {
+            return Err(error("BitZ logarithmic does not take a reduced modulus"));
+        }
+        if self.split_modulus {
+            return Err(error("a reduced modulus excludes the split one"));
+        }
+        self.reduce_modulus = true;
+        self.security()?;
+        Ok(self)
+    }
+
+    /// Whether [`Self::with_reduced_modulus`] is on.
+    pub fn reduce_modulus(&self) -> bool {
+        self.reduce_modulus
+    }
+
+    /// Row variables `t` of the opening's claim grid.
+    pub(crate) fn opening_rows(&self) -> usize {
+        match &self.bitz {
+            Some(chained) => chained.layout.row_vars,
+            None => self.h_layout.row_vars,
+        }
+    }
+
+    /// Row and column variables of the opening's claim grid.
+    pub(crate) fn opening_claim_bits(&self) -> usize {
+        match &self.bitz {
+            Some(chained) => chained.layout.row_vars + chained.layout.col_vars,
+            None => self.h_layout.row_vars + self.h_layout.col_vars,
+        }
+    }
+
+    /// Round 1's prime interval under [`Self::with_reduced_modulus`]:
+    /// `[2^{b−8}, q_max]`, where `q_max` is the largest `q` with
+    /// `(q − 1)(2^t + 1) <= 2^128 − 2` (the opening's fold gate for `2^t`
+    /// claim rows, so every fold stays below the generator's order) and `b`
+    /// its bit length. Not dyadic: the pool reaches the gate itself, about
+    /// `2^{128 − t}` (`q_max < 2^114` for 14 rows).
+    pub(crate) fn round1_interval(&self) -> (u128, u128) {
+        let t = self.opening_rows() as u32;
+        let max = (u128::MAX - 1) / ((1u128 << t) + 1) + 1;
+        let bits = 128 - max.leading_zeros();
+        (1u128 << (bits - 8), max)
     }
 
     /// The projection modulus's bit width `b` (`q ∈ [2^{b−1}, 2^b)`).
@@ -1063,6 +1128,7 @@ pub fn prepare_sha256_ecdsa_on(
         dense_opening: DenseOpening::Folds,
         structured_extra_rows: 0,
         split_modulus: false,
+        reduce_modulus: false,
     };
     prepared.bitz = match prepared.chained_geometry() {
         Ok(chained) if chained.geometry.instances <= STRUCTURED_DEFAULT_INSTANCES => Some(chained),
