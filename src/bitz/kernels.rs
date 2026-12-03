@@ -1145,6 +1145,16 @@ pub(crate) mod neon {
         }
     }
 
+    /// The byte indices of positions `8i..8i + 8` as one word, position
+    /// `8i + k`'s at bits `8k..8k + 8`. The scatters are bound by their
+    /// loads and stores, so the eight indices come in with one load and are
+    /// taken apart with shifts instead of costing a byte load each.
+    #[inline(always)]
+    fn index_word(idx: &[u8; 64], i: usize) -> u64 {
+        let (words, _) = idx.as_chunks::<8>();
+        u64::from_le_bytes(words[i])
+    }
+
     pub(crate) fn scatter_add(bucket: &mut [Gf], idx: &[u8; 64], eq_t: &[Gf]) {
         assert_eq!(eq_t.len(), 64);
         assert!(bucket.len() >= 256);
@@ -1154,17 +1164,13 @@ pub(crate) mod neon {
         // positions are below 64.
         unsafe {
             let base = bucket.as_mut_ptr().cast::<u64>();
-            let mut m = 0usize;
-            while m < 64 {
-                let i0 = *idx.get_unchecked(m) as usize;
-                let i1 = *idx.get_unchecked(m + 1) as usize;
-                let p0 = base.add(2 * i0);
-                let e0 = ld(eq_t.get_unchecked(m));
-                vst1q_u64(p0, veorq_u64(vld1q_u64(p0), e0));
-                let p1 = base.add(2 * i1);
-                let e1 = ld(eq_t.get_unchecked(m + 1));
-                vst1q_u64(p1, veorq_u64(vld1q_u64(p1), e1));
-                m += 2;
+            for i in 0..8 {
+                let word = index_word(idx, i);
+                for k in 0..8 {
+                    let p = base.add(2 * ((word >> (8 * k)) & 0xFF) as usize);
+                    let e = ld(eq_t.get_unchecked(8 * i + k));
+                    vst1q_u64(p, veorq_u64(vld1q_u64(p), e));
+                }
             }
         }
     }
@@ -1175,19 +1181,15 @@ pub(crate) mod neon {
         // SAFETY: as `scatter_add`, for four distinct buckets (four `&mut`).
         unsafe {
             let base: [*mut u64; 4] = buckets.map(|b| b.as_mut_ptr().cast::<u64>());
-            let mut m = 0usize;
-            while m < 64 {
-                let e0 = ld(eq_t.get_unchecked(m));
-                let e1 = ld(eq_t.get_unchecked(m + 1));
-                for j in 0..4 {
-                    let p0 = base[j].add(2 * *idx.get_unchecked(j).get_unchecked(m) as usize);
-                    vst1q_u64(p0, veorq_u64(vld1q_u64(p0), e0));
+            for i in 0..8 {
+                let words: [u64; 4] = std::array::from_fn(|j| index_word(&idx[j], i));
+                for k in 0..8 {
+                    let e = ld(eq_t.get_unchecked(8 * i + k));
+                    for j in 0..4 {
+                        let p = base[j].add(2 * ((words[j] >> (8 * k)) & 0xFF) as usize);
+                        vst1q_u64(p, veorq_u64(vld1q_u64(p), e));
+                    }
                 }
-                for j in 0..4 {
-                    let p1 = base[j].add(2 * *idx.get_unchecked(j).get_unchecked(m + 1) as usize);
-                    vst1q_u64(p1, veorq_u64(vld1q_u64(p1), e1));
-                }
-                m += 2;
             }
         }
     }
