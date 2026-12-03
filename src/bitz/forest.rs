@@ -595,12 +595,12 @@ impl<'a> Forest<'a> {
         y: usize,
         y_bits: usize,
         g: usize,
-        nib: Option<(&NibbleRows, &[Selector; 4])>,
+        nib: Option<(&NibbleRows, &[Selector; 2])>,
         idx: &mut [[u8; 64]; 4],
     ) {
         if let Some((rows, sel)) = nib {
             // The last round's rows are below `2^{t−4}`: `q = 0`.
-            nibble::select(rows.block(y, g), sel, idx);
+            nibble::select_pairs(rows.block(y, g), sel, idx);
             return;
         }
         let corner_y = |corner: usize| y | ((corner & 1) << y_bits);
@@ -1423,11 +1423,19 @@ impl<'a> Forest<'a> {
         for g in 0..groups {
             let eq_g = &eq_t[g << 6..(g + 1) << 6];
             if let Some((rows, BitSelectors::Tuple(sel))) = nib {
-                nibble::select(rows.block(yr, g), core::array::from_ref(&sel[q]), &mut tuple);
+                nibble::select(
+                    rows.block(yr, g),
+                    core::array::from_ref(&sel[q]),
+                    &mut tuple,
+                );
                 kernels::scatter_add(&mut bk.tuples, &tuple[0], eq_g);
             } else if let Some((rows, BitSelectors::Pairs(sel))) = nib {
-                nibble::select(rows.block(yr, g), sel, &mut pair);
-                kernels::scatter_add4([&mut bk.ll, &mut bk.hh, &mut bk.lh, &mut bk.hl], &pair, eq_g);
+                nibble::select_pairs(rows.block(yr, g), sel, &mut pair);
+                kernels::scatter_add4(
+                    [&mut bk.ll, &mut bk.hh, &mut bk.lh, &mut bk.hl],
+                    &pair,
+                    eq_g,
+                );
             } else if nb <= 2 {
                 // Tuple byte: corner `i`'s pattern at bits `i·nb..`.
                 words = [0u64; 8];
@@ -2110,11 +2118,21 @@ mod tests {
                                     (want[1][m] & 0xF0) | (want[0][m] & 0x0F)
                                 });
                                 let mut got = [[0u8; 64]; 4];
-                                nibble::select(rows.block(yr, g), sel, &mut got);
+                                nibble::select_pairs(rows.block(yr, g), sel, &mut got);
                                 assert_eq!(
                                     got,
                                     [want[0], want[1], lh, hl],
                                     "pairs t={t} s={s} ell={ell} j={j} y={y} g={g}"
+                                );
+                                let mut portable = [[0u8; 64]; 4];
+                                nibble::select_pairs_portable(
+                                    rows.block(yr, g),
+                                    sel,
+                                    &mut portable,
+                                );
+                                assert_eq!(
+                                    portable, got,
+                                    "portable pairs t={t} s={s} ell={ell} j={j} y={y} g={g}"
                                 );
                             }
                         }

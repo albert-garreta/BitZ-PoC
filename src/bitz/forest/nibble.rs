@@ -273,6 +273,40 @@ pub(crate) fn select<const K: usize>(
     }
 }
 
+/// The four pair bytes `ll, hh, lh, hl` of a width-4 bit round, with `sel`
+/// the selectors of `ll` and `hh` (each its O pattern low and its E pattern
+/// high). `lh` is `ll`'s E nibble with `hh`'s O nibble and `hl` the other
+/// way round, so those two are merged from the first two by a bit select
+/// instead of being selected again: two selections where four were made.
+#[inline(always)]
+pub(crate) fn select_pairs(block: &[u16; 64], sel: &[Selector; 2], out: &mut [[u8; 64]; 4]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    neon::select_pairs(block, sel, out);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    select_pairs_portable(block, sel, out);
+}
+
+/// [`select_pairs`] one entry at a time: the portable path (on aarch64
+/// `neon::select_pairs`, which the tests compare with it).
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    allow(dead_code)
+)]
+#[inline(always)]
+pub(super) fn select_pairs_portable(
+    block: &[u16; 64],
+    sel: &[Selector; 2],
+    out: &mut [[u8; 64]; 4],
+) {
+    let [ll, hh, lh, hl] = out;
+    for m in 0..64 {
+        ll[m] = sel[0].apply(block[m]);
+        hh[m] = sel[1].apply(block[m]);
+        lh[m] = (ll[m] & 0xF0) | (hh[m] & 0x0F);
+        hl[m] = (hh[m] & 0xF0) | (ll[m] & 0x0F);
+    }
+}
+
 /// `a`'s selection by `sa` ORed with `b`'s by `sb` (the paired first bit
 /// round, whose tuple byte holds two adjacent rows).
 #[inline(always)]
@@ -316,8 +350,9 @@ pub(crate) enum BitSelectors {
     Paired(Vec<[Selector; 2]>),
     /// `nb ≤ 2`: the tuple byte, per `q`.
     Tuple(Vec<Selector>),
-    /// `nb = 4` (`q = 0`): the `ll`, `hh`, `lh`, `hl` pair bytes.
-    Pairs([Selector; 4]),
+    /// `nb = 4` (`q = 0`): the `ll` and `hh` pair bytes ([`select_pairs`]
+    /// merges `lh` and `hl` from them).
+    Pairs([Selector; 2]),
 }
 
 impl BitSelectors {
@@ -357,7 +392,7 @@ impl BitSelectors {
             let pair = |o: usize, e: usize| {
                 Selector::new(corner_bits(0, o, 0).chain(corner_bits(0, e, 4)))
             };
-            Self::Pairs([pair(2, 0), pair(3, 1), pair(3, 0), pair(2, 1)])
+            Self::Pairs([pair(2, 0), pair(3, 1)])
         }
     }
 }
@@ -648,6 +683,43 @@ mod neon {
                     );
                     vst1q_u8(out[i].as_mut_ptr().add(16 * c), v);
                 }
+            }
+        }
+    }
+
+    /// [`super::select_pairs`]: `ll` and `hh` as [`select`] makes them,
+    /// then `lh` and `hl` with one `BSL` each (high nibble from the first
+    /// operand, low nibble from the second).
+    #[inline(always)]
+    pub(super) fn select_pairs(block: &[u16; 64], sel: &[Selector; 2], out: &mut [[u8; 64]; 4]) {
+        // SAFETY: `block` is 128 bytes, each `out[i]` 64; every access
+        // below is at an offset `< 128` / `< 64` in 16-byte steps.
+        unsafe {
+            let tables: [[core::arch::aarch64::uint8x16_t; 4]; 2] = std::array::from_fn(|i| {
+                std::array::from_fn(|n| vld1q_u8(sel[i].tables[n].as_ptr()))
+            });
+            let mask = vdupq_n_u8(0x0F);
+            let high = vdupq_n_u8(0xF0);
+            let src = block.as_ptr().cast::<u8>();
+            for c in 0..4 {
+                let b0 = vld1q_u8(src.add(32 * c));
+                let b1 = vld1q_u8(src.add(32 * c + 16));
+                let lo = vuzp1q_u8(b0, b1);
+                let hi = vuzp2q_u8(b0, b1);
+                let n0 = vandq_u8(lo, mask);
+                let n1 = vshrq_n_u8(lo, 4);
+                let n2 = vandq_u8(hi, mask);
+                let n3 = vshrq_n_u8(hi, 4);
+                let [ll, hh] = tables.map(|t| {
+                    vorrq_u8(
+                        vorrq_u8(vqtbl1q_u8(t[0], n0), vqtbl1q_u8(t[1], n1)),
+                        vorrq_u8(vqtbl1q_u8(t[2], n2), vqtbl1q_u8(t[3], n3)),
+                    )
+                });
+                vst1q_u8(out[0].as_mut_ptr().add(16 * c), ll);
+                vst1q_u8(out[1].as_mut_ptr().add(16 * c), hh);
+                vst1q_u8(out[2].as_mut_ptr().add(16 * c), vbslq_u8(high, ll, hh));
+                vst1q_u8(out[3].as_mut_ptr().add(16 * c), vbslq_u8(high, hh, ll));
             }
         }
     }
