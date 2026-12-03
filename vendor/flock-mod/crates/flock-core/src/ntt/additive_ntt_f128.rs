@@ -141,6 +141,14 @@ impl LayerTwiddles<'_> {
     /// The twiddle of the next block.
     #[inline]
     pub(crate) fn take(&mut self) -> Gf128 {
+        // The layer has `2^span.len()` blocks. Past the last one neither the
+        // walk nor the span sum gives a twiddle of the layer.
+        debug_assert!(
+            self.span.len() >= usize::BITS as usize || self.block >> self.span.len() == 0,
+            "twiddle of block {} past the last block of a layer of 2^{} blocks",
+            self.block,
+            self.span.len()
+        );
         if !self.walk {
             let twiddle = span_get(self.span, self.block);
             self.block += 1;
@@ -528,8 +536,8 @@ impl AdditiveNttF128 {
         // load/store count for those layers — the deep pass is compute-bound,
         // not DRAM-bound, so in-cache traffic and instruction count are what
         // matter). The three deepest layers stay single-layer: their twiddles
-        // are all half-width (see `mul_polynomial_u64`) and the fast path in
-        // `butterfly_interleaved_block` beats fusion's general muls.
+        // are all half-width (see `kernels::butterfly_rows_half_width`) and the
+        // fast path in `butterfly_interleaved_block` beats fusion's general muls.
         // `NTT_DEEP_NOFUSE` restores per-layer sweeps (A/B).
         let fuse = !NTT_DEEP_NOFUSE.load(std::sync::atomic::Ordering::Relaxed)
             && std::env::var("NTT_DEEP_NOFUSE").is_err();
@@ -610,7 +618,7 @@ impl AdditiveNttF128 {
         // The deep pass is a parallel-for over independent ~2 MB sub-groups
         // with no barrier between layers — measured ~80% PMULL-compute-bound at
         // m=30 (one streaming pass of traffic, 11 in-cache layers). Unlike the
-        // barrier-per-block top passes, it drains cleanly around slow cores,
+        // top passes, each ending on a barrier, it drains cleanly around slow cores,
         // and the E-cores have PMULL too — so large transforms hop to the
         // all-core (P+E) pool. Pool choice cannot change output bits (each
         // sub-group is written deterministically). Gate: enough sub-groups to
@@ -1418,13 +1426,15 @@ mod tests {
     /// small-transform path walk the twiddles, is byte-identical to the
     /// scalar reference (span sums): shapes with fused and single top
     /// layers, a fused deep pass ending on single layers, sub-groups whose
-    /// first deep layer is already a half-width one, and start layers 0..=2,
-    /// at 1 and 4 threads (the thread count moves the top/deep split, and
-    /// above one thread the blocks of a top pass run as one region).
+    /// first deep layer is already a half-width one, and start layers 0..=2
+    /// and 4, at 1, 4 and 7 threads (the thread count, rounded up to a power
+    /// of two, moves the top/deep split and which deep passes hand out their
+    /// blocks as tasks, and above one thread the blocks of a top pass run as
+    /// one region).
     #[test]
     fn interleaved_from_layer_matches_scalar() {
         let mut rng = Rng::new(0x5CED);
-        for threads in [1usize, 4] {
+        for threads in [1usize, 4, 7] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
@@ -1439,7 +1449,8 @@ mod tests {
                 (16, 16, 1),
                 // At 4 threads the deep pass of the last four shapes hands out
                 // its sub-groups' blocks as tasks of their own (see
-                // `DEEP_SPLIT_MIN_BYTES`); this one starts below the top layers.
+                // `DEEP_SPLIT_MIN_BYTES`), at 7 threads that of the last two;
+                // this one starts below the top layers.
                 (16, 16, 4),
             ] {
                 let ntt = AdditiveNttF128::standard(log_d);
