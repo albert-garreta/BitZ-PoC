@@ -202,18 +202,30 @@ impl<C: RingOps, const E: usize> FixedBasePow<C, E> {
             assert!(E > 0);
         }
         assert!((1..=16).contains(&window), "window must be in 1..=16");
-        let mut rows = Vec::with_capacity((64 * E).div_ceil(window));
+        let count = (64 * E).div_ceil(window);
+        // Row `i` is `1, p, p^2, ...` for `p = base^(2^(window * i))`: a chain of
+        // multiplications by `p`. The chains advance together, one entry of
+        // every row per step, so that the multiplications of a step do not wait
+        // on each other, as one row's do.
+        let mut powers = Vec::with_capacity(count);
         let mut power = base;
-        for _ in 0..(64 * E).div_ceil(window) {
-            let mut row = Vec::with_capacity(1 << window);
-            let mut value = field.one();
-            for _ in 0..1 << window {
-                row.push(value);
-                value = field.mul(&value, &power);
-            }
-            rows.push(row);
+        for _ in 0..count {
+            powers.push(power);
             for _ in 0..window {
                 power = field.square(&power);
+            }
+        }
+        let mut rows: Vec<Vec<C::Elem>> = (0..count)
+            .map(|_| {
+                let mut row = Vec::with_capacity(1 << window);
+                row.push(field.one());
+                row
+            })
+            .collect();
+        for d in 1..1usize << window {
+            for (row, power) in rows.iter_mut().zip(&powers) {
+                let value = field.mul(&row[d - 1], power);
+                row.push(value);
             }
         }
         Self {
