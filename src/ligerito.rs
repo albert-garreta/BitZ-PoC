@@ -603,27 +603,68 @@ pub(crate) fn xi_combined_rows_packed(
     // Group-OUTER accumulation per output chunk: each group's positions
     // stream sequentially, its 32 KB table stays L1-hot, and the chunk's
     // output slots are L1-resident RMW — no cross-group pointer chases in
-    // the inner loop and no 256-deep serial add chain per output.
+    // the inner loop and no 256-deep serial add chain per output. Two
+    // groups share each pass over the chunk: half the output RMW, with
+    // 64 KB of tables hot.
+    let chunk_rows = combine_chunk_rows();
     let mut m = vec![Gf::zero(); len];
-    cfg_chunks_mut!(m, 1 << 10)
+    cfg_chunks_mut!(m, chunk_rows)
         .enumerate()
         .for_each(|(ci, chunk)| {
-            let base = ci << 10;
-            for (g, tg) in tables.iter().enumerate() {
-                let src = &packed_cols[g][base..base + chunk.len()];
-                for (slot, &x) in chunk.iter_mut().zip(src.iter()) {
+            let (base, n) = (ci * chunk_rows, chunk.len());
+            let source = |g: usize| &packed_cols[g][base..base + n];
+            let table = |g: usize| -> &[Gf; 8 << 8] {
+                tables[g].as_slice().try_into().expect("eight byte tables")
+            };
+            let mut g = 0;
+            while g + 1 < groups {
+                let (t0, t1) = (table(g), table(g + 1));
+                for ((slot, &x0), &x1) in chunk.iter_mut().zip(source(g)).zip(source(g + 1)) {
+                    if x0 | x1 == 0 {
+                        continue;
+                    }
+                    *slot += byte_table_sum(t0, x0) + byte_table_sum(t1, x1);
+                }
+                g += 2;
+            }
+            if g < groups {
+                let tg = table(g);
+                for (slot, &x) in chunk.iter_mut().zip(source(g)) {
                     if x == 0 {
                         continue;
                     }
-                    // Entry 0 of every byte table is zero, so each word takes
-                    // its eight lookups without a branch, summed in pairs to
-                    // keep the additions off one dependency chain.
-                    let b = |pos: usize| tg[(pos << 8) | ((x >> (8 * pos)) & 0xFF) as usize];
-                    *slot += ((b(0) + b(1)) + (b(2) + b(3))) + ((b(4) + b(5)) + (b(6) + b(7)));
+                    *slot += byte_table_sum(tg, x);
                 }
             }
         });
     m
+}
+
+/// `Σ_pos tg[256·pos + byte_pos(x)]` over the eight bytes of `x`. Entry 0
+/// of every byte table is zero, so a word takes its eight lookups without
+/// a branch, summed in pairs to keep the additions off one dependency
+/// chain. The fixed table length makes every index provably in bounds, so
+/// the lookups carry no bounds checks.
+#[inline(always)]
+#[allow(clippy::arithmetic_side_effects)]
+pub(crate) fn byte_table_sum(tg: &[Gf; 8 << 8], x: u64) -> Gf {
+    let b = |pos: usize| tg[(pos << 8) | ((x >> (8 * pos)) & 0xFF) as usize];
+    ((b(0) + b(1)) + (b(2) + b(3))) + ((b(4) + b(5)) + (b(6) + b(7)))
+}
+
+/// Output rows per task of [`xi_combined_rows_packed`]. Each task loads
+/// every group's tables into L1 once, so larger chunks load them less
+/// often and smaller ones spread the work over more threads. Measured on
+/// an Apple M5 Pro (6 performance + 12 slower cores): on one thread
+/// `2^11`-row chunks are 8 to 11 % faster than `2^10`-row ones from `2^11`
+/// to `2^16` rows; on more threads they are no faster at `2^16` rows and
+/// slower below. A wrong value costs speed only.
+fn combine_chunk_rows() -> usize {
+    #[cfg(feature = "parallel")]
+    if rayon::current_num_threads() > 1 {
+        return 1 << 10;
+    }
+    1 << 11
 }
 
 /// Classic 64×64 bit-matrix transpose (6 mask/shift rounds): output word
@@ -727,11 +768,21 @@ mod tests {
     }
 
     /// The packed column combination (eight branch-free byte lookups per
-    /// word) equals the per-bit reference on dense, sparse and all-zero
-    /// words, including a partial column group.
+    /// word, two column groups per pass) equals the per-bit reference on
+    /// dense, sparse and all-zero words, including a partial column group,
+    /// a lone group, many groups and several output chunks, with the chunks
+    /// of a one-thread pool and of a wider one.
     #[test]
     fn packed_combination_matches_the_bit_walk() {
-        for (t, s) in [(7usize, 3usize), (8, 6), (9, 7), (10, 8)] {
+        for (t, s) in [
+            (7usize, 3usize),
+            (8, 6),
+            (9, 7),
+            (10, 8),
+            (11, 7),
+            (12, 8),
+            (13, 6),
+        ] {
             let p = IntegerMatrixLayout {
                 row_vars: t,
                 col_vars: s,
@@ -769,11 +820,24 @@ mod tests {
                 })
                 .collect();
             let eq_xi: Vec<Gf> = (0..cols).map(|c| sample(c as u64 * 7 + 3)).collect();
+            let expected = xi_combined_rows(&p, &rows, &eq_xi);
             assert_eq!(
                 xi_combined_rows_packed(&p, &packed, &eq_xi),
-                xi_combined_rows(&p, &rows, &eq_xi),
+                expected,
                 "t={t} s={s}"
             );
+            #[cfg(feature = "parallel")]
+            {
+                let one_thread = rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .expect("one-thread pool");
+                assert_eq!(
+                    one_thread.install(|| xi_combined_rows_packed(&p, &packed, &eq_xi)),
+                    expected,
+                    "t={t} s={s}, one thread"
+                );
+            }
         }
     }
 
