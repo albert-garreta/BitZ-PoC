@@ -31,7 +31,7 @@
 
 use crate::challenger::Challenger;
 use crate::field::Gf128;
-use crate::lincheck::build_eq_table;
+use crate::lincheck::{build_eq_table, build_eq_table_into};
 use crate::merkle::{self, Hash, HashKind};
 use crate::ntt::additive_ntt_f128::AdditiveNttF128;
 use serde::{Deserialize, Serialize};
@@ -3123,6 +3123,12 @@ impl<'a> SumcheckProver<'a> {
     /// Combine the introduced basis into `combined_basis` with separation α.
     /// `combined_basis[j] += α · b_new[j]` (pointwise), `T_r += α · h_new`.
     pub fn glue(&mut self, alpha: Gf128) {
+        drop(self.glue_reclaim(alpha));
+    }
+
+    /// [`Self::glue`], handing the introduced basis buffer back to the caller
+    /// (e.g. to rebuild the next OOD `eq(z, ·)` table in the same allocation).
+    pub fn glue_reclaim(&mut self, alpha: Gf128) -> Vec<Gf128> {
         use rayon::prelude::*;
         let (b_new, h_new) = self
             .pending_glue
@@ -3142,6 +3148,7 @@ impl<'a> SumcheckProver<'a> {
                 .for_each(|(acc, &v)| *acc += alpha * v);
         }
         self.t_r += alpha * h_new;
+        b_new
     }
 
     pub fn f(&self) -> &[Gf128] {
@@ -3680,6 +3687,10 @@ where
     }
     challenger.observe_bytes(&wtns_1.root());
 
+    // One `eq(z, ·)` buffer serves every OOD sample of every level (the
+    // levels shrink): `build_eq_table_into` rebuilds the table in place.
+    let mut eq_z_buf: Vec<Gf128> = Vec::new();
+
     // OOD binding for the L1 commit: each sample evaluates f1's multilinear
     // extension at a random transcript point z ∈ F^{n1}, sends the claimed
     // value, and folds the claim `Σ_x f1(x)·eq(z,x) = y` into the running
@@ -3692,14 +3703,15 @@ where
             // Build eq(z, ·) once and fuse the MLE eval `y = f̂1(z)` into the
             // introduce round message (single pass over f1 + eq_z), instead of
             // a separate `mle_eval_inline` fold.
-            let eq_z = build_eq_table(&z);
+            build_eq_table_into(&z, &mut eq_z_buf);
+            let eq_z = std::mem::take(&mut eq_z_buf);
             let (intro, y) = sc_prover.introduce_new_with_eval(eq_z);
             challenger.observe_f128(y);
             ood_values.push(y);
             challenger.observe_f128(intro.u_0);
             challenger.observe_f128(intro.u_2);
             let beta = challenger.sample_f128();
-            sc_prover.glue(beta);
+            eq_z_buf = sc_prover.glue_reclaim(beta);
         }
         if trace {
             t_ood += _t.elapsed();
@@ -3888,14 +3900,15 @@ where
             let _t = std::time::Instant::now();
             for _ in 0..ood_count(i + 2) {
                 let z = challenger.sample_f128_vec(n_next);
-                let eq_z = build_eq_table(&z);
+                build_eq_table_into(&z, &mut eq_z_buf);
+                let eq_z = std::mem::take(&mut eq_z_buf);
                 let (intro, y) = sc_prover.introduce_new_with_eval(eq_z);
                 challenger.observe_f128(y);
                 ood_values.push(y);
                 challenger.observe_f128(intro.u_0);
                 challenger.observe_f128(intro.u_2);
                 let beta = challenger.sample_f128();
-                sc_prover.glue(beta);
+                eq_z_buf = sc_prover.glue_reclaim(beta);
             }
             if trace {
                 t_ood += _t.elapsed();
