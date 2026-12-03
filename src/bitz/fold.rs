@@ -187,18 +187,37 @@ pub fn reconstruct(claim: &LinearClaim, folds: &[u128], q: u128) -> u128 {
     weighted_sum_mod(claim.column_weights(), folds, q)
 }
 
-/// `Σ_j weights[j] · (folds[j] mod q) mod q` over `u128` words: each
-/// product as a 256-bit `(lo, hi)` pair reduced by one wide remainder,
-/// the sum kept reduced.
+/// `Σ_j weights[j] · (folds[j] mod q) mod q` over `u128` words. The
+/// products `weights[j] · folds[j]` are summed as integers, in five 64-bit
+/// limbs, and the sum is reduced once: it is congruent to the sum over the
+/// reduced folds, and fewer than `2^64` products below `2^256` stay below
+/// `2^320`. (A remainder per term — two of them, with the fold's — cost
+/// most of the reconstruction.)
 fn weighted_sum_mod(weights: &[u128], folds: &[u128], q: u128) -> u128 {
-    let modulus = NonZero::<U128>::new_unwrap(U128::from_u128(q));
-    let mut acc = U128::ZERO;
+    const LOW: u128 = u64::MAX as u128;
+    let mut acc = [0u64; 5];
     for (&weight, &fold) in weights.iter().zip(folds) {
-        let product = U128::from_u128(weight).widening_mul(&U128::from_u128(fold % q));
-        let term = U128::rem_wide_vartime(product, &modulus);
-        acc = acc.add_mod(&term, &modulus);
+        let (w0, w1) = (weight & LOW, weight >> 64);
+        let (f0, f1) = (fold & LOW, fold >> 64);
+        // weight · fold = p00 + (p01 + p10)·2^64 + p11·2^128, each below 2^128.
+        let (p00, p01, p10, p11) = (w0 * f0, w0 * f1, w1 * f0, w1 * f1);
+        // Every column is a sum of at most five values below 2^64.
+        let t0 = u128::from(acc[0]) + (p00 & LOW);
+        let t1 = u128::from(acc[1]) + (p00 >> 64) + (p01 & LOW) + (p10 & LOW) + (t0 >> 64);
+        let t2 = u128::from(acc[2]) + (p01 >> 64) + (p10 >> 64) + (p11 & LOW) + (t1 >> 64);
+        let t3 = u128::from(acc[3]) + (p11 >> 64) + (t2 >> 64);
+        acc[0] = t0 as u64;
+        acc[1] = t1 as u64;
+        acc[2] = t2 as u64;
+        acc[3] = t3 as u64;
+        acc[4] += (t3 >> 64) as u64;
     }
-    u128::from(acc)
+    // acc = top·2^256 + high·2^128 + low; reduce from the top, 128 bits at
+    // a time: `(top·2^128 + high) mod q`, then that with `low` below it.
+    let modulus = NonZero::<U128>::new_unwrap(U128::from_u128(q));
+    let pair = |hi: u64, lo: u64| U128::from_u128(u128::from(hi) << 64 | u128::from(lo));
+    let upper = U128::rem_wide_vartime((pair(acc[3], acc[2]), pair(0, acc[4])), &modulus);
+    u128::from(U128::rem_wide_vartime((pair(acc[1], acc[0]), upper), &modulus))
 }
 
 fn finish(
@@ -275,14 +294,9 @@ impl BitZVerifier {
     ) -> Result<Fold, ReceiveError> {
         claim.validate(self.params()).map_err(ReceiveError::Claim)?;
         let shape = self.params().shape();
-        let folds = (0..shape.columns())
-            .map(|_| {
-                transcript
-                    .prover_message::<[u8; 16]>()
-                    .map(u128::from_le_bytes)
-                    .map_err(|_| ReceiveError::MalformedProof)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let folds = transcript
+            .prover_u128s(shape.columns())
+            .map_err(|_| ReceiveError::MalformedProof)?;
         if folds.iter().any(|&fold| fold > self.params().fold_bound()) {
             return Err(ReceiveError::FoldOutOfRange);
         }
@@ -443,6 +457,9 @@ mod tests {
                 let raw: Vec<u128> = (0..len).map(|_| wide()).collect();
                 assert_eq!(weighted_sum_mod(&raw, &folds, q), reference(&raw, &folds, q), "raw q {q} len {len}");
             }
+            // The largest products, enough of them to carry into the top limb.
+            let top = vec![u128::MAX; 1000];
+            assert_eq!(weighted_sum_mod(&top, &top, q), reference(&top, &top, q), "top q {q}");
         }
     }
 }
