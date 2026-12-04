@@ -247,8 +247,9 @@ pub(super) fn prove(
     // `η_ood·eq(·, ζ⃗)` to the basis and `η_ood·y` to the target.
     if let Some(ood) = ood {
         let eta_ood: Gf = t.get_field_challenge(&());
-        add_ood_basis(&mut basis, &packed, &ood.point, eta_ood, None);
-        target += eta_ood * ood.y;
+        let (ood_point, ood_y) = ood.value.expect_base();
+        add_ood_basis(&mut basis, &packed, ood_point, eta_ood, None);
+        target += eta_ood * ood_y;
     }
     // Sample after all ring-switch messages. The authenticated target of this
     // independent claim is zero; a nonzero padded message cannot be discarded.
@@ -308,7 +309,7 @@ pub(super) fn verify(
         .map_err(|_| Error::Invalid("ring switch"))?;
     let eta_ood: Option<Gf> = ood.map(|claim| {
         let eta: Gf = t.get_field_challenge(&());
-        target += eta * claim.y;
+        target += eta * claim.value.expect_base().1;
         eta
     });
     let padding = sample_padding(t, geometry);
@@ -346,7 +347,7 @@ pub(super) fn verify(
             if let (Some(ood), Some(eta)) = (ood, eta_ood) {
                 for (slot, term) in out
                     .iter_mut()
-                    .zip(ood_residual_evals(prefix, log_y, &ood.point, eta))
+                    .zip(ood_residual_evals(prefix, log_y, ood.value.expect_base().0, eta))
                 {
                     *slot += term;
                 }
