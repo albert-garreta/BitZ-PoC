@@ -162,9 +162,17 @@ impl FlockCommitHint {
 
     /// The 64-column-lane packing of the same bits (`packed_cols[g][b]` =
     /// bit `b` of columns `64g..64g+63`), built on first use.
+    ///
+    /// Built outside the cell: the packing runs on the pool, and a worker
+    /// that waits there for a stolen part may run another prover of this
+    /// hint, which would block on the cell that worker is still filling.
+    /// Callers that race each build it once; the cell keeps the first.
     pub fn packed_cols(&self) -> &[Vec<u64>] {
-        self.packed_cols
-            .get_or_init(|| crate::ligerito::pack_columns_from_rows(&self.row_layout, &self.rows))
+        if let Some(packed) = self.packed_cols.get() {
+            return packed;
+        }
+        let packed = crate::ligerito::pack_columns_from_rows(&self.row_layout, &self.rows);
+        self.packed_cols.get_or_init(|| packed)
     }
 
     /// That packing, when a consumer has built it already.
