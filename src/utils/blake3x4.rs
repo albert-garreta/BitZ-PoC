@@ -87,6 +87,19 @@ pub(crate) fn first_pow_nonce(prefix: &[u8], start: u64, end: u64, bits: u32) ->
     (start..end).find(|&n| pow_ok(prefix, n, bits))
 }
 
+/// The smallest nonce of the whole `u64` space whose
+/// `blake3(prefix ‖ nonce_le)` has at least `bits` leading zero bits,
+/// scanned on the calling thread.
+pub(crate) fn scan_pow_nonce(prefix: &[u8], bits: u32) -> Option<u64> {
+    first_pow_nonce(prefix, 0, u64::MAX, bits)
+        .or_else(|| pow_ok(prefix, u64::MAX, bits).then_some(u64::MAX))
+}
+
+/// Below `2^POOL_MIN_BITS` expected hashes a search runs on the calling
+/// thread: waking the pool costs more than the scan.
+#[cfg(feature = "parallel")]
+const POOL_MIN_BITS: u32 = 12;
+
 /// The smallest nonce whose `blake3(prefix ‖ nonce_le)` has at least `bits`
 /// leading zero bits, scanned by every thread of the pool: threads take
 /// consecutive chunks of the nonce space from a shared counter and keep the
@@ -96,12 +109,17 @@ pub(crate) fn first_pow_nonce(prefix: &[u8], start: u64, end: u64, bits: u32) ->
 /// its own smallest hit, so the result is exactly the serial scan's nonce
 /// whatever the scheduling — a single thread running every task included.
 /// Unlike a wave-synchronised search, no chunk beyond the hit's is scanned
-/// except those already in flight. `None` once the `u64` nonce space is
-/// exhausted (a theoretical bound only).
+/// except those already in flight. Below [`POOL_MIN_BITS`] bits the search
+/// is that serial scan itself ([`scan_pow_nonce`]), with the same nonce.
+/// `None` once the `u64` nonce space is exhausted (a theoretical bound
+/// only).
 #[cfg(feature = "parallel")]
 pub(crate) fn smallest_pow_nonce(prefix: &[u8], bits: u32) -> Option<u64> {
     use std::sync::atomic::{AtomicU64, Ordering};
     const CHUNK_LOG: u64 = 10;
+    if bits < POOL_MIN_BITS {
+        return scan_pow_nonce(prefix, bits);
+    }
     let next = AtomicU64::new(0);
     let best = AtomicU64::new(u64::MAX);
     rayon::broadcast(|_| {
@@ -248,13 +266,14 @@ mod neon {
         bits: u32,
     ) -> Option<u64> {
         debug_assert!(prefix.len() % 4 == 0 && prefix.len() <= super::MAX_PREFIX_LEN);
-        let words: Vec<u32> = prefix
-            .chunks_exact(4)
-            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
-            .collect();
+        let mut words = [0u32; super::MAX_PREFIX_LEN / 4];
+        for (word, bytes) in words.iter_mut().zip(prefix.chunks_exact(4)) {
+            *word = u32::from_le_bytes(bytes.try_into().expect("four-byte prefix word"));
+        }
+        let words = &words[..prefix.len() / 4];
         let mut base = start;
         while base < end {
-            let w0 = first_words(&words, base);
+            let w0 = first_words(words, base);
             for (k, &w) in w0.iter().enumerate() {
                 let nonce = base.wrapping_add(k as u64);
                 if nonce >= end {
@@ -420,6 +439,26 @@ mod tests {
                         serial,
                         "len {len} seed {s} bits {bits}"
                     );
+                }
+            }
+        }
+    }
+
+    /// A search too short for the pool is the serial scan, with its nonce.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn short_searches_return_the_serial_minimum() {
+        for s in 0..3u64 {
+            for len in [16usize, 32] {
+                let seed = prefix(s + 60, len);
+                for bits in [0u32, 1, 5, 11] {
+                    let serial = (0..u64::MAX).find(|&x| pow_ok(&seed, x, bits));
+                    assert_eq!(
+                        smallest_pow_nonce(&seed, bits),
+                        serial,
+                        "len {len} seed {s} bits {bits}"
+                    );
+                    assert_eq!(scan_pow_nonce(&seed, bits), serial);
                 }
             }
         }

@@ -22,9 +22,11 @@ use field::RingOps;
 use thiserror::Error;
 
 use crate::transcript::traits::{ConstTranscribable, GenTranscribable, Transcript};
+#[cfg(not(feature = "parallel"))]
+use crate::utils::blake3x4::scan_pow_nonce;
 #[cfg(feature = "parallel")]
 use crate::utils::blake3x4::smallest_pow_nonce;
-use crate::utils::blake3x4::{first_pow_nonce, pow_ok};
+use crate::utils::blake3x4::pow_ok;
 
 /// Transcript frame for every Spartan grinding boundary.
 const GRINDING_TRANSCRIPT_DOMAIN: &[u8] = b"bitz/spartan/fiat-shamir-grinding/v1";
@@ -237,6 +239,9 @@ where
 }
 
 /// Finds the smallest `u64` nonce satisfying `bits` for an explicit seed.
+///
+/// With the `parallel` feature, a search of `2^12` expected hashes or more
+/// is spread over the thread pool; the nonce is the serial scan's.
 pub fn find_grinding_nonce(seed: &GrindingSeed, bits: u32) -> Result<u64, GrindingError> {
     validate_difficulty(bits)?;
     let mut found = Err(GrindingError::NonceSpaceExhausted);
@@ -249,15 +254,10 @@ pub fn find_grinding_nonce(seed: &GrindingSeed, bits: u32) -> Result<u64, Grindi
 
 fn search_grinding_nonce(seed: &GrindingSeed, bits: u32) -> Result<u64, GrindingError> {
     #[cfg(feature = "parallel")]
-    {
-        // Below this point the pool broadcast exceeds the expected search.
-        const PARALLEL_SEARCH_MIN_BITS: u32 = 12;
-        if bits >= PARALLEL_SEARCH_MIN_BITS {
-            return find_grinding_nonce_parallel(seed, bits);
-        }
-    }
-
-    find_grinding_nonce_sequential(seed, bits)
+    let found = smallest_pow_nonce(seed.as_bytes(), bits);
+    #[cfg(not(feature = "parallel"))]
+    let found = scan_pow_nonce(seed.as_bytes(), bits);
+    found.ok_or(GrindingError::NonceSpaceExhausted)
 }
 
 /// Checks `nonce` against an explicit seed after validating the difficulty.
@@ -280,17 +280,6 @@ fn validate_difficulty(bits: u32) -> Result<(), GrindingError> {
 fn absorb_grinding_nonce(transcript: &mut impl Transcript, nonce: u64) {
     transcript.absorb_slice(GRINDING_NONCE_DOMAIN);
     transcript.absorb_slice(&nonce.to_le_bytes());
-}
-
-fn find_grinding_nonce_sequential(seed: &GrindingSeed, bits: u32) -> Result<u64, GrindingError> {
-    first_pow_nonce(seed.as_bytes(), 0, u64::MAX, bits)
-        .or_else(|| pow_ok(seed.as_bytes(), u64::MAX, bits).then_some(u64::MAX))
-        .ok_or(GrindingError::NonceSpaceExhausted)
-}
-
-#[cfg(feature = "parallel")]
-fn find_grinding_nonce_parallel(seed: &GrindingSeed, bits: u32) -> Result<u64, GrindingError> {
-    smallest_pow_nonce(seed.as_bytes(), bits).ok_or(GrindingError::NonceSpaceExhausted)
 }
 
 fn grinding_nonce_is_valid_unchecked(seed: &GrindingSeed, nonce: u64, bits: u32) -> bool {
@@ -739,14 +728,17 @@ mod tests {
         assert_eq!(a, c);
     }
 
-    #[cfg(feature = "parallel")]
+    /// The search returns the serial scan's nonce on both sides of the
+    /// point where it takes the thread pool.
     #[test]
-    fn parallel_search_returns_the_serial_minimum() {
+    fn search_returns_the_serial_minimum() {
         let seed = GrindingSeed::from_bytes([0x5a; 32]);
-        let serial = find_grinding_nonce_sequential(&seed, 11).unwrap();
-        let parallel = find_grinding_nonce_parallel(&seed, 11).unwrap();
-        assert_eq!(parallel, serial);
-        assert_eq!(find_grinding_nonce(&seed, 11).unwrap(), serial);
+        for bits in [11, 13] {
+            let serial = (0..u64::MAX)
+                .find(|&nonce| grinding_nonce_is_valid(&seed, nonce, bits).unwrap())
+                .unwrap();
+            assert_eq!(find_grinding_nonce(&seed, bits).unwrap(), serial, "{bits}");
+        }
     }
 }
 
