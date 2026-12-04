@@ -27,22 +27,24 @@ pub(crate) const SHA_H: usize = 20_457;
 pub(crate) const SHA_F: usize = 512 + sha256::COMPRESSION_HINT_BITS;
 pub(crate) const SHA_ROWS: usize = 184;
 pub(crate) const P_INPUT_ALIAS: usize = 257;
-/// Row variables of the dense opening's claim grid at λ = 100. The opening
-/// sends one integer fold per claim-grid column, so the grid takes as many
-/// rows as a narrower projection modulus allows (see
-/// [`PreparedSha256Ecdsa::modulus_bits`]: `q < 2^110` here). At λ = 128 the
-/// grid keeps the 113-bit modulus (14 rows): every bit taken off `q` there
-/// would be paid back in grinding on the prime and on each sumcheck round.
+/// Row variables of the dense opening's claim grid under
+/// [`PreparedSha256Ecdsa::with_split_modulus`]. The opening sends one integer
+/// fold per claim-grid column, so a taller grid sends fewer bytes; at λ = 100,
+/// [`PreparedSha256Ecdsa::with_dense_claim_rows`] with these 17 rows takes
+/// the narrower modulus they allow (`q < 2^110`, see
+/// [`PreparedSha256Ecdsa::modulus_bits`]) for a smaller proof and a slower
+/// prover. The default dense grid keeps `⌈bits/2⌉ ≤ 13` rows and the 113-bit
+/// modulus at every target.
 const DENSE_CLAIM_LOG_ROWS: usize = 17;
 /// The widest projection modulus whose residues one fold carries: `q < 2^113`.
 const MAX_MODULUS_BITS: u32 = 113;
 /// The projection modulus's width under [`PreparedSha256Ecdsa::with_split_modulus`]:
 /// `q ∈ [2^125, 2^126)`, the widest BitZ's parameters take.
 const SPLIT_MODULUS_BITS: u32 = 126;
-/// The most compressions that take the structured opening by default. Past
-/// them its `2^14`-row grid sends more column folds than the dense grid's
-/// `2^17` rows (proof bytes); [`PreparedSha256Ecdsa::with_structured_opening`]
-/// still takes it there.
+/// The most compressions that take the structured opening by default (its
+/// range before it admitted every size); past them the relation keeps the
+/// dense opening, and [`PreparedSha256Ecdsa::with_structured_opening`] still
+/// takes the structured one.
 const STRUCTURED_DEFAULT_INSTANCES: usize = 128;
 /// The most claim rows [`PreparedSha256Ecdsa::with_dense_claim_rows`]
 /// takes: a 101-bit modulus, the narrowest the security accounting is
@@ -1138,17 +1140,5 @@ pub fn prepare_sha256_ecdsa_on(
             None
         }
     };
-    if prepared.bitz.is_none() {
-        let rows = if lambda <= 100 {
-            DENSE_CLAIM_LOG_ROWS
-        } else {
-            127 - MAX_MODULUS_BITS as usize
-        };
-        let t = h_bits.min(rows);
-        prepared.h_layout = IntegerMatrixLayout {
-            row_vars: t,
-            col_vars: h_bits - t,
-        };
-    }
     Ok(prepared)
 }

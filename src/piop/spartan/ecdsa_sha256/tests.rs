@@ -655,18 +655,28 @@ fn bitz_structured_opening_is_the_default_up_to_128_compressions() {
     }
 }
 
-/// The dense opening's claim grid takes 17 rows at λ = 100 and pays for them
-/// with a 110-bit modulus; at λ = 128, and on the structured opening, the
-/// modulus stays at 113 bits. Every prime of the drawn interval keeps the
-/// integer folds below the generator's order.
+/// The dense opening's default claim grid keeps `⌈bits/2⌉ ≤ 13` rows and the
+/// 113-bit modulus at both targets, as does the structured opening; 17 rows
+/// through `with_dense_claim_rows` pay for themselves with a 110-bit modulus.
+/// Every prime of the drawn interval keeps the integer folds below the
+/// generator's order, and the modulus is the widest that does whenever the
+/// grid sets it (17 rows, structured).
 #[test]
 fn dense_claim_rows_match_the_modulus_interval() {
     use crate::bitz::Shape;
-    for (log_compressions, lambda, rows, bits) in
-        [(7, 100, None, 113), (8, 100, Some(17), 110), (8, 128, Some(14), 113)]
-    {
-        let prepared = prepare_sha256_ecdsa(log_compressions, lambda, OuterMode::Split).unwrap();
+    for (log_compressions, lambda, rows, bits) in [
+        (7, 100, None, 113),
+        (8, 100, None, 113),
+        (8, 128, None, 113),
+        (8, 100, Some(17), 110),
+    ] {
+        let mut prepared = prepare_sha256_ecdsa(log_compressions, lambda, OuterMode::Split).unwrap();
+        if prepared.bitz.is_none() {
+            let grid = prepared.h_layout.row_vars + prepared.h_layout.col_vars;
+            assert_eq!(prepared.h_layout.row_vars, grid.div_ceil(2).min(13), "2^{log_compressions} at {lambda}");
+        }
         if let Some(rows) = rows {
+            prepared = prepared.with_dense_claim_rows(rows).unwrap();
             assert_eq!(prepared.h_layout.row_vars, rows, "2^{log_compressions} at {lambda}");
         }
         assert_eq!(prepared.modulus_bits(), bits, "2^{log_compressions} at {lambda}");
@@ -676,7 +686,9 @@ fn dense_claim_rows_match_the_modulus_interval() {
         };
         let shape = Shape::new(t, 1).unwrap();
         assert!(shape.supports_modulus_bound((1u128 << bits) - 1));
-        assert!(!Shape::new(t + 1, 1).unwrap().supports_modulus_bound((1u128 << bits) - 1));
+        if rows.is_some() || prepared.bitz.is_some() {
+            assert!(!Shape::new(t + 1, 1).unwrap().supports_modulus_bound((1u128 << bits) - 1));
+        }
         assert!(super::relation::MODULUS_RANGE.contains(&(1u128 << (bits - 1))));
     }
 }
