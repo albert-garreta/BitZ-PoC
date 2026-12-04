@@ -94,8 +94,14 @@ impl NibbleRows {
         assert_eq!(exponents.len(), 1usize << t);
         assert_eq!(self.data.len(), rows * lanes);
         assert!(cols <= lanes);
+        // The NEON sums hold fewer than `2^31` rows (`neon::SUM_LOG_ROWS`);
+        // the one taller grid, `t = 35`, takes the row-at-a-time sums.
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        let acc = neon::column_sums(&self.data, h, lanes, exponents);
+        let acc = if h < neon::SUM_LOG_ROWS {
+            neon::column_sums(&self.data, h, lanes, exponents)
+        } else {
+            self.column_sums(h, lanes, exponents)
+        };
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         let acc = self.column_sums(h, lanes, exponents);
         // Entry `64g + m` is column `64g + col_of(m)`.
@@ -110,11 +116,8 @@ impl NibbleRows {
     }
 
     /// Entry `i`'s sum over the rows of [`NibbleRows::column_folds`], one row
-    /// at a time: the portable path (on aarch64 `neon::column_sums`).
-    #[cfg_attr(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        allow(dead_code)
-    )]
+    /// at a time, for any number of rows: the portable path. On aarch64
+    /// `neon::column_sums` takes its place below `2^31` rows.
     fn column_sums(&self, h: usize, lanes: usize, exponents: &[u128]) -> Vec<u128> {
         let rows = 1usize << h;
         let fold_rows = |range: std::ops::Range<usize>, acc: &mut [u128]| {
@@ -535,6 +538,10 @@ mod neon {
         }
     }
 
+    /// [`column_sums`] takes fewer than `2^SUM_LOG_ROWS` rows, which keeps
+    /// its 64-bit lanes (two limbs below `2^32` per row) from wrapping.
+    pub(super) const SUM_LOG_ROWS: usize = 31;
+
     /// The entry sums of [`super::NibbleRows::column_folds`] (`Σ_y lo_y[e &
     /// 0xFF] + hi_y[e >> 8]` over the rows, wrapping), four rows per sweep
     /// over the entries: each row's two subset-sum tables are built by
@@ -542,8 +549,8 @@ mod neon {
     /// rows' eight table values as 32-bit limbs into four 64-bit lanes, one
     /// accumulator load and store per four rows. The limbs recombine to the
     /// same `u128` sums: a lane gets two limbs below `2^32` per row, so with
-    /// fewer than `2^31` rows it does not wrap, and `Σ_k 2^{32k}·lane_k` is
-    /// the wrapping sum of the table values.
+    /// fewer than `2^31` rows ([`SUM_LOG_ROWS`]) it does not wrap, and
+    /// `Σ_k 2^{32k}·lane_k` is the wrapping sum of the table values.
     pub(super) fn column_sums(
         data: &[u16],
         h: usize,
@@ -553,7 +560,7 @@ mod neon {
         #[cfg(feature = "parallel")]
         use rayon::prelude::*;
 
-        assert!(h < 31);
+        assert!(h < SUM_LOG_ROWS);
         let rows = 1usize << h;
         assert_eq!(data.len(), rows * lanes);
         assert_eq!(exponents.len(), 16 << h);
