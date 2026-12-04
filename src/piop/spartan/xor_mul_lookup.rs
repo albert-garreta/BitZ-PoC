@@ -600,6 +600,24 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_relation_refuses_a_gf256_ligerito_selection() {
+        // The joint opening of the relation's commitment and the
+        // multiplicities' runs Ligerito over GF(2^128) only.
+        let prepare = |selection| {
+            PreparedRelation::new_with_profile_and_ligerito::<crate::piop::spartan::Lambda100>(
+                XorMulLayout::new(GATE_VARS).unwrap(),
+                selection,
+            )
+        };
+        use crate::ligerito_flock::LigeritoSelection;
+        assert!(prepare(LigeritoSelection::CustomJohnson { log_inv_rate: 1, initial_k: 4 }).is_ok());
+        assert!(matches!(
+            prepare(LigeritoSelection::CustomJohnsonExt { log_inv_rate: 1, initial_k: 4 }),
+            Err(ProtocolError::UnsupportedLookup)
+        ));
+    }
+
+    #[test]
     fn relations_without_lookups_reject_lookup_parts() {
         // A proof with a lookup part is rejected by the virtual/reduced
         // paths' guard: prove_piop refuses lookup relations outright.

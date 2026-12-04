@@ -231,8 +231,8 @@ pub enum ProtocolError {
     Constraint(#[from] super::sha256::Sha256ConstraintError),
 
     /// The relation declares lookups but the discharge path cannot run them
-    /// (only the direct discharge does), or the relation cannot provide
-    /// its lookup assignment.
+    /// (only the direct discharge does, and under a GF(2^128) Ligerito
+    /// selection), or the relation cannot provide its lookup assignment.
     #[error("the relation's lookups are not supported on this discharge path")]
     UnsupportedLookup,
 
@@ -803,6 +803,11 @@ impl<S: RelationSpec> PreparedRelation<S> {
             let ligerito = selection
                 .resolve(packed_log, prefix.security.ligerito_target_bits)
                 .map_err(ProtocolError::LigeritoConfig)?;
+            // The joint opening runs Ligerito over GF(2^128): it cannot take
+            // an `ext:` ladder, which is solved for challenges in GF(2^256).
+            if ligerito.extension() {
+                return Err(ProtocolError::UnsupportedLookup);
+            }
             let lookup_geometry =
                 lookup::LookupGeometry::new(&prefix.spec, lookup_spec, ligerito.prover())?;
             prefix.security.adopt_ood_round(ligerito.ood_bits())?;
