@@ -384,8 +384,9 @@ impl IopSecurityProfile for Lambda128 {
 /// grinding bits, then ONE grinded Step-5.0 draw of the reduction prime from
 /// `[2^(b-8), q_max]`, `b` the opening's width rule. Forest, ring switch
 /// and Ligerito target as [`Lambda128`]. The single reduction grind is
-/// shape-dependent (25 bits at a direct opening with `t = 15`), so this
-/// profile allows up to 26 bits.
+/// shape-dependent (about `t + 10` bits at a direct opening: 25 at `t = 15`,
+/// 27 at `t = 17`, i.e. 2^23 multiplications), so this profile allows up to
+/// 28 bits.
 pub struct Lambda128TwoPrime;
 
 impl IopSecurityProfile for Lambda128TwoPrime {
@@ -396,7 +397,7 @@ impl IopSecurityProfile for Lambda128TwoPrime {
     const FOREST_ROUND_GRINDING_BITS: u32 = derive_forest_grinding(128);
     const RING_SWITCH_GRINDING_BITS: u32 = derive_ring_switch_grinding(128);
     const REDUCTION_SPAN_BITS: u32 = 8;
-    const MAX_GRINDING_BITS: u32 = 26;
+    const MAX_GRINDING_BITS: u32 = 28;
 }
 
 /// Matched MultiSwap target, with a full-width fingerprint and a
