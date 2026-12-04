@@ -2578,6 +2578,45 @@ mod tests {
     }
 
     #[test]
+    fn two_runs_open_a_fold_commitment_below_2_11_bits() {
+        // An explicit floor below 11 leaves the folds' bits a commitment of
+        // 2^9 or 2^10 bits, four or eight packed elements. Opened in a run
+        // of its own, its ring switch has two or three suffix variables,
+        // fewer than the opener's split eq table takes (`Pcs::prove_mle`
+        // keeps the table whole there).
+        for (t, s, floor, mu, log_bits) in [
+            (20usize, 0usize, 9usize, "lad:5:1:1:1", 9usize),
+            (20, 0, 10, "lad:8:2:1:0", 10),
+            (17, 3, 10, "lad:6:1:1:2", 10),
+        ] {
+            let what = format!("t {t} s {s} floor {floor} {mu}");
+            let shape = Shape::new(t, s).unwrap();
+            let opener = LogOpener::new(
+                shape.layout(),
+                BitZLigerito::parse("custom:1:4", 100).unwrap(),
+                MuLadder::parse(mu, 100).unwrap(),
+                None,
+                Some(floor),
+                false,
+                100,
+            )
+            .unwrap();
+            assert!(opener.merge_plan().is_none(), "{what}");
+            assert_eq!(opener.geometry.commitment_shape().unwrap().log_bits(), log_bits, "{what}");
+            let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ (t * 64 + s) as u64;
+            let rows = (0..shape.columns())
+                .map(|_| (0..shape.rows() / 64).map(|_| xorshift(&mut state)).collect())
+                .collect();
+            let hint = opener.commit(rows).unwrap();
+            let claimed = standalone_evaluation(&opener, &hint).unwrap();
+            let (proof, _) = prove_standalone(&opener, &hint, claimed).unwrap();
+            verify_standalone(&opener, &hint.commitment, claimed, &proof)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(verify_standalone(&opener, &hint.commitment, claimed + 1, &proof).is_err(), "{what}");
+        }
+    }
+
+    #[test]
     fn one_run_and_two_runs_both_verify_and_one_run_is_smaller() {
         for n in [22usize, 24] {
             SINGLE_RUN.set(false);
