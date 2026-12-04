@@ -33,8 +33,8 @@ use crate::pcs::{FQ_MOD, IntegerMatrixLayout};
 use super::{
     profile::{IopInstanceFacts, IopSecurityParams},
     protocol::{
-        self, BindingHasher, BlockTable, Domains, FieldConfig, Kernel, MatrixSource, PiopWitness,
-        RelationSpec, SlotRange,
+        self, BindingHasher, BlockTable, ClaimFrame, Domains, FieldConfig, Kernel, MatrixSource,
+        PiopWitness, PrimeStrategy, RelationSpec, Schedule, SlotRange,
     },
     u32_mul::{
         U32_MUL_PRODUCT_BITS, U32_MUL_PRODUCT_SLOT_START, U32_MUL_X_BITS, U32_MUL_X_SLOT_START,
@@ -61,6 +61,10 @@ pub const U32_MUL_UNIVARIATE_SKIP_DEGREE: u32 = 2 * ((1_u32 << U32_MUL_UNIVARIAT
 const U32_MUL_BINDING_DOMAIN: &[u8] =
     b"bitz/spartan-u32-mul/assignment/v3-runtime-skip-k3-profiled-ligerito";
 
+/// Strategy 2: the claim frame rebound with the integer lift `mu'` before
+/// the grinded reduction draw.
+const U32_MUL_OPENING_CLAIM_DOMAIN: &[u8] = b"bitz/spartan-u32-mul/reduced-claim/v1";
+
 /// The transcript domains of the u32 protocol. The per-draw PIOP grinding
 /// domain guards EVERY challenge the Spartan PIOP draws (τ coordinates,
 /// outer/bind/inner round challenges) at the profile's initial bound — the
@@ -73,9 +77,10 @@ static U32_MUL_DOMAINS: Domains = Domains {
     piop_grinding: b"bitz/spartan-u32-mul/grinding/piop/v1",
     terminal_grinding: b"bitz/spartan-u32-mul/grinding/terminal/v1",
     bitified_claim: b"bitz/spartan-bitz/bitified-claim/v3",
-    claim_tag: b"",
-    reduction_grinding: b"",
-    reduction_prime: b"",
+    // Strategy 2 only (a one-prime proof never reads these three).
+    claim_tag: b"bitz/spartan-u32-mul/claim/v1",
+    reduction_grinding: b"bitz/spartan-u32-mul/grinding/reduction/v1",
+    reduction_prime: b"bitz/spartan-u32-mul/reduction-prime/v1",
     scopes: crate::protocol_scopes!("spartan-bitz"),
 };
 
@@ -94,7 +99,10 @@ pub(crate) fn u32_mul_instance_facts(p: &IntegerMatrixLayout, row_vars: usize) -
         direct_opening: true,
         tau_arity: row_vars.max(1) as u32,
         piop_degree: U32_MUL_UNIVARIATE_SKIP_DEGREE,
-        step50_magnitude_log2: 0,
+        // Strategy 2: `0 <= mu' < d * Q^2` with `d = 2^(t+s)` committed
+        // cells and `Q < 2^128`, so a false lift differs from the true one
+        // by less than `2^(n + 256)`; one bit of slack as MultiSwap's bound.
+        step50_magnitude_log2: 257 + (p.row_vars + p.col_vars) as u32,
     }
 }
 
@@ -105,6 +113,41 @@ impl RelationSpec for MulLayout<u32> {
 
     fn domains(&self) -> &'static Domains {
         &U32_MUL_DOMAINS
+    }
+
+    /// The default schedule; the profile picks the prime strategy (a
+    /// one-prime `Lambda100`/`Lambda128` proof or Strategy 2, whose reduced
+    /// claim the direct opening discharges).
+    fn schedule(&self) -> Schedule {
+        Schedule {
+            strategy: PrimeStrategy::Either,
+            ..Schedule::default()
+        }
+    }
+
+    /// Strategy 2: rebinds the terminal claim, its bitified image, the
+    /// column weights and the integer lift before the grinded reduction draw
+    /// (the row weights are a public function of the bound point).
+    fn claim_digest(&self, frame: ClaimFrame<'_>) -> Result<[u8; 32], ProtocolError> {
+        let mu_prime = frame.mu_prime.ok_or(ProtocolError::InvalidIntegerLift)?;
+        let mut hasher = BindingHasher::new();
+        hasher
+            .bytes(U32_MUL_OPENING_CLAIM_DOMAIN)
+            .bytes(frame.binding)
+            .bytes(frame.matrices_digest);
+        hasher.usize(frame.terminal_claim.point().len())?;
+        for coordinate in frame.terminal_claim.point() {
+            hasher.element(coordinate, frame.field);
+        }
+        hasher.element(frame.terminal_claim.scale(), frame.field);
+        hasher.element(frame.terminal_claim.value(), frame.field);
+        hasher.u128_le(frame.opening.claimed);
+        hasher.usize(frame.col_weights.len())?;
+        for weight in frame.col_weights {
+            hasher.u128_le(*weight);
+        }
+        hasher.prefixed(&super::multiswap::reduce::encode_integer_lift(mu_prime))?;
+        Ok(hasher.finalize())
     }
 
     fn committed_layout(&self) -> IntegerMatrixLayout {
@@ -275,8 +318,8 @@ mod tests {
         pcs::{FQ_BITS, eq_le_table_fq, fq_sub},
         piop::spartan::{
             matrix::ScaledMleEvaluationClaim,
-            profile::{Lambda100, Lambda128, Limber114, ProfileError},
-            protocol::{SpartanProof, bitify},
+            profile::{Lambda100, Lambda128, Lambda128TwoPrime, Limber114},
+            protocol::{ReductionProof, SpartanProof, bitify},
         },
         transcript::Blake3Transcript,
     };
@@ -396,6 +439,7 @@ mod tests {
             } else {
                 bad.bitz_mut().ood = Some(crate::ligerito_flock::OodRound {
                     y: crate::poly::univariate::binary_gf128::Gf128::zero(),
+                    y_ext: None,
                     nonce: None,
                 });
             }
@@ -557,14 +601,12 @@ mod tests {
             );
         }
 
-        // Strategy-2 profiles are rejected up front.
-        assert!(matches!(
-            PreparedRelation::<MulLayout<u32>>::new_with_profile::<Limber114>(layout),
-            Err(ProtocolError::UnsupportedProfile)
-                | Err(ProtocolError::Profile(
-                    ProfileError::GrindingTooExpensive { .. }
-                ))
-        ));
+        // Strategy-2 profiles are accepted: the profile picks the strategy
+        // (see `strategy2_roundtrips_through_the_direct_opening`).
+        let limber =
+            PreparedRelation::<MulLayout<u32>>::new_with_profile::<Limber114>(layout).unwrap();
+        assert!(limber.security().projection_full_width);
+        assert!(limber.security().reduction.is_some());
 
         // λ = 128 is genuine on this path too: the initial boundary, every
         // PIOP draw, and the forest rounds all carry proof-of-work.
@@ -618,6 +660,91 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn strategy2_roundtrips_through_the_direct_opening() {
+        let _env = crate::utils::QUAD_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let multiplications = 1usize << 15;
+        let witness = MulWitness::<u32>::from_fn(multiplications, |i| {
+            let x = (i as u32).wrapping_mul(0x9e37_79b9) | 1;
+            let y = (i as u32).wrapping_mul(0x85eb_ca6b) | 1;
+            (x, y)
+        })
+        .unwrap();
+        let layout = *witness.layout();
+        let prepared =
+            PreparedRelation::<MulLayout<u32>>::new_with_profile::<Lambda128TwoPrime>(layout)
+                .unwrap();
+
+        // The PIOP runs over a full-width fingerprint prime (a few bits per
+        // draw); the one large proof of work is the reduction draw, from
+        // [2^(c_w - 8), 2^c_w) with c_w = 126 - t (t = 13 here).
+        let security = prepared.security();
+        let p = layout.bitz_params();
+        assert_eq!(p.row_vars, 13);
+        assert!(security.projection_full_width);
+        assert!(security.initial_grinding_bits <= 6);
+        assert!(security.piop_round_grinding_bits <= 6);
+        let reduction = security.reduction.expect("Strategy 2 draws a reduction prime");
+        assert_eq!(reduction.min, 1u128 << 105);
+        assert_eq!(reduction.max, (1u128 << 113) - 1);
+        assert_eq!(reduction.grinding_bits, 23);
+        assert!(
+            crate::bitz::Shape::new(p.row_vars, p.col_vars)
+                .unwrap()
+                .supports_modulus_bound(reduction.max)
+        );
+        assert!(security.accounting.controllable_bits() >= 128.0);
+
+        let hint = protocol::commit(&prepared, witness.bitz_bit_rows()).unwrap();
+        let mut prover_transcript = Blake3Transcript::new();
+        let proof = protocol::prove(&mut prover_transcript, &prepared, &witness, &hint).unwrap();
+        assert!(proof.reduction().is_some());
+        let mut verifier_transcript = Blake3Transcript::new();
+        protocol::verify(
+            &mut verifier_transcript,
+            &prepared,
+            &hint.commitment,
+            &proof,
+        )
+        .unwrap();
+        assert_eq!(
+            prover_transcript.get_challenge::<u128>(),
+            verifier_transcript.get_challenge::<u128>()
+        );
+
+        let rejects = |proof: &Proof| {
+            protocol::verify(
+                &mut Blake3Transcript::new(),
+                &prepared,
+                &hint.commitment,
+                proof,
+            )
+            .is_err()
+        };
+        let with_reduction = |edit: &dyn Fn(&mut ReductionProof)| {
+            let (prefix, reduction, bitz) = proof.clone().into_parts();
+            let mut reduction = reduction.unwrap();
+            edit(&mut reduction);
+            Proof::from_parts(prefix, Some(reduction), bitz)
+        };
+        // A lift off by one fails the mod-Q check.
+        assert!(rejects(&with_reduction(&|reduction| {
+            reduction.mu_prime = reduction.mu_prime.wrapping_add(&Uint::<5>::ONE);
+        })));
+        // Another nonce fails the reduction draw's proof of work.
+        assert!(rejects(&with_reduction(&|reduction| reduction.nonce ^= 1)));
+        // No lift: the reduced discharge refuses the proof.
+        let (prefix, _, bitz) = proof.clone().into_parts();
+        assert!(rejects(&Proof::from_parts(prefix, None, bitz)));
+        // The opening is checked against the reduced claim.
+        let mut tampered = proof.clone();
+        tampered.bitz_mut().transcript.narg_string[0] ^= 1;
+        assert!(rejects(&tampered));
     }
 
     fn terminal_claim(

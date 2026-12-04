@@ -27,6 +27,32 @@ pub(crate) const SHA_H: usize = 20_457;
 pub(crate) const SHA_F: usize = 512 + sha256::COMPRESSION_HINT_BITS;
 pub(crate) const SHA_ROWS: usize = 184;
 pub(crate) const P_INPUT_ALIAS: usize = 257;
+/// Row variables of the dense opening's claim grid under
+/// [`PreparedSha256Ecdsa::with_split_modulus`]. The opening sends one integer
+/// fold per claim-grid column, so a taller grid sends fewer bytes; at λ = 100,
+/// [`PreparedSha256Ecdsa::with_dense_claim_rows`] with these 17 rows takes
+/// the narrower modulus they allow (`q < 2^110`, see
+/// [`PreparedSha256Ecdsa::modulus_bits`]) for a smaller proof and a slower
+/// prover. The default dense grid keeps `⌈bits/2⌉ ≤ 13` rows and the 113-bit
+/// modulus at every target.
+const DENSE_CLAIM_LOG_ROWS: usize = 17;
+/// The widest projection modulus whose residues one fold carries: `q < 2^113`.
+const MAX_MODULUS_BITS: u32 = 113;
+/// The projection modulus's width under [`PreparedSha256Ecdsa::with_split_modulus`]:
+/// `q ∈ [2^125, 2^126)`, the widest BitZ's parameters take.
+const SPLIT_MODULUS_BITS: u32 = 126;
+/// The most compressions that take the structured opening by default (its
+/// range before it admitted every size); past them the relation keeps the
+/// dense opening, and [`PreparedSha256Ecdsa::with_structured_opening`] still
+/// takes the structured one.
+const STRUCTURED_DEFAULT_INSTANCES: usize = 128;
+/// The most claim rows [`PreparedSha256Ecdsa::with_dense_claim_rows`]
+/// takes: a 101-bit modulus, the narrowest the security accounting is
+/// sized for (the rest of the budget is ground).
+const MAX_DENSE_CLAIM_LOG_ROWS: usize = 26;
+/// Every modulus [`PreparedSha256Ecdsa::modulus_bits`] can draw.
+pub(crate) const MODULUS_RANGE: core::ops::Range<u128> =
+    (1u128 << (126 - MAX_DENSE_CLAIM_LOG_ROWS))..(1u128 << SPLIT_MODULUS_BITS);
 
 /// Which original circuit rows participate in the outer sumcheck.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -601,6 +627,37 @@ pub struct PreparedSha256Ecdsa {
     /// Ligerito configuration for that layout; `None` when the map has no
     /// chained structure the scheme can use (then the dense virtual opening).
     pub(crate) bitz: Option<BitZChained>,
+    /// How the dense opening sends its column folds.
+    pub(crate) dense_opening: DenseOpening,
+    /// The structured opening's grids take `2^{14 + this}` rows
+    /// ([`PreparedSha256Ecdsa::with_structured_rows`]).
+    pub(crate) structured_extra_rows: usize,
+    /// The projection modulus is drawn from `[2^125, 2^126)` and the opening
+    /// takes its row weights in halves ([`crate::bitz::split`]); see
+    /// [`PreparedSha256Ecdsa::with_split_modulus`].
+    pub(crate) split_modulus: bool,
+    /// Strategy 2 of the paper's §B.3: the projection modulus `q_1` is drawn
+    /// from `[2^125, 2^126)` and the opening's Round 1 lifts the terminal
+    /// claim to the integers and re-projects it to a prime `q_2` below the
+    /// opening's no-wrap bound; see
+    /// [`PreparedSha256Ecdsa::with_reduced_modulus`].
+    pub(crate) reduce_modulus: bool,
+}
+
+/// How the dense (virtual) BitZ opening carries its `2^s` column folds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenseOpening {
+    /// As shipped: the integer folds are proof messages.
+    Folds,
+    /// BitZ logarithmic ([`crate::bitz::logarithmic`]): the folds' bits are
+    /// committed under `mu_ladder` and opened with the sources in one merged
+    /// Ligerito run; `a` is the recursive split (`None`: the default).
+    Log {
+        mu_ladder: crate::bitz::logarithmic::MuLadder,
+        a: Option<usize>,
+        /// The fold commitment's floor (`None`: the ladder's default).
+        min_mu_log_bits: Option<usize>,
+    },
 }
 
 /// What the bitz opener needs beyond the relation:
@@ -638,11 +695,16 @@ impl PreparedSha256Ecdsa {
             .chained_packed_source_tail()
             .ok_or_else(|| error("the map exposes no tail"))?;
         let native_bits = self.h_layout.row_vars + self.h_layout.col_vars;
-        let geometry = ChainedGeometry::new(&parts, &tail, native_bits)
+        let mut geometry = ChainedGeometry::new(&parts, &tail, native_bits)
             .map_err(|e| error(format!("chained geometry: {e:?}")))?;
+        if self.structured_extra_rows > 0 {
+            geometry = geometry
+                .with_extra_rows(self.structured_extra_rows, &tail)
+                .map_err(|e| error(format!("chained geometry: {e:?}")))?;
+        }
         let layout = IntegerMatrixLayout {
-            row_vars: LOG_ROWS,
-            col_vars: native_bits - LOG_ROWS,
+            row_vars: geometry.log_rows(),
+            col_vars: native_bits - geometry.log_rows(),
         };
         // The same ladder selection as the native commitment's, resolved for
         // the block layout's size.
@@ -673,6 +735,205 @@ impl PreparedSha256Ecdsa {
             self.bitz = Some(self.chained_geometry()?);
         }
         self.security()?;
+        Ok(self)
+    }
+
+    /// Bit length `b` of the projection modulus, drawn from `[2^(b-1), 2^b)`:
+    /// the widest such interval, up to 113 bits, in which every `q` keeps the
+    /// opening's integer folds below the generator's order,
+    /// `(2^t + 1)(q - 1) < 2^128 - 1` for `2^t` claim rows, i.e. `b = 127 - t`.
+    pub(crate) fn modulus_bits(&self) -> u32 {
+        if self.split_modulus || self.reduce_modulus {
+            return SPLIT_MODULUS_BITS;
+        }
+        let t = match &self.bitz {
+            Some(chained) => chained.layout.row_vars,
+            None => self.h_layout.row_vars,
+        };
+        MAX_MODULUS_BITS.min(127 - t as u32)
+    }
+
+    /// Opens the terminal claim with BitZ logarithmic (one merged Ligerito
+    /// run, `mu_ladder` an explicit `lad:` ladder), through the structured
+    /// opening's transpose where the relation takes it and the dense one's
+    /// otherwise.
+    pub fn with_log_opening(
+        mut self,
+        mu_ladder: crate::bitz::logarithmic::MuLadder,
+        a: Option<usize>,
+    ) -> Result<Self, super::Sha256EcdsaError> {
+        if self.split_modulus || self.reduce_modulus {
+            return Err(error("BitZ logarithmic does not take a split or reduced modulus"));
+        }
+        self.dense_opening = DenseOpening::Log { mu_ladder, a, min_mu_log_bits: None };
+        Ok(self)
+    }
+
+    /// [`Self::with_log_opening`] with the fold commitment's floor set.
+    pub fn with_log_floor(mut self, min_mu_log_bits: usize) -> Result<Self, super::Sha256EcdsaError> {
+        let DenseOpening::Log { mu_ladder, a, .. } = self.dense_opening else {
+            return Err(error("the fold commitment's floor needs the logarithmic opening"));
+        };
+        self.dense_opening = DenseOpening::Log { mu_ladder, a, min_mu_log_bits: Some(min_mu_log_bits) };
+        Ok(self)
+    }
+
+    /// Re-splits the dense opening's claim grid at `rows` row variables
+    /// (the projection modulus follows, see [`Self::modulus_bits`]: past 17
+    /// rows it narrows below 110 bits and the security accounting grinds the
+    /// difference): at least the packing width, at most 26 (`q < 2^101`) and
+    /// one below the grid. Refused on the structured opening, whose grid is
+    /// fixed.
+    pub fn with_dense_claim_rows(mut self, rows: usize) -> Result<Self, super::Sha256EcdsaError> {
+        if self.bitz.is_some() {
+            return Err(error("the structured opening's claim grid is fixed"));
+        }
+        let bits = self.h_layout.row_vars + self.h_layout.col_vars;
+        if !(7..=MAX_DENSE_CLAIM_LOG_ROWS).contains(&rows) || rows >= bits {
+            return Err(error(format!("claim rows {rows} outside 7..={MAX_DENSE_CLAIM_LOG_ROWS} for a 2^{bits} grid")));
+        }
+        self.h_layout = IntegerMatrixLayout { row_vars: rows, col_vars: bits - rows };
+        Ok(self)
+    }
+
+    /// Gives the structured opening's grids `2^rows` rows (at least 14): the
+    /// top `rows − 14` instance bits move into the row index, the projection
+    /// modulus narrows to `q < 2^{127 − rows}` and the claim sends
+    /// `2^{bits − rows}` column folds. Refused on the dense opening.
+    pub fn with_structured_rows(mut self, rows: usize) -> Result<Self, super::Sha256EcdsaError> {
+        if self.bitz.is_none() {
+            return Err(error("the dense opening has no structured grid"));
+        }
+        let base = crate::bitz::chained::LOG_ROWS;
+        let extra = rows
+            .checked_sub(base)
+            .ok_or_else(|| error(format!("structured rows {rows} below {base}")))?;
+        // The narrowest modulus the codec admits ([`MODULUS_RANGE`]).
+        if rows > MAX_DENSE_CLAIM_LOG_ROWS {
+            return Err(error(format!("structured rows {rows} above {MAX_DENSE_CLAIM_LOG_ROWS}")));
+        }
+        self.structured_extra_rows = extra;
+        self.bitz = Some(self.chained_geometry()?);
+        Ok(self)
+    }
+
+    /// Whether the terminal claim takes the dense (virtual) opening.
+    pub fn uses_dense_opening(&self) -> bool {
+        self.bitz.is_none()
+    }
+
+    /// Draws the projection modulus from `[2^125, 2^126)` instead of the
+    /// widest interval one fold carries, and opens the terminal claim with
+    /// its row weights in halves ([`crate::bitz::split`]): two folds per
+    /// column of a block-diagonal grid. The wider prime pool and field take
+    /// the Spartan side's challenge terms past 128 bits with at most a few
+    /// bits of grinding, and the dense claim grid keeps `2^17` rows at any
+    /// target (the modulus no longer depends on it). Refused with BitZ
+    /// logarithmic.
+    pub fn with_split_modulus(mut self) -> Result<Self, super::Sha256EcdsaError> {
+        if matches!(self.dense_opening, DenseOpening::Log { .. }) {
+            return Err(error("BitZ logarithmic does not take a split modulus"));
+        }
+        if self.reduce_modulus {
+            return Err(error("a split modulus excludes Round 1's reduction"));
+        }
+        self.split_modulus = true;
+        if self.bitz.is_none() {
+            let bits = self.h_layout.row_vars + self.h_layout.col_vars;
+            let t = bits.min(DENSE_CLAIM_LOG_ROWS);
+            self.h_layout = IntegerMatrixLayout {
+                row_vars: t,
+                col_vars: bits - t,
+            };
+        }
+        self.security()?;
+        Ok(self)
+    }
+
+    /// Whether [`Self::with_split_modulus`] is on.
+    pub fn split_modulus(&self) -> bool {
+        self.split_modulus
+    }
+
+    /// Strategy 2 of the paper's §B.3: draws the projection modulus `q_1`
+    /// from `[2^125, 2^126)`, so the Spartan side's challenge terms clear 128
+    /// bits with a few bits of grinding, and runs the opening's Round 1
+    /// (Construction 3.4): the prover sends the terminal claim's value `T`
+    /// over the integers (row and column weights lifted to `[0, q_1)`), the
+    /// verifier checks `0 <= T <= cells·(q_1 − 1)^2` and `T ≡ target (mod
+    /// q_1)`, and after a grinding boundary both draw `q_2` from
+    /// [`Self::round1_interval`] and open the claim reduced mod `q_2` with one
+    /// batch of grand products. Refused with BitZ logarithmic or a split
+    /// modulus.
+    pub fn with_reduced_modulus(mut self) -> Result<Self, super::Sha256EcdsaError> {
+        if matches!(self.dense_opening, DenseOpening::Log { .. }) {
+            return Err(error("BitZ logarithmic does not take a reduced modulus"));
+        }
+        if self.split_modulus {
+            return Err(error("a reduced modulus excludes the split one"));
+        }
+        self.reduce_modulus = true;
+        self.security()?;
+        Ok(self)
+    }
+
+    /// Whether [`Self::with_reduced_modulus`] is on.
+    pub fn reduce_modulus(&self) -> bool {
+        self.reduce_modulus
+    }
+
+    /// Row variables `t` of the opening's claim grid.
+    pub(crate) fn opening_rows(&self) -> usize {
+        match &self.bitz {
+            Some(chained) => chained.layout.row_vars,
+            None => self.h_layout.row_vars,
+        }
+    }
+
+    /// Row and column variables of the opening's claim grid.
+    pub(crate) fn opening_claim_bits(&self) -> usize {
+        match &self.bitz {
+            Some(chained) => chained.layout.row_vars + chained.layout.col_vars,
+            None => self.h_layout.row_vars + self.h_layout.col_vars,
+        }
+    }
+
+    /// Round 1's prime interval under [`Self::with_reduced_modulus`]:
+    /// `[2^{b−8}, q_max]`, where `q_max` is the largest `q` with
+    /// `(q − 1)(2^t + 1) <= 2^128 − 2` (the opening's fold gate for `2^t`
+    /// claim rows, so every fold stays below the generator's order) and `b`
+    /// its bit length. Not dyadic: the pool reaches the gate itself, about
+    /// `2^{128 − t}` (`q_max < 2^114` for 14 rows).
+    pub(crate) fn round1_interval(&self) -> (u128, u128) {
+        let t = self.opening_rows() as u32;
+        let max = (u128::MAX - 1) / ((1u128 << t) + 1) + 1;
+        let bits = 128 - max.leading_zeros();
+        (1u128 << (bits - 8), max)
+    }
+
+    /// The projection modulus's bit width `b` (`q ∈ [2^{b−1}, 2^b)`).
+    pub fn projection_bits(&self) -> u32 {
+        self.modulus_bits()
+    }
+
+    /// Takes the structured opening ([`crate::bitz::chained`]) where the
+    /// relation defaults to the dense one (more than 128 compressions). Its
+    /// verifier derives the transposed weights from one compression's local
+    /// maps (a short sum of tensors) instead of walking the whole map; its
+    /// grid keeps `2^14` rows, so the proof carries `2^{bits − 14}` column
+    /// folds unless the opening is logarithmic.
+    pub fn with_structured_opening(mut self) -> Result<Self, super::Sha256EcdsaError> {
+        if self.bitz.is_some() {
+            return Ok(self);
+        }
+        // The native claim grid the default structured relation keeps.
+        let bits = self.h_layout.row_vars + self.h_layout.col_vars;
+        let t = bits.div_ceil(2).min(13);
+        self.h_layout = IntegerMatrixLayout {
+            row_vars: t,
+            col_vars: bits - t,
+        };
+        self.bitz = Some(self.chained_geometry()?);
         Ok(self)
     }
 
@@ -866,9 +1127,14 @@ pub fn prepare_sha256_ecdsa_on(
             .resolve(f_bits - 7, lambda as usize)
             .map_err(error)?,
         bitz: None,
+        dense_opening: DenseOpening::Folds,
+        structured_extra_rows: 0,
+        split_modulus: false,
+        reduce_modulus: false,
     };
     prepared.bitz = match prepared.chained_geometry() {
-        Ok(chained) => Some(chained),
+        Ok(chained) if chained.geometry.instances <= STRUCTURED_DEFAULT_INSTANCES => Some(chained),
+        Ok(_) => None,
         Err(error) => {
             tracing::debug!("no structured opening for this map ({error}); using dense opening");
             None

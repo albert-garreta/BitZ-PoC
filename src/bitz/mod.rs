@@ -31,9 +31,11 @@ pub mod forest;
 pub mod gkr;
 pub(crate) mod grinding;
 pub(crate) mod kernels;
+pub mod logarithmic;
 pub mod params;
 pub mod pcs;
 pub mod reduce;
+pub mod split;
 pub mod sumcheck;
 pub mod transcript;
 pub mod virt;
@@ -145,7 +147,7 @@ impl BitZProver {
         pcs: &Pcs,
         hint: &FlockCommitHint,
         transcript: &mut ProverState,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
     ) -> Result<(), ProveError> {
         let shape = *self.params.shape();
         let rows = hint.rows();
@@ -221,7 +223,7 @@ impl BitZVerifier {
         pcs: &Pcs,
         com: Root,
         mut transcript: VerifierState<'_>,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
     ) -> Result<(), VerifyError> {
         transcript.public_message(&com.0);
         transcript.public_message(&self.params);
@@ -255,6 +257,88 @@ impl BitZVerifier {
     }
 }
 
+/// The prover's proof-of-work searches (diagnostic only), per source
+/// ([`GRIND_NATIVE`], [`GRIND_FLOCK`], [`GRIND_PIOP`]): see [`GrindTally`].
+static GRIND_CLOCK: [std::sync::atomic::AtomicU64; 4 * GRIND_SOURCES] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4 * GRIND_SOURCES];
+const GRIND_SOURCES: usize = 3;
+/// The native challenge schedule's searches ([`grinding`]).
+pub(crate) const GRIND_NATIVE: usize = 0;
+/// The Ligerito (Flock) challenges' searches, including work-plan guards.
+pub(crate) const GRIND_FLOCK: usize = 1;
+/// The Spartan side's boundaries (`piop::spartan::grinding`): the prime and
+/// PIOP draws, and Strategy 2's reduction draw.
+pub(crate) const GRIND_PIOP: usize = 2;
+
+/// One source of the grinding clock since the last [`take_grind_clock`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GrindTally {
+    /// Nanoseconds spent searching.
+    pub nanos: u64,
+    /// Candidates hashed: `nonce + 1` per search (every search returns the
+    /// smallest valid nonce).
+    pub hashes: u64,
+    /// Searches run.
+    pub searches: u64,
+    /// Expected candidates, `Σ 2^bits`: the mean cost of the same searches is
+    /// `nanos · expected / hashes`.
+    pub expected: u64,
+}
+
+/// Runs one `bits`-bit proof-of-work search and adds it to the grinding clock.
+pub(crate) fn clock_grind(source: usize, bits: u32, search: impl FnOnce() -> u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let started = std::time::Instant::now();
+    let nonce = search();
+    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    GRIND_CLOCK[4 * source].fetch_add(nanos, Relaxed);
+    GRIND_CLOCK[4 * source + 1].fetch_add(nonce.saturating_add(1), Relaxed);
+    GRIND_CLOCK[4 * source + 2].fetch_add(1, Relaxed);
+    GRIND_CLOCK[4 * source + 3].fetch_add(1u64 << bits.min(63), Relaxed);
+    nonce
+}
+
+/// Takes and resets the grinding clock: the native schedule, the Ligerito
+/// challenges, then the Spartan side.
+pub fn take_grind_clock() -> [GrindTally; GRIND_SOURCES] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|source| {
+        let take = |i: usize| GRIND_CLOCK[4 * source + i].swap(0, Relaxed);
+        GrindTally { nanos: take(0), hashes: take(1), searches: take(2), expected: take(3) }
+    })
+}
+
+/// Proof-size accounting: `(stage, narg, hints)`, the bytes a prover had
+/// written when each stage ended, recorded only while
+/// [`record_size_marks`] is on (diagnostic only).
+static SIZE_MARKS: std::sync::Mutex<Option<Vec<(&'static str, usize, usize)>>> =
+    std::sync::Mutex::new(None);
+
+/// Starts (`true`, dropping earlier marks) or stops recording size marks.
+pub fn record_size_marks(on: bool) {
+    if let Ok(mut marks) = SIZE_MARKS.lock() {
+        *marks = on.then(Vec::new);
+    }
+}
+
+/// The size marks recorded so far; recording stays on.
+pub fn take_size_marks() -> Vec<(&'static str, usize, usize)> {
+    SIZE_MARKS
+        .lock()
+        .ok()
+        .and_then(|mut marks| marks.as_mut().map(std::mem::take))
+        .unwrap_or_default()
+}
+
+pub(crate) fn size_mark(stage: &'static str, transcript: &ProverState) {
+    if let Ok(mut marks) = SIZE_MARKS.lock()
+        && let Some(marks) = marks.as_mut()
+    {
+        let (narg, hints) = transcript.written();
+        marks.push((stage, narg, hints));
+    }
+}
+
 /// Phase timing to stderr when `BITZ_TRACE` is set (diagnostic only), with
 /// the minor page faults taken since the previous trace line: fresh pages
 /// cost ≈ 0.5 µs each (≈ 30 ms per GB) on this platform and do not
@@ -274,6 +358,18 @@ pub(crate) fn trace(label: &str, started: std::time::Instant) {
             "bitz: {label:<24} {elapsed:>9.1?}  {:>6.1} MB faulted",
             delta as f64 * 16.0 / 1024.0
         );
+    }
+}
+
+/// Records a phase the caller timed itself, as [`trace`] records its own.
+pub(crate) fn record_phase(label: &str, elapsed: std::time::Duration) {
+    if let Ok(mut phases) = PHASES.lock() {
+        if let Some(recorded) = phases.as_mut() {
+            recorded.push((label.trim().to_string(), elapsed));
+        }
+    }
+    if std::env::var_os("BITZ_TRACE").is_some() {
+        eprintln!("bitz: {label:<24} {elapsed:>9.1?}");
     }
 }
 

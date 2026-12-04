@@ -67,7 +67,7 @@ const PINS: &[(&str, &str, &str, &str)] = &[
         "hybrid/2p13x16/johnson",
         "-",
         "-",
-        "cea14db6c452edeef7675cf2331f11231b40702f65d3f4e36b434995d6c59bb9",
+        "df3a42950176e4ae93ce806c9d9313b460354359ae663b46bb46e6c98fd99b78",
     ),
     (
         "multiswap/mini/limber114",

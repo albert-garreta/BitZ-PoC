@@ -58,8 +58,8 @@ const CHAINED_STATEMENT_LABEL: &[u8] = b"bitz/chained-virtual-statement/v1";
 /// A map or claim the structured opening cannot take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainedError {
-    /// The instance count is not a power of two in `8..=128` (the block
-    /// transposes read an instance row as one word of at most 128 bits).
+    /// The instance count is not a power of two of at least 8 (the block
+    /// transposes read an instance row in whole bytes).
     Instances,
     /// The local relation fills two sub-blocks or more (the tail must start
     /// inside the second, where the prover's layout puts the constant), or
@@ -69,9 +69,8 @@ pub enum ChainedError {
     /// More nonconstant local cells than half a block.
     LocalCells,
     /// The tail map is not the identity, its offsets are not the chain's,
-    /// its row 0 is not the shared constant, another alias does not read a
-    /// cell of the last instance's block, or its cells are not word-aligned
-    /// for the transposes.
+    /// its row 0 is not the shared constant, or another alias does not read
+    /// a cell of the last instance's block.
     Tail,
     /// The chain link reads the constant, or the first instance's boundary
     /// map reads nonconstant cells: the tensors carry neither.
@@ -109,8 +108,11 @@ pub struct ChainedGeometry {
     /// Width of the native derived index: every derived cell is below
     /// `2^native_bits`, and both grids have `2^native_bits` cells.
     pub native_bits: usize,
-    /// Committed blocks holding the instances, two per block.
+    /// Committed blocks holding the instances, `2^{extra_rows + 1}` per block.
     pub sha_blocks: usize,
+    /// `e`: the instance's top bits moved into the row index, so both grids
+    /// have `2^{LOG_ROWS + e}` rows ([`ChainedGeometry::with_extra_rows`]).
+    pub extra_rows: usize,
 }
 
 impl ChainedGeometry {
@@ -120,8 +122,8 @@ impl ChainedGeometry {
         native_bits: usize,
     ) -> Result<Self, ChainedError> {
         let instances = parts.instances;
-        // The block transposes read one instance row as a word of 8..=128 bits.
-        if !instances.is_power_of_two() || !(8..=128).contains(&instances) {
+        // The block transposes read an instance row in whole bytes.
+        if !instances.is_power_of_two() || instances < 8 {
             return Err(ChainedError::Instances);
         }
         let log_instances = instances.ilog2() as usize;
@@ -168,8 +170,6 @@ impl ChainedGeometry {
             // Tail row 0 is the shared constant.
             || tail.aliases[0] != 0
             || !tail.aliases[1..].iter().all(|&source| on_last_block(source))
-            // The tail cells start on an instance-row word of the transposes.
-            || (aliases - 1) % instances != 0
             || aliases > tail.map.cols()
         {
             return Err(ChainedError::Tail);
@@ -190,36 +190,77 @@ impl ChainedGeometry {
             f_offset,
             native_bits,
             sha_blocks: instances / 2,
+            extra_rows: 0,
         })
+    }
+
+    /// The same layout with the instance's top `extra` bits moved into the
+    /// row index: both grids get `2^{LOG_ROWS + extra}` rows (a narrower
+    /// projection modulus, fewer column folds), a derived chunk spreads over
+    /// `m = n / 2^extra` blocks and a committed block holds `2^{extra + 1}`
+    /// instances. `m` must stay at least 8 (the transposes read whole bytes)
+    /// and the digest aliases on the last instance's block.
+    pub fn with_extra_rows(mut self, extra: usize, tail: &ChainedSourceTail<'_>) -> Result<Self, ChainedError> {
+        if extra + 3 > self.log_instances {
+            return Err(ChainedError::Instances);
+        }
+        self.extra_rows = extra;
+        self.sha_blocks = self.instances >> (extra + 1);
+        for &source in &tail.aliases[1..] {
+            let (instance, cell) = ((source - 1) / self.local_cells, (source - 1) % self.local_cells);
+            if self.committed_sha_position(instance, cell).1 != self.last_block() {
+                return Err(ChainedError::Tail);
+            }
+        }
+        Ok(self)
+    }
+
+    /// `log₂` of both grids' rows: `LOG_ROWS + extra_rows`.
+    pub fn log_rows(&self) -> usize {
+        LOG_ROWS + self.extra_rows
+    }
+
+    /// `m = n / 2^extra_rows`: the instances a derived chunk spreads over
+    /// (their low `k − extra_rows` bits pick the block).
+    pub fn chunk_instances(&self) -> usize {
+        self.instances >> self.extra_rows
     }
 
     /// Both grids' shape.
     pub fn shape(&self) -> Result<Shape, super::params::ShapeError> {
-        Shape::new(LOG_ROWS, self.native_bits - LOG_ROWS)
+        Shape::new(self.log_rows(), self.native_bits - self.log_rows())
     }
 
-    /// `(row, block)` of native derived index `d`.
+    /// `(row, block)` of native derived index `d = i + n·r`: for `i = h·m + l`
+    /// (`h` the top `extra_rows` instance bits), row `(h << LOG_ROWS) | (r mod
+    /// 2^LOG_ROWS)` and block `l + m·(r >> LOG_ROWS)`.
     #[inline]
     pub fn derived_position(&self, d: usize) -> (usize, usize) {
         let k = self.log_instances;
-        let row = (d >> k) & ((1 << LOG_ROWS) - 1);
-        let block = (d & (self.instances - 1)) + self.instances * (d >> (k + LOG_ROWS));
+        let m = self.chunk_instances();
+        let instance = d & (self.instances - 1);
+        let r = d >> k;
+        let row = ((instance / m) << LOG_ROWS) | (r & ((1 << LOG_ROWS) - 1));
+        let block = (instance & (m - 1)) + m * (r >> LOG_ROWS);
         (row, block)
     }
 
     /// Native derived index at `(row, block)`.
     #[inline]
     pub fn derived_index(&self, row: usize, block: usize) -> usize {
-        let k = self.log_instances;
-        let instance = block & (self.instances - 1);
-        let high = block >> k;
-        instance + (((high << LOG_ROWS) + row) << k)
+        let m = self.chunk_instances();
+        let instance = (row >> LOG_ROWS) * m + (block & (m - 1));
+        let r = ((block / m) << LOG_ROWS) | (row & ((1 << LOG_ROWS) - 1));
+        instance + (r << self.log_instances)
     }
 
-    /// `(row, block)` of instance `instance`'s nonconstant cell `cell` (0-based).
+    /// `(row, block)` of instance `instance`'s nonconstant cell `cell` (0-based):
+    /// slot `(h, l mod 2)` of block `l / 2` for `instance = h·m + l`.
     #[inline]
     pub fn committed_sha_position(&self, instance: usize, cell: usize) -> (usize, usize) {
-        ((instance & 1) << (LOG_ROWS - 1) | cell, instance >> 1)
+        let m = self.chunk_instances();
+        let (h, l) = (instance / m, instance & (m - 1));
+        ((h << LOG_ROWS) | (l & 1) << (LOG_ROWS - 1) | cell, l >> 1)
     }
 
     /// `(row, block)` of the committed mirror of derived tail row `sigma`
@@ -227,12 +268,12 @@ impl ChainedGeometry {
     #[inline]
     pub fn committed_tail_position(&self, sigma: usize) -> (usize, usize) {
         let (row, block) = self.derived_position(self.h_offset + sigma);
-        (row, self.sha_blocks + block - self.instances)
+        (row, self.sha_blocks + block - self.chunk_instances())
     }
 
     /// The committed block of instance `n − 1`.
     pub fn last_block(&self) -> usize {
-        (self.instances - 1) >> 1
+        (self.chunk_instances() - 1) >> 1
     }
 
     /// The committed bit rows in the block layout, from the native committed
@@ -245,7 +286,7 @@ impl ChainedGeometry {
         native: &IntegerMatrixLayout,
         f_rows: &[Vec<u64>],
     ) -> Vec<Vec<u64>> {
-        let shape = Shape::new(LOG_ROWS, self.native_bits - LOG_ROWS).expect("validated geometry");
+        let shape = self.shape().expect("validated geometry");
         // Only the real cells are read: whatever sits past the last tail cell
         // in the native grid is padding, not a committed source.
         let native_cells = native
@@ -253,39 +294,56 @@ impl ChainedGeometry {
             .min(self.f_offset + self.tail_rows - self.aliases);
         let t_f = native.row_vars;
         let n = self.instances;
+        let m = self.chunk_instances();
+        let groups = 1usize << self.extra_rows;
         let words = shape.rows() / 64;
-        let chunks = shape.columns() >> self.log_instances;
-        // Tail chunk `m ≥ 1` (derived blocks `n·m..n·m+n`): source of cell
-        // `(i, r)` is `f_offset − aliases + i + n·(m·2^LOG_ROWS + r) − h_offset`.
-        let tail_base = |m: usize| -> isize {
-            (self.f_offset + n * (m << LOG_ROWS)) as isize - (self.aliases + self.h_offset) as isize
+        let chunks = shape.columns() / m;
+        // Tail chunk `v ≥ 1` (derived blocks `m·v..m·v+m`): source of cell
+        // `(i, r)` is `f_offset − aliases + i + n·(v·2^LOG_ROWS + r) − h_offset`;
+        // instance `i = h·m + l` sits at block `l`, row `(h << LOG_ROWS) | r`.
+        let tail_base = |v: usize| -> isize {
+            (self.f_offset + n * (v << LOG_ROWS)) as isize - (self.aliases + self.h_offset) as isize
         };
         let boundary = self.local_rows - (1 << LOG_ROWS); // first tail row of chunk 1
-        let build_chunk = |m: usize| -> Vec<Vec<u64>> {
-            let mut out = vec![vec![0u64; words]; n];
-            if m == 0 {
+        let build_chunk = |v: usize| -> Vec<Vec<u64>> {
+            let mut out = vec![vec![0u64; words]; m];
+            if v == 0 {
                 return out; // committed chunk 0 is never a tail mirror
             }
-            transpose_chunk(f_rows, t_f, native_cells, tail_base(m), n, &mut out);
-            if m == 1 {
+            for h in 0..groups {
+                transpose_chunk(
+                    f_rows,
+                    t_f,
+                    native_cells,
+                    tail_base(v) + (h * m) as isize,
+                    n,
+                    m,
+                    h << LOG_ROWS,
+                    &mut out,
+                );
+            }
+            if v == 1 {
                 // Rows below the boundary mirror SHA rows (no committed
                 // cell); the aliased sources `0 < σ < aliases` are not
                 // committed either, and `σ = 0` is the constant.
                 for block in out.iter_mut() {
-                    for row in 0..boundary {
-                        block[row / 64] &= !(1u64 << (row % 64));
+                    for h in 0..groups {
+                        for row in 0..boundary {
+                            let row = (h << LOG_ROWS) | row;
+                            block[row / 64] &= !(1u64 << (row % 64));
+                        }
                     }
                 }
                 let last = boundary + self.aliases / n + 1;
-                for row in boundary..last.min(shape.rows()) {
-                    for (i, block) in out.iter_mut().enumerate() {
+                for row in boundary..last.min(1 << LOG_ROWS) {
+                    for i in 0..n {
                         let sigma = i + n * (row - boundary);
                         if sigma < self.aliases {
-                            let bit = sigma == 0 && f_rows[0][0] & 1 == 1;
-                            if bit {
-                                block[row / 64] |= 1u64 << (row % 64);
+                            let (block, r) = (i & (m - 1), ((i / m) << LOG_ROWS) | row);
+                            if sigma == 0 && f_rows[0][0] & 1 == 1 {
+                                out[block][r / 64] |= 1u64 << (r % 64);
                             } else {
-                                block[row / 64] &= !(1u64 << (row % 64));
+                                out[block][r / 64] &= !(1u64 << (r % 64));
                             }
                         }
                     }
@@ -295,11 +353,11 @@ impl ChainedGeometry {
         };
         let sha_block = |block: usize| -> Vec<u64> {
             let mut out = vec![0u64; words];
-            for u in 0..2 {
-                let instance = 2 * block + u;
+            for slot in 0..2 * groups {
+                let instance = (slot >> 1) * m + 2 * block + (slot & 1);
                 let mut source = 1 + instance * self.local_cells;
                 let end = source + self.local_cells;
-                let mut row = u << (LOG_ROWS - 1);
+                let mut row = slot << (LOG_ROWS - 1);
                 while source < end && source < native_cells {
                     let (c, b) = (source >> t_f, source & ((1 << t_f) - 1));
                     let len = (end - source).min((1 << t_f) - b);
@@ -342,9 +400,10 @@ impl ChainedGeometry {
         native: &IntegerMatrixLayout,
         f_rows: &[Vec<u64>],
     ) -> Vec<Vec<u64>> {
-        let shape = Shape::new(LOG_ROWS, self.native_bits - LOG_ROWS).expect("validated geometry");
+        let shape = self.shape().expect("validated geometry");
         let native_cells = native.cells();
         let t_f = native.row_vars;
+        let m = self.chunk_instances();
         let bit = |s: usize| -> bool {
             if s >= native_cells {
                 return false;
@@ -355,40 +414,32 @@ impl ChainedGeometry {
         let words = shape.rows() / 64;
         let build = |block: usize| -> Vec<u64> {
             let mut out = vec![0u64; words];
-            if block < self.sha_blocks {
-                // An instance's cells are one contiguous native range: copy
-                // it word by word, native column by native column.
-                for u in 0..2 {
-                    let instance = 2 * block + u;
-                    let mut source = 1 + instance * self.local_cells;
-                    let end = source + self.local_cells;
-                    let mut row = u << (LOG_ROWS - 1);
-                    while source < end && source < native_cells {
-                        let (c, b) = (source >> t_f, source & ((1 << t_f) - 1));
-                        let len = (end - source).min((1 << t_f) - b);
-                        copy_bits(&f_rows[c], b, &mut out, row, len);
-                        source += len;
-                        row += len;
+            for row in 0..shape.rows() {
+                let source = if block < self.sha_blocks {
+                    // Slot `row >> (LOG_ROWS − 1)` = `(h, l mod 2)`, the cell below.
+                    let slot = row >> (LOG_ROWS - 1);
+                    let cell = row & ((1 << (LOG_ROWS - 1)) - 1);
+                    let instance = (slot >> 1) * m + 2 * block + (slot & 1);
+                    if cell >= self.local_cells || instance >= self.instances {
+                        continue;
                     }
-                }
-            } else {
-                let derived_block = block - self.sha_blocks + self.instances;
-                for row in 0..shape.rows() {
-                    let d = self.derived_index(row, derived_block);
+                    1 + instance * self.local_cells + cell
+                } else {
+                    let d = self.derived_index(row, block - self.sha_blocks + m);
                     if d < self.h_offset {
                         continue;
                     }
                     let sigma = d - self.h_offset;
-                    let source = if sigma == 0 {
+                    if sigma == 0 {
                         0
                     } else if sigma >= self.aliases && sigma < self.tail_rows {
                         self.f_offset + sigma - self.aliases
                     } else {
                         continue;
-                    };
-                    if bit(source) {
-                        out[row / 64] |= 1u64 << (row % 64);
                     }
+                };
+                if bit(source) {
+                    out[row / 64] |= 1u64 << (row % 64);
                 }
             }
             out
@@ -409,22 +460,27 @@ impl ChainedGeometry {
     /// `n·(m·2^LOG_ROWS + r)`. The reference bit walk is
     /// [`Self::derived_rows_reference`].
     pub fn derived_rows(&self, native: &IntegerMatrixLayout, h_rows: &[Vec<u64>]) -> Vec<Vec<u64>> {
-        let shape = Shape::new(LOG_ROWS, self.native_bits - LOG_ROWS).expect("validated geometry");
+        let shape = self.shape().expect("validated geometry");
         let native_cells = native.cells();
         let t_h = native.row_vars;
         let n = self.instances;
+        let m = self.chunk_instances();
         let words = shape.rows() / 64;
-        let chunks = shape.columns() >> self.log_instances;
-        let build_chunk = |m: usize| -> Vec<Vec<u64>> {
-            let mut out = vec![vec![0u64; words]; n];
-            transpose_chunk(
-                h_rows,
-                t_h,
-                native_cells,
-                (n * (m << LOG_ROWS)) as isize,
-                n,
-                &mut out,
-            );
+        let chunks = shape.columns() / m;
+        let build_chunk = |v: usize| -> Vec<Vec<u64>> {
+            let mut out = vec![vec![0u64; words]; m];
+            for h in 0..1usize << self.extra_rows {
+                transpose_chunk(
+                    h_rows,
+                    t_h,
+                    native_cells,
+                    (n * (v << LOG_ROWS) + h * m) as isize,
+                    n,
+                    m,
+                    h << LOG_ROWS,
+                    &mut out,
+                );
+            }
             out
         };
         #[cfg(feature = "parallel")]
@@ -444,7 +500,7 @@ impl ChainedGeometry {
         native: &IntegerMatrixLayout,
         h_rows: &[Vec<u64>],
     ) -> Vec<Vec<u64>> {
-        let shape = Shape::new(LOG_ROWS, self.native_bits - LOG_ROWS).expect("validated geometry");
+        let shape = self.shape().expect("validated geometry");
         let native_cells = native.cells();
         let t_h = native.row_vars;
         let words = shape.rows() / 64;
@@ -473,65 +529,93 @@ impl ChainedGeometry {
     }
 }
 
-/// Transposes the `2^LOG_ROWS × n` bit matrix whose row `r` is the `n`-bit
-/// word at bit `base + n·r` of the column-major native bit sequence (`t_nat`
-/// bits per native column, `n` a power of two in `8..=128`, so a word never
-/// straddles a column): `out[i]` receives bit `i` of every row. Bits at
-/// negative or out-of-range offsets read as zero. Eight rows at a time: the
-/// `n/8` byte columns of those rows are 8×8 tiles.
+/// Transposes the `2^LOG_ROWS × width` bit matrix whose row `r` is the
+/// `width` bits at bit `base + stride·r` of the column-major native bit
+/// sequence (`t_nat` bits per native column): `out[i]` receives bit `i` of
+/// row `r` at row `row_offset + r`. Bits at negative offsets or past
+/// `native_cells` read as zero. A row is read 128 bits at a time
+/// ([`read_bits`]: any alignment, across native columns), the groups in
+/// parallel; eight rows at a time, the byte columns of a group are 8×8 tiles.
+#[allow(clippy::too_many_arguments)]
 fn transpose_chunk(
     native: &[Vec<u64>],
     t_nat: usize,
     native_cells: usize,
     base: isize,
-    n: usize,
+    stride: usize,
+    width: usize,
+    row_offset: usize,
     out: &mut [Vec<u64>],
 ) {
-    debug_assert!(n.is_power_of_two() && (8..=128).contains(&n));
-    let mask_nat = (1usize << t_nat) - 1;
-    let read = |offset: isize| -> u128 {
-        if offset < 0 || offset as usize >= native_cells {
-            return 0;
-        }
-        let o = offset as usize;
-        let (c, b) = (o >> t_nat, o & mask_nat);
-        let column = &native[c];
-        let (w, sh) = (b / 64, b % 64);
-        let word = if n <= 64 {
-            ((column[w] >> sh) as u128) & ((1u128 << n) - 1)
-        } else {
-            column[w] as u128 | ((column[w + 1] as u128) << 64)
-        };
-        // A word straddling the last real cell keeps only the real bits.
-        let live = native_cells - o;
-        if live < n {
-            word & ((1u128 << live) - 1)
-        } else {
-            word
+    debug_assert!(width.is_power_of_two() && width >= 8 && out.len() == width && stride >= width);
+    debug_assert!(row_offset % 64 == 0);
+    let group_width = width.min(128);
+    let group = |g: usize, out: &mut [Vec<u64>]| {
+        let bytes = group_width / 8;
+        let mut words = [0u128; 8];
+        for r in (0..1usize << LOG_ROWS).step_by(8) {
+            for (q, word) in words.iter_mut().enumerate() {
+                let offset = base + (stride * (r + q) + 128 * g) as isize;
+                *word = read_bits(native, t_nat, native_cells, offset, group_width);
+            }
+            let row = row_offset + r;
+            let shift = row % 64;
+            for b in 0..bytes {
+                let mut tile = 0u64;
+                for (q, word) in words.iter().enumerate() {
+                    tile |= (((*word >> (8 * b)) & 0xff) as u64) << (8 * q);
+                }
+                if tile == 0 {
+                    continue;
+                }
+                let tile = crate::ligerito::transpose_8x8_bits(tile);
+                for j in 0..8 {
+                    let byte = (tile >> (8 * j)) & 0xff;
+                    out[8 * b + j][row / 64] |= byte << shift;
+                }
+            }
         }
     };
-    let bytes = n / 8;
-    let mut words = [0u128; 8];
-    for r in (0..1usize << LOG_ROWS).step_by(8) {
-        for (q, word) in words.iter_mut().enumerate() {
-            *word = read(base + (n * (r + q)) as isize);
-        }
-        let shift = r % 64;
-        for b in 0..bytes {
-            let mut tile = 0u64;
-            for (q, word) in words.iter().enumerate() {
-                tile |= (((*word >> (8 * b)) & 0xff) as u64) << (8 * q);
-            }
-            if tile == 0 {
-                continue;
-            }
-            let tile = crate::ligerito::transpose_8x8_bits(tile);
-            for j in 0..8 {
-                let byte = (tile >> (8 * j)) & 0xff;
-                out[8 * b + j][r / 64] |= byte << shift;
-            }
-        }
+    if width <= 128 {
+        group(0, out);
+        return;
     }
+    #[cfg(feature = "parallel")]
+    out.par_chunks_mut(128).enumerate().for_each(|(g, chunk)| group(g, chunk));
+    #[cfg(not(feature = "parallel"))]
+    out.chunks_mut(128).enumerate().for_each(|(g, chunk)| group(g, chunk));
+}
+
+/// `len ≤ 128` bits from bit `offset` of the column-major native bit
+/// sequence (`t_nat` bits per native column), bit `j` of the result at
+/// offset `offset + j`; bits at negative offsets or past `native_cells` are
+/// zero.
+fn read_bits(native: &[Vec<u64>], t_nat: usize, native_cells: usize, offset: isize, len: usize) -> u128 {
+    debug_assert!(len <= 128);
+    let column_bits = 1usize << t_nat;
+    let mut out = 0u128;
+    let mut got = 0usize;
+    while got < len {
+        let at = offset + got as isize;
+        if at < 0 {
+            got += ((-at) as usize).min(len - got);
+            continue;
+        }
+        let at = at as usize;
+        if at >= native_cells {
+            break;
+        }
+        let (c, b) = (at >> t_nat, at & (column_bits - 1));
+        let (w, sh) = (b / 64, b % 64);
+        let take = (64 - sh).min(len - got).min(column_bits - b).min(native_cells - at);
+        let mut chunk = native[c][w] >> sh;
+        if take < 64 {
+            chunk &= (1u64 << take) - 1;
+        }
+        out |= (chunk as u128) << got;
+        got += take;
+    }
+    out
 }
 
 /// ORs `len` bits of `src` from bit `src_bit` into `dst` at bit `dst_bit`,
@@ -573,7 +657,7 @@ impl Encoding<[u8]> for ChainedGeometry {
             self.f_offset,
             self.native_bits,
             self.sha_blocks,
-            LOG_ROWS,
+            self.log_rows(),
         ] {
             bytes.extend_from_slice(&(value as u64).to_le_bytes());
         }
@@ -590,6 +674,10 @@ pub struct ChainedStatement<'a> {
     tail: ChainedSourceTail<'a>,
     map_digest: [u8; 32],
     claim: &'a LinearClaim,
+    /// The claim is the split claim ([`super::split`]) on the block grid's
+    /// block-diagonal doubling: one more row and column variable, opened
+    /// one diagonal block at a time.
+    split: bool,
 }
 
 impl<'a> ChainedStatement<'a> {
@@ -615,6 +703,37 @@ impl<'a> ChainedStatement<'a> {
             tail,
             map_digest,
             claim,
+            split: false,
+        })
+    }
+
+    /// [`Self::new`] for a split claim ([`super::split::split_claim`]) on the
+    /// block grid's block-diagonal doubling: `claim_params` is
+    /// [`super::split::split_params`] of the block grid.
+    pub fn new_split(
+        claim_params: BitZParams,
+        geometry: ChainedGeometry,
+        parts: ChainedPackedSourceParts<'a>,
+        tail: ChainedSourceTail<'a>,
+        map_digest: [u8; 32],
+        claim: &'a LinearClaim,
+    ) -> Result<Self, ChainedError> {
+        let shape = geometry.shape().map_err(|_| ChainedError::Width)?;
+        let doubled = super::split::split_shape(&shape).map_err(|_| ChainedError::Width)?;
+        if *claim_params.shape() != doubled {
+            return Err(ChainedError::ParameterMismatch);
+        }
+        claim
+            .validate(&claim_params)
+            .map_err(|_| ChainedError::Claim)?;
+        Ok(Self {
+            claim_params,
+            geometry,
+            parts,
+            tail,
+            map_digest,
+            claim,
+            split: true,
         })
     }
 
@@ -626,41 +745,63 @@ impl<'a> ChainedStatement<'a> {
         &self.claim_params
     }
 
+    /// The claim grid: the block grid, or its doubling for a split claim.
     pub fn shape(&self) -> Shape {
         *self.claim_params.shape()
     }
 
+    /// The committed block grid.
+    pub fn committed_shape(&self) -> Shape {
+        self.geometry.shape().expect("checked at construction")
+    }
+
     /// The bytes both roles bind after the root.
-    fn frame(&self) -> Vec<u8> {
+    pub(crate) fn frame(&self) -> Vec<u8> {
         let mut frame = Vec::new();
         frame.extend_from_slice(Encoding::<[u8]>::encode(&self.claim_params).as_ref());
         frame.extend_from_slice(Encoding::<[u8]>::encode(&self.geometry).as_ref());
         frame.extend_from_slice(&self.map_digest);
+        if self.split {
+            frame.extend_from_slice(b"bitz/chained-split/v1");
+        }
         frame
     }
 
-    /// Per local source column `c` and sub-block `v`: `Σ_{r ∈ rows(c), r div
-    /// 2^LOG_ROWS = v} u1[r mod 2^LOG_ROWS]`.
-    fn local_sums(map: &PreparedVirtualMap, u1: &[Gf]) -> [Vec<Gf>; 2] {
+    /// Per sub-block `v`, top instance bits `h` and local source column `c`:
+    /// `Σ_{r ∈ rows(c), r div 2^LOG_ROWS = v} u1[(h << LOG_ROWS) | r mod 2^LOG_ROWS]`.
+    fn local_sums(&self, map: &PreparedVirtualMap, u1: &[Gf]) -> [Vec<Vec<Gf>>; 2] {
+        let groups = 1usize << self.geometry.extra_rows;
         let mask = (1usize << LOG_ROWS) - 1;
-        let mut sums = [vec![Gf::zero(); map.cols()], vec![Gf::zero(); map.cols()]];
+        let mut sums = [
+            vec![vec![Gf::zero(); map.cols()]; groups],
+            vec![vec![Gf::zero(); map.cols()]; groups],
+        ];
         for c in 0..map.cols() {
             if let Some(rows) = map.matrix().column_rows(c) {
                 for &r in rows {
-                    sums[r >> LOG_ROWS][c] += u1[r & mask];
+                    let (v, low) = (r >> LOG_ROWS, r & mask);
+                    for (h, sums_h) in sums[v].iter_mut().enumerate() {
+                        sums_h[c] += u1[(h << LOG_ROWS) | low];
+                    }
                 }
             }
         }
         sums
     }
 
-    /// The row vector of one (slot `u`, sub-block `v`) term: the local sum
-    /// of the cell each row holds, zero outside slot `u` and past the cells.
-    fn row_vector(&self, sums: &[Gf], u: usize) -> Vec<Gf> {
-        let mut rows = vec![Gf::zero(); 1 << LOG_ROWS];
-        let base = u << (LOG_ROWS - 1);
-        for cell in 0..self.geometry.local_cells {
-            rows[base + cell] = sums[cell + 1];
+    /// The row vector of one (slot `u`, sub-block `v`) term: in every group
+    /// `h` (or only `only`), the local sum of the cell each row of slot
+    /// `(h, u)` holds, zero elsewhere and past the cells.
+    fn row_vector(&self, sums: &[Vec<Gf>], u: usize, only: Option<usize>) -> Vec<Gf> {
+        let mut rows = vec![Gf::zero(); 1 << self.geometry.log_rows()];
+        for (h, sums_h) in sums.iter().enumerate() {
+            if only.is_some_and(|only| only != h) {
+                continue;
+            }
+            let base = (h << LOG_ROWS) | (u << (LOG_ROWS - 1));
+            for cell in 0..self.geometry.local_cells {
+                rows[base + cell] = sums_h[cell + 1];
+            }
         }
         rows
     }
@@ -671,88 +812,155 @@ impl<'a> ChainedStatement<'a> {
         let OpeningQuery::InnerProduct { claim } = query else {
             return Err(ChainedError::UnsupportedQuery);
         };
-        let shape = self.shape();
         let (u1, u2) = (claim.row_weights(), claim.column_weights());
-        if u1.len() != shape.rows() || u2.len() != shape.columns() {
+        let claim_shape = self.shape();
+        if u1.len() != claim_shape.rows() || u2.len() != claim_shape.columns() {
             return Err(ChainedError::Claim);
         }
+        let shape = self.committed_shape();
+        // A split claim's grid is block-diagonal (the off-diagonal blocks are
+        // zero): each diagonal block is the block grid under its own row and
+        // column weights.
+        let terms = if self.split {
+            let (rows, cols) = (shape.rows(), shape.columns());
+            let mut terms = self.block_terms(&u1[..rows], &u2[..cols])?;
+            terms.extend(self.block_terms(&u1[rows..], &u2[cols..])?);
+            terms
+        } else {
+            self.block_terms(u1, u2)?
+        };
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.frame());
+        hasher.update(Encoding::<[u8]>::encode(&claim).as_ref());
+        let binding = hasher.finalize().as_bytes().to_vec();
+        let claim = SumClaimGf::from_shape(&shape, terms, claim.target(), binding)
+            .map_err(|_| ChainedError::Claim)?;
+        Ok(OpeningQuery::InnerProductSum { claim })
+    }
+
+    /// The tensors on the committed block grid of one factored claim
+    /// `u1 ⊗ u2` on the block grid.
+    fn block_terms(&self, u1: &[Gf], u2: &[Gf]) -> Result<Vec<(Vec<Gf>, Vec<Gf>)>, ChainedError> {
+        let shape = self.committed_shape();
         let g = &self.geometry;
         let (n, blocks) = (g.instances, shape.columns());
+        let m = g.chunk_instances();
+        let groups = 1usize << g.extra_rows;
         let block_weight = |b: usize| if b < blocks { u2[b] } else { Gf::zero() };
-        let mut terms: Vec<(Vec<Gf>, Vec<Gf>)> = Vec::with_capacity(20);
+        let mut terms: Vec<(Vec<Gf>, Vec<Gf>)> = Vec::with_capacity(24);
 
-        // The local relation and the chain link: instance `2β + u`'s cells
-        // feed its own rows (blocks `2β + u + n·v`) and the next instance's.
-        let local = Self::local_sums(self.parts.local, u1);
-        let prev = Self::local_sums(self.parts.prev, u1);
+        // The local relation and the chain link: instance `h·m + 2β + u`'s
+        // cells feed its own rows (blocks `2β + u + m·v`, rows of group `h`)
+        // and the next instance's.
+        let local = self.local_sums(self.parts.local, u1);
+        let prev = self.local_sums(self.parts.prev, u1);
         for u in 0..2 {
             for v in 0..2 {
                 let cols: Vec<Gf> = (0..blocks)
                     .map(|beta| {
-                        let instance = 2 * beta + u;
-                        if instance < n {
-                            block_weight(instance + n * v)
+                        let low = 2 * beta + u;
+                        if low < m {
+                            block_weight(low + m * v)
                         } else {
                             Gf::zero()
                         }
                     })
                     .collect();
-                terms.push((self.row_vector(&local[v], u), cols));
+                terms.push((self.row_vector(&local[v], u, None), cols));
                 let cols: Vec<Gf> = (0..blocks)
                     .map(|beta| {
-                        let instance = 2 * beta + u;
-                        if instance + 1 < n {
-                            block_weight(instance + 1 + n * v)
+                        let low = 2 * beta + u;
+                        if low + 1 < m {
+                            block_weight(low + 1 + m * v)
                         } else {
                             Gf::zero()
                         }
                     })
                     .collect();
-                terms.push((self.row_vector(&prev[v], u), cols));
+                terms.push((self.row_vector(&prev[v], u, None), cols));
             }
         }
-        // The last instance's rows from its own cells (slot 1 of the last block).
-        let last = Self::local_sums(self.parts.last, u1);
+        // The chain link across groups: instance `(h, m − 1)` (slot `(h, 1)`
+        // of the last block) feeds instance `(h + 1, 0)`'s rows.
+        if g.extra_rows > 0 {
+            for v in 0..2 {
+                let mut rows = vec![Gf::zero(); shape.rows()];
+                for h in 0..groups - 1 {
+                    let base = (h << LOG_ROWS) | (1 << (LOG_ROWS - 1));
+                    for cell in 0..g.local_cells {
+                        rows[base + cell] = prev[v][h + 1][cell + 1];
+                    }
+                }
+                let mut cols = vec![Gf::zero(); blocks];
+                cols[g.last_block()] = block_weight(m * v);
+                terms.push((rows, cols));
+            }
+        }
+        // The last instance's rows from its own cells (slot `(groups − 1, 1)`
+        // of the last block).
+        let last = self.local_sums(self.parts.last, u1);
         for v in 0..2 {
             let mut cols = vec![Gf::zero(); blocks];
-            cols[g.last_block()] = block_weight(n - 1 + n * v);
-            terms.push((self.row_vector(&last[v], 1), cols));
+            cols[g.last_block()] = block_weight(m - 1 + m * v);
+            terms.push((self.row_vector(&last[v], 1, Some(groups - 1)), cols));
         }
         // The tail: only its own cells (`aliases ≤ σ < tail_rows`) sit at the
         // mirror of their derived rows; every other mirror position (the SHA
         // rows above the boundary, the aliased rows `0 < σ < aliases`, the
         // rows past the tail's end) holds no source and weighs nothing, as in
-        // the dense transpose. Derived indices `[lo, hi)` meet chunk `m` in
+        // the dense transpose. Derived indices `[lo, hi)` meet chunk `c` in
         // the lexicographic `(row, instance)` range `[p_lo, p_hi)` of
         // `p = n·row + instance`: whole chunks share one `u1` tensor, a
-        // partial one takes a row-range tensor and at most two single-row
-        // tensors.
+        // partial one takes a row-range tensor and, per partial row, one
+        // tensor per group its instances fill completely or in part.
         {
             let lo = g.h_offset + g.aliases;
             let hi = g.h_offset + g.tail_rows;
             let chunk_cells = n << LOG_ROWS;
-            let committed = |derived_block: usize| derived_block - n + g.sha_blocks;
+            let committed = |derived_block: usize| derived_block - m + g.sha_blocks;
             let mut whole_chunks = false;
             let mut full_cols = vec![Gf::zero(); blocks];
-            let chunk_cols = |m: usize, keep: &dyn Fn(usize) -> bool| -> Vec<Gf> {
+            // Columns of chunk `c` for the low instance bits `keep` admits.
+            let chunk_cols = |c: usize, keep: &dyn Fn(usize) -> bool| -> Vec<Gf> {
                 let mut cols = vec![Gf::zero(); blocks];
-                for i in 0..n {
-                    let b = n * m + i;
-                    if b < blocks && keep(i) {
+                for low in 0..m {
+                    let b = m * c + low;
+                    if b < blocks && keep(low) {
                         cols[committed(b)] = u2[b];
                     }
                 }
                 cols
             };
+            // Local row `r`'s instances `[a, b)`: one tensor per group they
+            // fill in part, one for the groups they fill completely.
+            let partial_row = |terms: &mut Vec<(Vec<Gf>, Vec<Gf>)>, c: usize, r: usize, a: usize, b: usize| {
+                let mut full = vec![Gf::zero(); shape.rows()];
+                let mut any_full = false;
+                for h in a / m..=(b - 1) / m {
+                    let (from, to) = (a.max(h * m) - h * m, b.min((h + 1) * m) - h * m);
+                    let row = (h << LOG_ROWS) | r;
+                    if from == 0 && to == m {
+                        full[row] = u1[row];
+                        any_full = true;
+                    } else {
+                        let mut rows = vec![Gf::zero(); shape.rows()];
+                        rows[row] = u1[row];
+                        terms.push((rows, chunk_cols(c, &|low| low >= from && low < to)));
+                    }
+                }
+                if any_full {
+                    terms.push((full, chunk_cols(c, &|_| true)));
+                }
+            };
             if lo < hi {
-                for m in lo / chunk_cells..=(hi - 1) / chunk_cells {
-                    let start = m * chunk_cells;
+                for c in lo / chunk_cells..=(hi - 1) / chunk_cells {
+                    let start = c * chunk_cells;
                     let p_lo = lo.max(start) - start;
                     let p_hi = hi.min(start + chunk_cells) - start;
                     if p_lo == 0 && p_hi == chunk_cells {
                         whole_chunks = true;
-                        for i in 0..n {
-                            let b = n * m + i;
+                        for low in 0..m {
+                            let b = m * c + low;
                             if b < blocks {
                                 full_cols[committed(b)] = u2[b];
                             }
@@ -762,22 +970,20 @@ impl<'a> ChainedStatement<'a> {
                     let (r0, r1) = (p_lo.div_ceil(n), p_hi / n);
                     if r0 < r1 {
                         let mut rows = vec![Gf::zero(); shape.rows()];
-                        rows[r0..r1].copy_from_slice(&u1[r0..r1]);
-                        terms.push((rows, chunk_cols(m, &|_| true)));
+                        for h in 0..groups {
+                            let base = h << LOG_ROWS;
+                            rows[base + r0..base + r1].copy_from_slice(&u1[base + r0..base + r1]);
+                        }
+                        terms.push((rows, chunk_cols(c, &|_| true)));
                     }
                     let same_row = p_lo / n == p_hi / n;
                     if p_lo % n != 0 {
-                        let (r, i_lo) = (p_lo / n, p_lo % n);
-                        let i_hi = if same_row { p_hi % n } else { n };
-                        let mut rows = vec![Gf::zero(); shape.rows()];
-                        rows[r] = u1[r];
-                        terms.push((rows, chunk_cols(m, &|i| i >= i_lo && i < i_hi)));
+                        let (r, a) = (p_lo / n, p_lo % n);
+                        let b = if same_row { p_hi % n } else { n };
+                        partial_row(&mut terms, c, r, a, b);
                     }
                     if p_hi % n != 0 && !(p_lo % n != 0 && same_row) {
-                        let (r, i_hi) = (p_hi / n, p_hi % n);
-                        let mut rows = vec![Gf::zero(); shape.rows()];
-                        rows[r] = u1[r];
-                        terms.push((rows, chunk_cols(m, &|i| i < i_hi)));
+                        partial_row(&mut terms, c, p_hi / n, 0, p_hi % n);
                     }
                 }
             }
@@ -809,16 +1015,18 @@ impl<'a> ChainedStatement<'a> {
         terms.push((alias_rows, alias_cols));
         // The constant: every instance's rows from source column 0 (the
         // tail's row 0 too, below).
-        let first = Self::local_sums(self.parts.first, u1);
+        let first = self.local_sums(self.parts.first, u1);
         let mut kappa = Gf::zero();
         for v in 0..2 {
             let mut instance_sum = Gf::zero();
-            for instance in 0..n {
-                instance_sum += block_weight(instance + n * v);
+            for low in 0..m {
+                instance_sum += block_weight(low + m * v);
             }
-            kappa += local[v][0] * instance_sum;
-            kappa += first[v][0] * block_weight(n * v);
-            kappa += last[v][0] * block_weight(n - 1 + n * v);
+            for local_h in &local[v] {
+                kappa += local_h[0] * instance_sum;
+            }
+            kappa += first[v][0][0] * block_weight(m * v);
+            kappa += last[v][groups - 1][0] * block_weight(m - 1 + m * v);
         }
         // Tail row 0 is the constant's own mirror (`aliases[0] = 0`), outside
         // the tail term.
@@ -830,14 +1038,7 @@ impl<'a> ChainedStatement<'a> {
         let mut const_cols = vec![Gf::zero(); blocks];
         const_cols[block0] = Gf::one();
         terms.push((const_rows, const_cols));
-
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&self.frame());
-        hasher.update(Encoding::<[u8]>::encode(&claim).as_ref());
-        let binding = hasher.finalize().as_bytes().to_vec();
-        let claim = SumClaimGf::from_shape(&shape, terms, claim.target(), binding)
-            .map_err(|_| ChainedError::Claim)?;
-        Ok(OpeningQuery::InnerProductSum { claim })
+        Ok(terms)
     }
 }
 
@@ -851,10 +1052,12 @@ impl BitZProver {
         hint: &FlockCommitHint,
         derived_rows: &[Vec<u64>],
         transcript: &mut ProverState,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
     ) -> Result<(), ProveError> {
         let shape = statement.shape();
-        if *self.params() != statement.claim_params || pcs.bit_len() != 1usize << shape.log_bits() {
+        if *self.params() != statement.claim_params
+            || pcs.bit_len() != 1usize << statement.committed_shape().log_bits()
+        {
             return Err(ProveError::Chained(ChainedError::ParameterMismatch));
         }
         if derived_rows.len() != shape.columns()
@@ -873,7 +1076,9 @@ impl BitZProver {
         super::trace_start();
         let started = std::time::Instant::now();
         let shape = statement.shape();
-        let binary = (shape.log_rows(), shape.log_columns());
+        // The opening's binary sumcheck runs over the committed block grid.
+        let committed = statement.committed_shape();
+        let binary = (committed.log_rows(), committed.log_columns());
         let native = pcs
             .native_schedule(Some(shape), Some(binary), ood)
             .map_err(|_| ProveError::Opening(crate::bitz::pcs::ProveError::Internal))?;
@@ -884,6 +1089,7 @@ impl BitZProver {
             .send_fold(statement.claim, derived_rows, transcript)
             .map_err(ProveError::Fold)?;
         super::trace("fold+images", started);
+        super::size_mark("folds", transcript);
         let started = std::time::Instant::now();
         let layout = IntegerMatrixLayout {
             row_vars: shape.log_rows(),
@@ -894,6 +1100,7 @@ impl BitZProver {
             .map_err(ProveError::Reduction)?;
         drop(packed);
         super::trace("gkr", started);
+        super::size_mark("product tree (GKR)", transcript);
         let started = std::time::Instant::now();
         let query = statement
             .transpose_query(query)
@@ -916,10 +1123,12 @@ impl BitZVerifier {
         pcs: &Pcs,
         com: Root,
         mut transcript: VerifierState<'_>,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
     ) -> Result<(), VerifyError> {
         let shape = statement.shape();
-        if *self.params() != statement.claim_params || pcs.bit_len() != 1usize << shape.log_bits() {
+        if *self.params() != statement.claim_params
+            || pcs.bit_len() != 1usize << statement.committed_shape().log_bits()
+        {
             return Err(VerifyError::Chained(ChainedError::ParameterMismatch));
         }
         transcript.public_message(CHAINED_STATEMENT_LABEL);
@@ -929,7 +1138,9 @@ impl BitZVerifier {
 
         let started = std::time::Instant::now();
         let shape = statement.shape();
-        let binary = (shape.log_rows(), shape.log_columns());
+        // The opening's binary sumcheck runs over the committed block grid.
+        let committed = statement.committed_shape();
+        let binary = (committed.log_rows(), committed.log_columns());
         let native = pcs
             .native_schedule(Some(shape), Some(binary), ood)
             .map_err(|_| VerifyError::Opening(crate::bitz::pcs::VerifyError::Internal))?;
@@ -970,9 +1181,10 @@ mod layout_tests {
         *state
     }
 
-    fn geometry(instances: usize) -> ChainedGeometry {
+    fn geometry(instances: usize, extra_rows: usize) -> ChainedGeometry {
         // SHA-like: 20_457 derived rows and 6_888 nonconstant cells per
-        // instance, a 300_000-row identity tail with 257 aliases.
+        // instance, a 300_000-row identity tail with 257 aliases; the top
+        // `extra_rows` instance bits in the row index.
         let log_instances = instances.ilog2() as usize;
         let local_rows = 20_457;
         let local_cells = 6_888;
@@ -990,7 +1202,8 @@ mod layout_tests {
             h_offset,
             f_offset,
             native_bits,
-            sha_blocks: instances / 2,
+            sha_blocks: instances >> (extra_rows + 1),
+            extra_rows,
         }
     }
 
@@ -1002,8 +1215,14 @@ mod layout_tests {
 
     #[test]
     fn transposed_gathers_match_the_bit_walks() {
-        for instances in [8usize, 64, 128] {
-            let g = geometry(instances);
+        // From 512 instances the 257 aliases leave the tail's reads off the
+        // instance-row word; at 4096 an instance row spans two native columns.
+        let cases = [8usize, 64, 128, 256, 512, 1024, 4096]
+            .into_iter()
+            .flat_map(|n| [0usize, 2, 4].into_iter().map(move |e| (n, e)))
+            .filter(|&(n, e)| e + 3 <= n.ilog2() as usize);
+        for (instances, extra) in cases {
+            let g = geometry(instances, extra);
             let mut state = 0x0123_4567_89ab_cdefu64 ^ instances as u64;
             let native_h = IntegerMatrixLayout {
                 row_vars: 11,
@@ -1021,7 +1240,7 @@ mod layout_tests {
             assert_eq!(
                 g.derived_rows(&native_h, &h_rows),
                 g.derived_rows_reference(&native_h, &h_rows),
-                "derived, n = {instances}"
+                "derived, n = {instances}, e = {extra}"
             );
             let (got, want) = (
                 g.committed_rows(&native_f, &f_rows),
@@ -1030,14 +1249,14 @@ mod layout_tests {
             assert_eq!(
                 got.len(),
                 want.len(),
-                "committed block count, n = {instances}"
+                "committed block count, n = {instances}, e = {extra}"
             );
             for (block, (a, b)) in got.iter().zip(&want).enumerate() {
                 for (w, (x, y)) in a.iter().zip(b).enumerate() {
                     assert_eq!(
                         x,
                         y,
-                        "committed n = {instances}: block {block} (sha_blocks {}) word {w} (rows {}..): got {x:#x} want {y:#x}",
+                        "committed n = {instances}, e = {extra}: block {block} (sha_blocks {}) word {w} (rows {}..): got {x:#x} want {y:#x}",
                         g.sha_blocks,
                         w * 64
                     );
@@ -1135,12 +1354,12 @@ mod geometry_tests {
     #[test]
     fn geometry_admits_only_what_the_tensors_carry() {
         let good = locals(LOCAL_ROWS, &[(5, 1), (5, 2)], &[(7, 0)]);
-        for n in [8usize, 16, 128] {
+        for n in [8usize, 16, 128, 256, 512, 4096] {
             assert!(geometry(n, &good, &digest(n, 257)).is_ok(), "n = {n}");
         }
         let aliases = digest(8, 257);
-        // The transposes read an instance row as one word of 8..=128 bits.
-        for n in [2usize, 4, 256, 512] {
+        // The transposes read an instance row in whole bytes.
+        for n in [2usize, 4, 12] {
             assert_eq!(
                 geometry(n, &good, &digest(n, 257)),
                 Err(ChainedError::Instances),
@@ -1156,8 +1375,8 @@ mod geometry_tests {
                 "{rows} rows"
             );
         }
-        // The tail cells start off an instance-row word.
-        assert_eq!(geometry(8, &good, &digest(8, 258)), Err(ChainedError::Tail));
+        // The tail cells may start anywhere in an instance row.
+        assert!(geometry(8, &good, &digest(8, 258)).is_ok());
         // Tail row 0 is not the constant.
         let mut shifted = aliases.clone();
         shifted[0] = 1;

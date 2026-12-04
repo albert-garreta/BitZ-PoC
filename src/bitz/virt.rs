@@ -129,7 +129,7 @@ impl<'a, M: VirtualMap> VirtualStatement<'a, M> {
 
     /// The bytes both roles bind after the root: the claim parameters, the
     /// committed shape, the map digest.
-    fn frame(&self) -> Vec<u8> {
+    pub(crate) fn frame(&self) -> Vec<u8> {
         let mut frame = Vec::with_capacity(48 + 16 + 32);
         frame.extend_from_slice(Encoding::<[u8]>::encode(&self.claim_params).as_ref());
         frame.extend_from_slice(&(self.committed.log_rows() as u64).to_le_bytes());
@@ -198,7 +198,7 @@ impl<'a, M: VirtualMap> VirtualStatement<'a, M> {
 
 /// The committed rows as the one row of the single-column claim shape:
 /// column after column, cell `c · 2^t + b` at bit `c · 2^t + b`.
-fn flatten_rows(rows: &[Vec<u64>]) -> Vec<u64> {
+pub(crate) fn flatten_rows(rows: &[Vec<u64>]) -> Vec<u64> {
     let mut flat = Vec::with_capacity(rows.iter().map(Vec::len).sum());
     for row in rows {
         flat.extend_from_slice(row);
@@ -218,7 +218,7 @@ impl BitZProver {
         hint: &FlockCommitHint,
         derived_rows: &[Vec<u64>],
         transcript: &mut ProverState,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
     ) -> Result<(), ProveError> {
         let shape = *self.params.shape();
         if self.params != statement.claim_params
@@ -254,6 +254,7 @@ impl BitZProver {
             .send_fold(statement.claim, derived_rows, transcript)
             .map_err(ProveError::Fold)?;
         super::trace("fold+images", started);
+        super::size_mark("folds", transcript);
         let started = std::time::Instant::now();
         let layout = IntegerMatrixLayout {
             row_vars: shape.log_rows(),
@@ -264,6 +265,7 @@ impl BitZProver {
             .map_err(ProveError::Reduction)?;
         drop(packed);
         super::trace("gkr", started);
+        super::size_mark("product tree (GKR)", transcript);
 
         let started = std::time::Instant::now();
         let query = statement
@@ -307,7 +309,7 @@ impl BitZVerifier {
         pcs: &Pcs,
         com: Root,
         mut transcript: VerifierState<'_>,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
     ) -> Result<(), VerifyError> {
         if self.params != statement.claim_params
             || pcs.bit_len() != 1usize << statement.committed.log_bits()

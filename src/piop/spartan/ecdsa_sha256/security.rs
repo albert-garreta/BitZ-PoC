@@ -58,6 +58,21 @@ pub struct Sha256EcdsaSecurity {
     /// Its claim is bound just after the commitment and checked at the final opening.
     /// `None` in unique-decoding mode; corresponds to `step0:ood-draw` in `blocks`.
     pub(crate) ood: Option<OodRoundParams>,
+    /// Grinding bits before Round 1's prime `q_2` under a reduced modulus
+    /// (Strategy 2), after the prover's integer claim value. Corresponds to
+    /// `round1-prime` in `blocks`; zero otherwise.
+    pub(crate) round1: u32,
+}
+
+/// Rigorous lower bound on `log2` of the number of primes in `[min, max]`
+/// (`17 <= min < max`): `π(max) − π(min) >= max/ln max − 1.25506·min/ln min`
+/// (Rosser–Schoenfeld: `π(x) > x/ln x` for `x >= 17`, `π(x) < 1.25506·x/ln x`
+/// for `x > 1`).
+pub(crate) fn log2_prime_count_between(min: u128, max: u128) -> f64 {
+    let (lo, hi) = (min as f64, max as f64);
+    let count = hi / hi.ln() - 1.25506 * lo / lo.ln();
+    assert!(count > 1.0, "prime-count bound needs a wide interval");
+    count.log2()
 }
 
 impl Sha256EcdsaSecurity {
@@ -116,9 +131,10 @@ impl Sha256EcdsaSecurity {
             });
             Ok(bits)
         };
-        let q_inv = 2f64.powi(-112);
-        let divisors = prepared.local.defect_bits / 112;
-        let bad_prime = f64::from(divisors) * 2f64.powf(-log2_prime_count_lower_bound(113));
+        let bits = prepared.modulus_bits();
+        let q_inv = 2f64.powi(1 - bits as i32);
+        let divisors = prepared.local.defect_bits / (bits - 1);
+        let bad_prime = f64::from(divisors) * 2f64.powf(-log2_prime_count_lower_bound(bits));
         // The maximum all-row arity keeps the two benchmark modes on one schedule.
         let max_outer = (256 * prepared.compressions() + prepared.local.rows())
             .next_power_of_two()
@@ -139,6 +155,22 @@ impl Sha256EcdsaSecurity {
             2. * q_inv,
             prepared.h_layout.row_vars + prepared.h_layout.col_vars,
         )?;
+        // Round 1 (Strategy 2): a wrong integer value `T` passes only if `q_2`
+        // divides `T − T*`, with `|T − T*| <= cells·(q_1 − 1)^2 <
+        // 2^{claim bits + 2·bits}`; at most `⌊that / log2 min⌋` primes of the
+        // interval divide it.
+        let round1 = if prepared.reduce_modulus {
+            let (min, max) = prepared.round1_interval();
+            let defect = prepared.opening_claim_bits() as u32 + 2 * bits;
+            let divisors = defect / (127 - min.leading_zeros());
+            add(
+                "round1-prime",
+                f64::from(divisors) * 2f64.powf(-log2_prime_count_between(min, max)),
+                1,
+            )?
+        } else {
+            0
+        };
         let ligerito = prepared.ligerito_configuration();
         let mut geometry = if let Some(chained) = &prepared.bitz {
             let shape = chained.geometry.shape().map_err(|e| error(format!("native geometry: {e:?}")))?;
@@ -149,6 +181,11 @@ impl Sha256EcdsaSecurity {
         } else {
             crate::bitz::grinding::Geometry::opening(&prepared.h_layout, &prepared.f_layout, false)
         };
+        // A split modulus folds the claim on the block-diagonal doubling of
+        // its grid ([`crate::bitz::split`]): one more row and column variable.
+        if prepared.split_modulus {
+            geometry.integer = geometry.integer.map(|(rows, columns)| (rows + 1, columns + 1));
+        }
         geometry.ood = ligerito.ood_bits().is_some();
         let policy = crate::bitz::grinding::Policy::new(Some(prepared.lambda), 0, 0).map_err(error)?;
         let native = crate::bitz::grinding::Schedule::new(policy, geometry).map_err(error)?;
@@ -173,6 +210,7 @@ impl Sha256EcdsaSecurity {
                 });
                 Ok(OodRoundParams {
                     grinding_bits: work,
+                    extension: ligerito.extension(),
                 })
             })
             .transpose()?;
@@ -195,6 +233,7 @@ impl Sha256EcdsaSecurity {
             native,
             flock,
             ood,
+            round1,
         })
     }
 }

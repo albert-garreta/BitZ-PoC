@@ -13,8 +13,10 @@ use flock_core::challenger::Challenger;
 use flock_core::merkle::{Hash, HashKind};
 use flock_core::pcs::commit::PcsParams;
 use flock_core::pcs::ligerito::{
-    LigeritoProfile, LigeritoProof, LigeritoSecurityConfig, ProverConfig, VerifierConfig,
-    embedded_security_config, recursive_prover_with_basis, recursive_verifier_with_basis_succinct,
+    BranchLevel0, LigeritoProfile, LigeritoProof, LigeritoSecurityConfig, MergeBranchProver,
+    MergeBranchVerifier, ProverConfig, RecursiveProof, VerifierConfig, embedded_security_config,
+    recursive_prover_with_basis, recursive_prover_with_basis_merged,
+    recursive_verifier_with_basis_merged, recursive_verifier_with_basis_succinct,
 };
 use flock_core::pcs::pack::{LOG_PACKING, PACKING_WIDTH as CLAIM_COUNT};
 use flock_core::pcs::ring_switch::{
@@ -29,9 +31,15 @@ use super::sumcheck;
 use super::grinding::{Geometry, Policy, Schedule, Stage};
 use super::transcript::{ProverState, PublicTranscript, VerifierState};
 use crate::ligerito_flock::{
-    FlockCommitHint, add_ood_basis, commit_rs_ligerito_rows, ood_residual_evals,
+    FlockCommitHint, OodClaim, add_ood_basis, add_ood_basis_ext, commit_rs_ligerito_rows,
+    ood_residual_evals, ood_residual_evals_ext,
 };
 use field::Gf128 as Gf;
+use flock_core::field::Gf256;
+use flock_core::pcs::ligerito::ext::{
+    LigeritoProofExt, recursive_prover_with_basis_ext, recursive_verifier_with_basis_succinct_ext,
+};
+use flock_core::pcs::tensor_algebra::TensorAlgebra;
 
 const MLE_STATEMENT_LABEL: &[u8] = b"bitz/pcs/mle-opening/v1";
 const INNER_PRODUCT_STATEMENT_LABEL: &[u8] = b"bitz/pcs/bit-inner-product/v2";
@@ -42,11 +50,16 @@ const CHALLENGES_LABEL: &[u8] = b"bitz/pcs/ring-switch-challenges/v1";
 /// The composed caller's Round-0 claim, batched into the Ligerito basis
 /// (this crate's addition; absent in their protocol).
 const OOD_CLAIM_LABEL: &[u8] = b"bitz/bitz/round0-claim/v1";
+/// [`OOD_CLAIM_LABEL`] for a Round-0 claim over GF(2^256).
+const OOD_CLAIM_EXT_LABEL: &[u8] = b"bitz/bitz/round0-claim/gf2-256/v1";
 const PROOF_HINT_LIMIT: usize = 64 * 1024 * 1024;
 
 const VECTOR_SQUEEZE_TAG: &[u8] = b"pcs/flock/sample-vector/v1";
 const POW_TAG: &[u8] = b"pcs/flock/pow/v1";
 const LIGERITO_BASIS_LABEL: &[u8] = b"flock-ligerito-basis-v0";
+/// [`LIGERITO_BASIS_LABEL`] of the GF(2^256) opening
+/// ([`flock_core::pcs::ligerito::ext`]).
+const LIGERITO_BASIS_EXT_LABEL: &[u8] = b"flock-ligerito-basis-ext-v0";
 const MAX_OBSERVED_BYTES: usize = 32;
 
 /// Errors from PCS configuration.
@@ -129,6 +142,10 @@ pub struct Pcs {
     packed_len: usize,
     native_policy: Policy,
     flock_plan: Option<Arc<GrindingPlan>>,
+    /// The Ligerito challenges live in GF(2^256) (`field = "f256"`): the
+    /// opening runs [`recursive_prover_with_basis_ext`] and takes a Round-0
+    /// claim over the extension.
+    extension: bool,
 }
 
 impl Pcs {
@@ -154,9 +171,9 @@ impl Pcs {
     }
 
     pub(crate) fn native_schedule(
-        &self, integer: Option<Shape>, binary: Option<(usize, usize)>, ood: Option<(&[Gf], Gf)>,
+        &self, integer: Option<Shape>, binary: Option<(usize, usize)>, ood: Option<OodClaim<'_>>,
     ) -> Result<Schedule, ConfigError> {
-        if ood.is_some_and(|(point, _)| point.len() != self.params.m - LOG_PACKING) {
+        if ood.is_some_and(|claim| claim.vars() != self.params.m - LOG_PACKING) {
             return Err(ConfigError::Invalid("OOD point arity"));
         }
         Schedule::new(self.native_policy, Geometry {
@@ -208,7 +225,9 @@ impl Pcs {
         let (prover_config, verifier_config) = security
             .to_prover_verifier_configs()
             .map_err(|_| ConfigError::Invalid("prover config"))?;
-        Self::from_parts(params, prover_config, verifier_config)
+        let mut pcs = Self::from_parts(params, prover_config, verifier_config)?;
+        pcs.extension = security.field == "f256";
+        Ok(pcs)
     }
 
     /// The scheme over explicit flock prover/verifier configurations (a
@@ -262,6 +281,7 @@ impl Pcs {
             packed_len,
             native_policy: Policy::UNGRINDED,
             flock_plan: None,
+            extension: false,
         })
     }
 
@@ -314,7 +334,7 @@ impl Pcs {
         query: &OpeningQuery,
         statement_binding: StatementBinding,
         transcript: &mut ProverState,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<OodClaim<'_>>,
     ) -> Result<(), ProveError> {
         self.prove_lin_rows(
             hint,
@@ -342,7 +362,7 @@ impl Pcs {
         query: &OpeningQuery,
         statement_binding: StatementBinding,
         transcript: &mut ProverState,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<OodClaim<'_>>,
     ) -> Result<(), ProveError> {
         if hint.packed_message().len() != self.packed_len {
             return Err(ProveError::PackedWitnessLengthMismatch);
@@ -369,6 +389,7 @@ impl Pcs {
                 let started = std::time::Instant::now();
                 let reduced = sumcheck::prove(claim, rows, packed_cols, transcript)?;
                 super::trace("  sumcheck", started);
+                super::size_mark("query sumcheck", transcript);
                 let ring_switch = RingSwitch::new(&reduced.point, self.params.m)?;
                 bind_mle_statement(self, &root, &reduced.point, reduced.target, transcript);
                 self.prove_mle(hint, &ring_switch, reduced.target, transcript, ood)
@@ -382,6 +403,7 @@ impl Pcs {
                 let started = std::time::Instant::now();
                 let reduced = sumcheck::prove_sum(claim, rows, packed_cols, transcript)?;
                 super::trace("  sumcheck (sum)", started);
+                super::size_mark("query sumcheck", transcript);
                 let ring_switch = RingSwitch::new(&reduced.point, self.params.m)?;
                 bind_mle_statement(self, &root, &reduced.point, reduced.target, transcript);
                 self.prove_mle(hint, &ring_switch, reduced.target, transcript, ood)
@@ -396,7 +418,7 @@ impl Pcs {
         query: &OpeningQuery,
         statement_binding: StatementBinding,
         transcript: &mut VerifierState<'_>,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<OodClaim<'_>>,
     ) -> Result<(), VerifyError> {
         let native = self.native_schedule(None, query.binary_dimensions(), ood)
             .map_err(|_| VerifyError::VerificationFailed)?;
@@ -434,6 +456,496 @@ impl Pcs {
         }
     }
 
+    /// [`Pcs::verify_lin`] for an already-bound factored inner-product
+    /// claim with deferred row weights and `eq(col_point, ·)` column weights
+    /// ([`sumcheck::verify_deferred`]): the prover runs [`Pcs::prove_lin`]
+    /// on the explicit claim with [`StatementBinding::AlreadyBound`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_lin_deferred(
+        &self,
+        commitment: &Root,
+        row_vars: usize,
+        col_point: &[Gf],
+        target: Gf,
+        row_weight_at: impl FnOnce(&[Gf]) -> Gf,
+        transcript: &mut VerifierState<'_>,
+        ood: Option<OodClaim<'_>>,
+    ) -> Result<(), VerifyError> {
+        if row_vars.checked_add(col_point.len()) != Some(self.params.m) {
+            return Err(VerifyError::WeightLengthMismatch);
+        }
+        let native = self.native_schedule(None, Some((row_vars, col_point.len())), ood)
+            .map_err(|_| VerifyError::VerificationFailed)?;
+        transcript.continue_native(native).map_err(|_| VerifyError::VerificationFailed)?;
+        transcript.public_message(SUMCHECK_LABEL);
+        let reduced = sumcheck::verify_deferred(row_vars, col_point, target, row_weight_at, transcript)?;
+        let ring_switch = RingSwitch::new(&reduced.point, self.params.m)?;
+        bind_mle_statement(self, &commitment.0, &reduced.point, reduced.target, transcript);
+        self.verify_mle(commitment, &ring_switch, reduced.target, transcript, ood)
+    }
+
+    /// The opening of two commitments in ONE Ligerito run (the logarithmic
+    /// scheme's `f` and fold bits): each claim is reduced to a packed claim
+    /// under its own native schedule (sumcheck, ring switch, Round-0 batch),
+    /// then `self`'s message `A` and `pcs_b`'s message `B` are opened by
+    /// flock's merged recursion, `B` joining `A`'s ladder where their folded
+    /// messages have the same size (`plan`). Both statements must already be
+    /// bound (they are derived from the transcript).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prove_lin_pair(
+        &self,
+        hint_a: &FlockCommitHint,
+        query_a: &OpeningQuery,
+        ood_a: Option<(&[Gf], Gf)>,
+        pcs_b: &Pcs,
+        hint_b: &FlockCommitHint,
+        query_b: &OpeningQuery,
+        ood_b: Option<(&[Gf], Gf)>,
+        plan: &MergePlan,
+        transcript: &mut ProverState,
+    ) -> Result<PairSizes, ProveError> {
+        self.prove_lin_pair_rows(
+            hint_a,
+            hint_a.rows(),
+            hint_a.packed_cols(),
+            query_a,
+            ood_a,
+            pcs_b,
+            hint_b,
+            query_b,
+            ood_b,
+            plan,
+            transcript,
+        )
+    }
+
+    /// [`Pcs::prove_lin_pair`] with `A`'s committed bits presented in its
+    /// query's shape, as [`Pcs::prove_lin_rows`] takes them (a virtual
+    /// opening passes them as the one row of a single-column claim).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prove_lin_pair_rows(
+        &self,
+        hint_a: &FlockCommitHint,
+        rows_a: &[Vec<u64>],
+        packed_cols_a: &[Vec<u64>],
+        query_a: &OpeningQuery,
+        ood_a: Option<(&[Gf], Gf)>,
+        pcs_b: &Pcs,
+        hint_b: &FlockCommitHint,
+        query_b: &OpeningQuery,
+        ood_b: Option<(&[Gf], Gf)>,
+        plan: &MergePlan,
+        transcript: &mut ProverState,
+    ) -> Result<PairSizes, ProveError> {
+        // A grinding work plan is derived for one ladder; the merged chain
+        // has none, so a planned opener cannot take this path.
+        if self.flock_plan.is_some() || pcs_b.flock_plan.is_some() {
+            return Err(ProveError::Internal);
+        }
+        if !self.plan_matches(pcs_b, plan) {
+            return Err(ProveError::Internal);
+        }
+        let start = transcript.written();
+        let (basis_a, target_a) =
+            self.reduce_to_packed_rows(hint_a, rows_a, packed_cols_a, query_a, transcript, ood_a)?;
+        let after_a = transcript.written();
+        let (basis_b, target_b) = pcs_b.reduce_to_packed(hint_b, query_b, transcript, ood_b)?;
+        let after_b = transcript.written();
+        let started = std::time::Instant::now();
+        let data_a = hint_a.flock_prover_data();
+        let data_b = hint_b.flock_prover_data();
+        let raw = ProverChallenger::new_ligerito(transcript, target_a);
+        let mut challenger = AtomicChallenger::new(raw, None);
+        let (ligerito, branch) = recursive_prover_with_basis_merged(
+            &plan.prover_config,
+            hint_a.packed_message().to_vec(),
+            basis_a,
+            target_a,
+            &data_a.codeword,
+            &data_a.merkle_tree,
+            MergeBranchProver {
+                packed_witness: std::borrow::Cow::Borrowed(hint_b.packed_message()),
+                b_initial: basis_b,
+                target: target_b,
+                codeword: &data_b.codeword,
+                tree: &data_b.merkle_tree,
+                level0: plan.branch,
+                merge_iter: plan.merge_iter,
+            },
+            &mut challenger,
+        );
+        if !challenger.finish() {
+            return Err(ProveError::Internal);
+        }
+        super::trace("  ligerito (merged)", started);
+        write_opening_proof(&ligerito, transcript)?;
+        let after_chain = transcript.written();
+        write_branch_proof(&branch, transcript)?;
+        let end = transcript.written();
+        let between = |from: (usize, usize), to: (usize, usize)| (to.0 - from.0, to.1 - from.1);
+        Ok(PairSizes {
+            reduce_a: between(start, after_a),
+            reduce_b: between(after_a, after_b),
+            chain: between(after_b, after_chain),
+            branch: between(after_chain, end),
+        })
+    }
+
+    /// The verifier of [`Pcs::prove_lin_pair`], `A`'s claim factored with
+    /// deferred row weights and `eq(col_point, ·)` columns (as
+    /// [`Pcs::verify_lin_deferred`]), `B`'s an explicit query.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_lin_pair_deferred(
+        &self,
+        root_a: &Root,
+        row_vars_a: usize,
+        col_point_a: &[Gf],
+        target_a: Gf,
+        row_weight_at: impl FnOnce(&[Gf]) -> Gf,
+        ood_a: Option<(&[Gf], Gf)>,
+        pcs_b: &Pcs,
+        root_b: &Root,
+        query_b: &OpeningQuery,
+        ood_b: Option<(&[Gf], Gf)>,
+        plan: &MergePlan,
+        transcript: &mut VerifierState<'_>,
+    ) -> Result<(), VerifyError> {
+        if self.flock_plan.is_some() || pcs_b.flock_plan.is_some() {
+            return Err(VerifyError::Internal);
+        }
+        if !self.plan_matches(pcs_b, plan) {
+            return Err(VerifyError::Internal);
+        }
+        // A: the deferred inner-product sumcheck, then its ring switch.
+        if row_vars_a.checked_add(col_point_a.len()) != Some(self.params.m) {
+            return Err(VerifyError::WeightLengthMismatch);
+        }
+        let native = self.native_schedule(None, Some((row_vars_a, col_point_a.len())), ood_a.map(OodClaim::from))
+            .map_err(|_| VerifyError::VerificationFailed)?;
+        transcript.continue_native(native).map_err(|_| VerifyError::VerificationFailed)?;
+        transcript.public_message(SUMCHECK_LABEL);
+        let reduced_a =
+            sumcheck::verify_deferred(row_vars_a, col_point_a, target_a, row_weight_at, transcript)?;
+        let rs_a = RingSwitch::new(&reduced_a.point, self.params.m)?;
+        bind_mle_statement(self, &root_a.0, &reduced_a.point, reduced_a.target, transcript);
+        let state_a = self.ring_switch_state(&rs_a, reduced_a.target, transcript, ood_a)?;
+        transcript.finish_native().map_err(|_| VerifyError::VerificationFailed)?;
+        transcript.end_native().map_err(|_| VerifyError::VerificationFailed)?;
+        let log_n_a = rs_a.suffix_dimension();
+        self.verify_pair_tail(root_a, log_n_a, state_a, pcs_b, root_b, query_b, ood_b, plan, transcript)
+    }
+
+    /// The verifier of [`Pcs::prove_lin_pair_rows`] with an explicit query
+    /// for `A` too (a virtual opening's transposed weights).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_lin_pair(
+        &self,
+        root_a: &Root,
+        query_a: &OpeningQuery,
+        ood_a: Option<(&[Gf], Gf)>,
+        pcs_b: &Pcs,
+        root_b: &Root,
+        query_b: &OpeningQuery,
+        ood_b: Option<(&[Gf], Gf)>,
+        plan: &MergePlan,
+        transcript: &mut VerifierState<'_>,
+    ) -> Result<(), VerifyError> {
+        if self.flock_plan.is_some() || pcs_b.flock_plan.is_some() {
+            return Err(VerifyError::Internal);
+        }
+        if !self.plan_matches(pcs_b, plan) {
+            return Err(VerifyError::Internal);
+        }
+        let reduced_a = self.verify_query_sumcheck(query_a, ood_a, transcript)?;
+        let rs_a = RingSwitch::new(&reduced_a.point, self.params.m)?;
+        bind_mle_statement(self, &root_a.0, &reduced_a.point, reduced_a.target, transcript);
+        let state_a = self.ring_switch_state(&rs_a, reduced_a.target, transcript, ood_a)?;
+        transcript.finish_native().map_err(|_| VerifyError::VerificationFailed)?;
+        transcript.end_native().map_err(|_| VerifyError::VerificationFailed)?;
+        let log_n_a = rs_a.suffix_dimension();
+        self.verify_pair_tail(root_a, log_n_a, state_a, pcs_b, root_b, query_b, ood_b, plan, transcript)
+    }
+
+    /// An explicit query's sumcheck under its own native schedule (left open
+    /// for the ring switch).
+    fn verify_query_sumcheck(
+        &self,
+        query: &OpeningQuery,
+        ood: Option<(&[Gf], Gf)>,
+        transcript: &mut VerifierState<'_>,
+    ) -> Result<sumcheck::MleClaim, VerifyError> {
+        match query {
+            OpeningQuery::InnerProduct { claim } => {
+                validate_inner_product_claim(self, claim)?;
+                let native = self.native_schedule(None, query.binary_dimensions(), ood.map(OodClaim::from))
+                    .map_err(|_| VerifyError::VerificationFailed)?;
+                transcript.continue_native(native).map_err(|_| VerifyError::VerificationFailed)?;
+                transcript.public_message(SUMCHECK_LABEL);
+                sumcheck::verify(claim, transcript)
+            }
+            OpeningQuery::InnerProductSum { claim } => {
+                validate_sum_claim(self, claim)?;
+                let native = self.native_schedule(None, query.binary_dimensions(), ood.map(OodClaim::from))
+                    .map_err(|_| VerifyError::VerificationFailed)?;
+                transcript.continue_native(native).map_err(|_| VerifyError::VerificationFailed)?;
+                transcript.public_message(SUMCHECK_LABEL);
+                sumcheck::verify_sum(claim, transcript)
+            }
+            OpeningQuery::Mle { .. } => Err(VerifyError::Internal),
+        }
+    }
+
+    /// `B`'s reduction and the merged Ligerito run, after `A`'s reduction
+    /// (`state_a`, `log_n_a`).
+    #[allow(clippy::too_many_arguments)]
+    fn verify_pair_tail(
+        &self,
+        root_a: &Root,
+        log_n_a: usize,
+        state_a: RingState,
+        pcs_b: &Pcs,
+        root_b: &Root,
+        query_b: &OpeningQuery,
+        ood_b: Option<(&[Gf], Gf)>,
+        plan: &MergePlan,
+        transcript: &mut VerifierState<'_>,
+    ) -> Result<(), VerifyError> {
+        // B: its query's sumcheck, then its ring switch.
+        let reduced_b = pcs_b.verify_query_sumcheck(query_b, ood_b, transcript)?;
+        let rs_b = RingSwitch::new(&reduced_b.point, pcs_b.params.m)?;
+        bind_mle_statement(pcs_b, &root_b.0, &reduced_b.point, reduced_b.target, transcript);
+        let state_b = pcs_b.ring_switch_state(&rs_b, reduced_b.target, transcript, ood_b)?;
+        transcript.finish_native().map_err(|_| VerifyError::VerificationFailed)?;
+        transcript.end_native().map_err(|_| VerifyError::VerificationFailed)?;
+
+        // One Ligerito run over both trees.
+        let proof = read_opening_proof(transcript)?;
+        let branch = read_branch_proof(transcript)?;
+        let vc = &plan.verifier_config;
+        let r = vc.recursive_steps;
+        if proof.initial_root != root_a.0
+            || proof.recursive_roots.len() != r
+            || proof.recursive_proofs.len() + 1 != r
+            || proof.final_proof.yr.len() != checked_pow2(plan.final_log_n).ok_or(VerifyError::Internal)?
+        {
+            return Err(VerifyError::VerificationFailed);
+        }
+        let log_n_b = rs_b.suffix_dimension();
+        let raw = VerifierChallenger::new_ligerito(transcript, state_a.packed_target);
+        let mut challenger = AtomicChallenger::new(raw, None);
+        let valid = recursive_verifier_with_basis_merged(
+            vc,
+            &proof,
+            &branch,
+            log_n_a,
+            state_a.packed_target,
+            &root_a.0,
+            |ris: &[Gf], yr_log_n: usize| state_a.evaluate(ris, yr_log_n),
+            MergeBranchVerifier {
+                log_n: log_n_b,
+                target: state_b.packed_target,
+                root: &root_b.0,
+                level0: plan.branch,
+                merge_iter: plan.merge_iter,
+                eval_b_residual: |ris: &[Gf], yr_log_n: usize| state_b.evaluate(ris, yr_log_n),
+            },
+            &mut challenger,
+        );
+        if !challenger.finish() {
+            return Err(VerifyError::MalformedProof);
+        }
+        if !valid {
+            return Err(VerifyError::VerificationFailed);
+        }
+        Ok(())
+    }
+
+    /// Whether `plan` runs the level 0 each commitment was made under:
+    /// `self`'s (rate, interleaving, queries, both grindings) for the chain,
+    /// `pcs_b`'s for the branch, one Merkle hash for both trees. The plan's
+    /// later levels are the caller's (bound with its statement).
+    fn plan_matches(&self, pcs_b: &Pcs, plan: &MergePlan) -> bool {
+        let level_0 = |config: &VerifierConfig| {
+            (
+                config.initial_k,
+                config.log_inv_rates.first().copied(),
+                config.queries.first().copied(),
+                config.grinding_bits.first().copied(),
+                config.fold_grinding_bits.first().copied().unwrap_or(0),
+            )
+        };
+        let (a, b, chain) = (&self.verifier_config, &pcs_b.verifier_config, &plan.verifier_config);
+        let branch = (
+            plan.branch.initial_k,
+            Some(plan.branch.log_inv_rate),
+            Some(plan.branch.queries),
+            Some(plan.branch.grinding_bits),
+            plan.branch.fold_grinding_bits,
+        );
+        level_0(chain) == level_0(a)
+            && branch == level_0(b)
+            && chain.merkle_hash == a.merkle_hash
+            && plan.prover_config.merkle_hash == a.merkle_hash
+            && b.merkle_hash == a.merkle_hash
+            && self.prover_config.merkle_hash == pcs_b.prover_config.merkle_hash
+    }
+
+    /// The prover's part of an opening up to Ligerito: the query's sumcheck
+    /// (statement already bound), the ring switch and the Round-0 batch,
+    /// under its own native schedule (closed on return). Returns the packed
+    /// basis and target.
+    fn reduce_to_packed(
+        &self,
+        hint: &FlockCommitHint,
+        query: &OpeningQuery,
+        transcript: &mut ProverState,
+        ood: Option<(&[Gf], Gf)>,
+    ) -> Result<(Vec<Gf>, Gf), ProveError> {
+        self.reduce_to_packed_rows(hint, hint.rows(), hint.packed_cols(), query, transcript, ood)
+    }
+
+    /// [`Pcs::reduce_to_packed`] with the committed bits presented in the
+    /// query's shape (see [`Pcs::prove_lin_rows`]).
+    fn reduce_to_packed_rows(
+        &self,
+        hint: &FlockCommitHint,
+        rows: &[Vec<u64>],
+        packed_cols: &[Vec<u64>],
+        query: &OpeningQuery,
+        transcript: &mut ProverState,
+        ood: Option<(&[Gf], Gf)>,
+    ) -> Result<(Vec<Gf>, Gf), ProveError> {
+        if hint.packed_message().len() != self.packed_len {
+            return Err(ProveError::PackedWitnessLengthMismatch);
+        }
+        validate_prover_data(self, hint)?;
+        let root = *hint.root();
+        let native = self.native_schedule(None, query.binary_dimensions(), ood.map(OodClaim::from))
+            .map_err(|_| ProveError::InvalidClaim)?;
+        transcript.continue_native(native).map_err(|_| ProveError::InvalidClaim)?;
+        let started = std::time::Instant::now();
+        let reduced = match query {
+            OpeningQuery::InnerProduct { claim } => {
+                validate_inner_product_claim(self, claim)?;
+                transcript.public_message(SUMCHECK_LABEL);
+                sumcheck::prove(claim, rows, packed_cols, transcript)?
+            }
+            OpeningQuery::InnerProductSum { claim } => {
+                validate_sum_claim(self, claim)?;
+                transcript.public_message(SUMCHECK_LABEL);
+                sumcheck::prove_sum(claim, rows, packed_cols, transcript)?
+            }
+            OpeningQuery::Mle { .. } => return Err(ProveError::Internal),
+        };
+        super::trace("  sumcheck", started);
+        let ring_switch = RingSwitch::new(&reduced.point, self.params.m)?;
+        bind_mle_statement(self, &root, &reduced.point, reduced.target, transcript);
+        let started = std::time::Instant::now();
+        let (basis, target) = self.ring_switch_basis(hint, &ring_switch, reduced.target, transcript, ood)?;
+        super::trace("  ring switch", started);
+        transcript.finish_native().map_err(|_| ProveError::Internal)?;
+        transcript.end_native().map_err(|_| ProveError::Internal)?;
+        Ok((basis, target))
+    }
+
+    /// [`Pcs::prove_mle`] up to Ligerito: the 128 ring-switch claims, the
+    /// seven batching challenges, the packed basis and target, the caller's
+    /// Round-0 claim batched in.
+    fn ring_switch_basis(
+        &self,
+        hint: &FlockCommitHint,
+        ring_switch: &RingSwitch<'_>,
+        target: Gf,
+        transcript: &mut ProverState,
+        ood: Option<(&[Gf], Gf)>,
+    ) -> Result<(Vec<Gf>, Gf), ProveError> {
+        let packed = hint.packed_message();
+        let (prefix_tensor, suffix_tensor) = build_eq_split(ring_switch.point, LOG_PACKING);
+        if suffix_tensor.len() != packed.len() {
+            return Err(ProveError::PackedWitnessLengthMismatch);
+        }
+        let claims = fold_1b_rows_naive(packed, &suffix_tensor);
+        let claims: [Gf; CLAIM_COUNT] = claims
+            .try_into()
+            .map_err(|_: Vec<Gf>| ProveError::Internal)?;
+        if claim_check(&prefix_tensor, &claims) != target {
+            return Err(ProveError::InvalidClaim);
+        }
+        transcript.public_message(MLE_CLAIMS_LABEL);
+        transcript.prover_message(&claims);
+        transcript.public_message(CHALLENGES_LABEL);
+        let batching_point = transcript.native_array::<LOG_PACKING>(Stage::RingBatch);
+        let batching_weights = build_eq(&batching_point);
+        let mut packed_target = batch_claims(&claims, &batching_weights);
+        let mut packed_basis = fold_b128_elems(&suffix_tensor, &batching_weights);
+        if let Some((point, y)) = ood {
+            if point.len() != ring_switch.suffix_dimension() {
+                return Err(ProveError::Internal);
+            }
+            bind_ood_claim(transcript, point, y);
+            let eta = transcript.native_scalar(Stage::OodBatch);
+            add_ood_basis(&mut packed_basis, packed, point, eta, None);
+            packed_target = packed_target + eta * y;
+        }
+        Ok((packed_basis, packed_target))
+    }
+
+    /// [`Pcs::verify_mle`] up to Ligerito: reads and checks the ring-switch
+    /// claims, draws the batching point and the Round-0 batch, and keeps what
+    /// the residual basis evaluation needs.
+    fn ring_switch_state(
+        &self,
+        ring_switch: &RingSwitch<'_>,
+        target: Gf,
+        transcript: &mut VerifierState<'_>,
+        ood: Option<(&[Gf], Gf)>,
+    ) -> Result<RingState, VerifyError> {
+        transcript.public_message(MLE_CLAIMS_LABEL);
+        let claims = transcript
+            .prover_message::<[Gf; CLAIM_COUNT]>()
+            .map_err(|_| VerifyError::MalformedProof)?;
+        let prefix_tensor = build_eq(&ring_switch.point[..LOG_PACKING]);
+        if claim_check(&prefix_tensor, &claims) != target {
+            return Err(VerifyError::VerificationFailed);
+        }
+        transcript.public_message(CHALLENGES_LABEL);
+        let batching_point = transcript.native_array::<LOG_PACKING>(Stage::RingBatch)
+            .map_err(|_| VerifyError::MalformedProof)?;
+        let batching_weights = build_eq(&batching_point);
+        let mut packed_target = batch_claims(&claims, &batching_weights);
+        let suffix_point = ring_switch.point[LOG_PACKING..].to_vec();
+        let ood = match ood {
+            Some((point, y)) => {
+                if point.len() != ring_switch.suffix_dimension() {
+                    return Err(VerifyError::VerificationFailed);
+                }
+                bind_ood_claim(transcript, point, y);
+                let eta = transcript.native_scalar(Stage::OodBatch)
+                    .map_err(|_| VerifyError::MalformedProof)?;
+                packed_target = packed_target + eta * y;
+                Some((point.to_vec(), eta))
+            }
+            None => None,
+        };
+        Ok(RingState { suffix_point, batching_weights, packed_target, ood })
+    }
+
+    /// The draws flock's Ligerito verifier makes after the last level's
+    /// queries (that level's `α` vector and `β`) and its prover never does:
+    /// harmless at the end of a proof, they would desynchronise a protocol
+    /// that keeps using the transcript after an opening, so such a protocol's
+    /// prover replays them here.
+    pub(crate) fn replay_verifier_tail(&self, transcript: &mut ProverState) {
+        let queries = self.verifier_config.queries.last().copied().unwrap_or(0);
+        let n = if queries <= 1 { 0 } else { (queries - 1).ilog2() as usize + 1 };
+        transcript.public_message(VECTOR_SQUEEZE_TAG);
+        transcript.public_message(&(n as u64));
+        for _ in 0..n {
+            let _: Gf = transcript.verifier_message();
+        }
+        let _: Gf = transcript.verifier_message();
+    }
+
     /// Their `prove_mle`: the 128 ring-switch claims, seven batching
     /// challenges, the dense packed basis, then Ligerito.
     fn prove_mle(
@@ -442,7 +954,7 @@ impl Pcs {
         ring_switch: &RingSwitch<'_>,
         target: Gf,
         transcript: &mut ProverState,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<OodClaim<'_>>,
     ) -> Result<(), ProveError> {
         let started_rs = std::time::Instant::now();
         let packed = hint.packed_message();
@@ -470,9 +982,14 @@ impl Pcs {
         let mut packed_basis = fold_b128_elems(&suffix_tensor, &batching_weights);
         debug_assert_eq!(packed_basis.len(), suffix_tensor.len());
 
+        if self.extension {
+            return self.prove_mle_ext(hint, ring_switch, packed_basis, packed_target, transcript, ood, started_rs);
+        }
+
         // The caller's Round-0 claim joins the batch: `η_ood·eq(·, point)`
         // into the basis, `η_ood·y` into the target.
-        if let Some((point, y)) = ood {
+        if let Some(claim) = ood {
+            let (point, y) = claim.base().ok_or(ProveError::Internal)?;
             if point.len() != ring_switch.suffix_dimension() {
                 return Err(ProveError::Internal);
             }
@@ -483,6 +1000,7 @@ impl Pcs {
         }
 
         super::trace("  ring switch", started_rs);
+        super::size_mark("ring switch", transcript);
 
         // ReducedProver::prove
         let started_lig = std::time::Instant::now();
@@ -503,7 +1021,10 @@ impl Pcs {
             return Err(ProveError::Internal);
         }
         super::trace("  ligerito", started_lig);
-        write_opening_proof(&ligerito, transcript)
+        super::size_mark("ligerito echo", transcript);
+        write_opening_proof(&ligerito, transcript)?;
+        super::size_mark("ligerito proof", transcript);
+        Ok(())
     }
 
     /// Their `verify_mle`.
@@ -513,8 +1034,11 @@ impl Pcs {
         ring_switch: &RingSwitch<'_>,
         target: Gf,
         transcript: &mut VerifierState<'_>,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<OodClaim<'_>>,
     ) -> Result<(), VerifyError> {
+        if self.extension {
+            return self.verify_mle_ext(commitment, ring_switch, target, transcript, ood);
+        }
         let proof = read_opening_proof(transcript)?;
         validate_ligerito_proof_shape(&proof, &self.verifier_config, self.final_log_n, &commitment.0)?;
 
@@ -538,7 +1062,8 @@ impl Pcs {
         let mut packed_target = batch_claims(&claims, &batching_weights);
         let suffix_point = &ring_switch.point[LOG_PACKING..];
         let ood = match ood {
-            Some((point, y)) => {
+            Some(claim) => {
+                let (point, y) = claim.base().ok_or(VerifyError::VerificationFailed)?;
                 if point.len() != ring_switch.suffix_dimension() {
                     return Err(VerifyError::VerificationFailed);
                 }
@@ -593,6 +1118,174 @@ impl Pcs {
         }
         Ok(())
     }
+}
+
+impl Pcs {
+    /// [`Self::prove_mle`]'s opening with the Ligerito challenges in
+    /// GF(2^256): the batched packed basis and target are lifted to the
+    /// extension, the Round-0 claim (over the extension) joins them, and
+    /// [`recursive_prover_with_basis_ext`] opens the same level-0 codeword.
+    #[allow(clippy::too_many_arguments)]
+    fn prove_mle_ext(
+        &self,
+        hint: &FlockCommitHint,
+        ring_switch: &RingSwitch<'_>,
+        packed_basis: Vec<Gf>,
+        packed_target: Gf,
+        transcript: &mut ProverState,
+        ood: Option<OodClaim<'_>>,
+        started_rs: std::time::Instant,
+    ) -> Result<(), ProveError> {
+        let packed = hint.packed_message();
+        let mut basis: Vec<Gf256> = packed_basis.into_iter().map(Gf256::from_base).collect();
+        let mut target = Gf256::from_base(packed_target);
+        if let Some(claim) = ood {
+            let OodClaim::Ext(point, y) = claim else {
+                return Err(ProveError::Internal);
+            };
+            if point.len() != ring_switch.suffix_dimension() {
+                return Err(ProveError::Internal);
+            }
+            bind_ood_claim_ext(transcript, point, y);
+            let eta = transcript.native_scalar(Stage::OodBatch);
+            add_ood_basis_ext(&mut basis, point, eta);
+            target += y.mul_base(eta);
+        }
+        super::trace("  ring switch", started_rs);
+        super::size_mark("ring switch", transcript);
+
+        let started_lig = std::time::Instant::now();
+        let data = hint.flock_prover_data();
+        transcript.finish_native().map_err(|_| ProveError::Internal)?;
+        let raw = ProverChallenger::new_ligerito_ext(transcript, target);
+        let mut challenger = AtomicChallenger::new(raw, self.flock_plan.as_deref());
+        let ligerito = recursive_prover_with_basis_ext(
+            &self.prover_config,
+            packed,
+            basis,
+            target,
+            &data.codeword,
+            &data.merkle_tree,
+            &mut challenger,
+        );
+        if !challenger.finish() {
+            return Err(ProveError::Internal);
+        }
+        super::trace("  ligerito", started_lig);
+        super::size_mark("ligerito echo", transcript);
+        write_opening_proof_ext(&ligerito, transcript)?;
+        super::size_mark("ligerito proof", transcript);
+        Ok(())
+    }
+
+    /// [`Self::verify_mle`] for [`Self::prove_mle_ext`]: the ring switch as
+    /// usual, then the residual basis over the extension (the ring-switch
+    /// tensor at an extension point, [`eval_rs_eq_prefix_ext`], plus the
+    /// Round-0 term).
+    fn verify_mle_ext(
+        &self,
+        commitment: &Root,
+        ring_switch: &RingSwitch<'_>,
+        target: Gf,
+        transcript: &mut VerifierState<'_>,
+        ood: Option<OodClaim<'_>>,
+    ) -> Result<(), VerifyError> {
+        let proof = read_opening_proof_ext(transcript)?;
+        validate_ligerito_proof_shape_ext(&proof, &self.verifier_config, self.final_log_n, &commitment.0)?;
+        let state = self.ring_switch_state(ring_switch, target, transcript, None)?;
+        let mut packed_target = Gf256::from_base(state.packed_target);
+        let ood = match ood {
+            None => None,
+            Some(OodClaim::Ext(point, y)) => {
+                if point.len() != ring_switch.suffix_dimension() {
+                    return Err(VerifyError::VerificationFailed);
+                }
+                bind_ood_claim_ext(transcript, point, y);
+                let eta = transcript
+                    .native_scalar(Stage::OodBatch)
+                    .map_err(|_| VerifyError::MalformedProof)?;
+                packed_target += y.mul_base(eta);
+                Some((point, eta))
+            }
+            Some(OodClaim::Base(..)) => return Err(VerifyError::VerificationFailed),
+        };
+        let suffix_point = &state.suffix_point;
+        let batching_weights = &state.batching_weights;
+        let evaluate_basis = |ris: &[Gf256], yr_log_n: usize| -> Vec<Gf256> {
+            if yr_log_n > 32 || ris.len().checked_add(yr_log_n) != Some(suffix_point.len()) {
+                return Vec::new();
+            }
+            let Some(yr_len) = 1usize.checked_shl(yr_log_n as u32) else {
+                return Vec::new();
+            };
+            let (t0, t1) = eval_rs_eq_prefix_ext(suffix_point, ris);
+            let suffix = &suffix_point[ris.len()..];
+            let mut out: Vec<Gf256> = (0..yr_len)
+                .map(|y| {
+                    Gf256::new(
+                        eval_rs_eq_finish_from_prefix_binary_q(&t0, suffix, y as u32, batching_weights),
+                        eval_rs_eq_finish_from_prefix_binary_q(&t1, suffix, y as u32, batching_weights),
+                    )
+                })
+                .collect();
+            if let Some((point, eta)) = ood {
+                for (slot, term) in out.iter_mut().zip(ood_residual_evals_ext(ris, yr_log_n, point, eta)) {
+                    *slot += term;
+                }
+            }
+            out
+        };
+
+        transcript.finish_native().map_err(|_| VerifyError::VerificationFailed)?;
+        let raw = VerifierChallenger::new_ligerito_ext(transcript, packed_target);
+        let mut challenger = AtomicChallenger::new(raw, self.flock_plan.as_deref());
+        let valid = recursive_verifier_with_basis_succinct_ext(
+            &self.verifier_config,
+            &proof,
+            ring_switch.suffix_dimension(),
+            packed_target,
+            &commitment.0,
+            evaluate_basis,
+            &mut challenger,
+        );
+        if !challenger.finish() {
+            return Err(VerifyError::MalformedProof);
+        }
+        if !valid {
+            return Err(VerifyError::VerificationFailed);
+        }
+        Ok(())
+    }
+}
+
+/// The ring-switch tensor `Σ_x eq(x, z) ⊗ eq(x, q)` ([`eval_rs_eq_prefix`])
+/// at an extension point `q`: over GF(2^128) ⊗ GF(2^256) =
+/// (GF(2^128) ⊗ GF(2^128)) ⊕ (GF(2^128) ⊗ GF(2^128))·Y, kept as the pair
+/// `(T₀, T₁)` of `T₀ + T₁·(1 ⊗ Y)`. Each variable multiplies by
+/// `1 + z ⊗ 1 + 1 ⊗ (q₀ + q₁Y)` with `Y² = Y + c`:
+/// `T₀ ← T₀ + T₀z + T₀q₀ + T₁·(c·q₁)`, `T₁ ← T₁ + T₁z + T₀q₁ + T₁·(q₀ + q₁)`.
+/// The binary residual coordinates and the batching fold act on each
+/// coordinate alone, so [`eval_rs_eq_finish_from_prefix_binary_q`] finishes
+/// `T₀` and `T₁` separately.
+fn eval_rs_eq_prefix_ext(z_vals: &[Gf], query_prefix: &[Gf256]) -> (TensorAlgebra, TensorAlgebra) {
+    assert!(query_prefix.len() <= z_vals.len());
+    let mut t0 = TensorAlgebra::from_vertical(Gf::ONE);
+    let mut t1 = TensorAlgebra::zero();
+    for (&z, &q) in z_vals.iter().zip(query_prefix.iter()) {
+        let v0 = t0.clone().scale_vertical(z);
+        let v1 = t1.clone().scale_vertical(z);
+        let h00 = t0.clone().scale_horizontal(q.a);
+        let h01 = t0.clone().scale_horizontal(q.b);
+        let h1s = t1.clone().scale_horizontal(q.a + q.b);
+        let h1c = t1.clone().scale_horizontal(Gf256::C * q.b);
+        t0 += &v0;
+        t0 += &h00;
+        t0 += &h1c;
+        t1 += &v1;
+        t1 += &h01;
+        t1 += &h1s;
+    }
+    (t0, t1)
 }
 
 /// Their 40-byte frame: `m`, `log_inv_rate`, `log_batch_size`, the profile
@@ -911,6 +1604,19 @@ fn bind_ood_claim(transcript: &mut impl PublicTranscript, point: &[Gf], y: Gf) {
     transcript.public_message(&y);
 }
 
+/// [`bind_ood_claim`] for a GF(2^256) claim: each value as its two
+/// coordinates, `a` then `b`.
+fn bind_ood_claim_ext(transcript: &mut impl PublicTranscript, point: &[Gf256], y: Gf256) {
+    transcript.public_message(OOD_CLAIM_EXT_LABEL);
+    transcript.public_message(&(point.len() as u64));
+    for coordinate in point {
+        transcript.public_message(&coordinate.a);
+        transcript.public_message(&coordinate.b);
+    }
+    transcript.public_message(&y.a);
+    transcript.public_message(&y.b);
+}
+
 
 
 fn batch_claims(claims: &[Gf; CLAIM_COUNT], batching_weights: &[Gf]) -> Gf {
@@ -944,6 +1650,110 @@ impl<'a> RingSwitch<'a> {
 // The Ligerito proof as a hint
 // ---------------------------------------------------------------------
 
+/// What a verifier keeps from one opening's ring switch for the residual
+/// basis evaluation (the closure [`Pcs::verify_mle`] builds inline).
+struct RingState {
+    suffix_point: Vec<Gf>,
+    batching_weights: Vec<Gf>,
+    packed_target: Gf,
+    ood: Option<(Vec<Gf>, Gf)>,
+}
+
+impl RingState {
+    /// The packed basis at `ris ++ y` for every residual `y`.
+    fn evaluate(&self, ris: &[Gf], yr_log_n: usize) -> Vec<Gf> {
+        let suffix_point = &self.suffix_point;
+        if yr_log_n > 32 || ris.len().checked_add(yr_log_n) != Some(suffix_point.len()) {
+            return Vec::new();
+        }
+        let Some(yr_len) = 1usize.checked_shl(yr_log_n as u32) else {
+            return Vec::new();
+        };
+        let prefix = eval_rs_eq_prefix(suffix_point, ris);
+        let suffix = &suffix_point[ris.len()..];
+        let mut out: Vec<Gf> = (0..yr_len)
+            .map(|y| {
+                eval_rs_eq_finish_from_prefix_binary_q(&prefix, suffix, y as u32, &self.batching_weights)
+            })
+            .collect();
+        if let Some((point, eta)) = &self.ood {
+            for (slot, term) in out.iter_mut().zip(ood_residual_evals(ris, yr_log_n, point, *eta)) {
+                *slot = *slot + term;
+            }
+        }
+        out
+    }
+}
+
+impl MergePlan {
+    /// A digest of everything the merged run executes: the chain's per-level
+    /// parameters, the branch's level 0, where it joins and the residual.
+    pub fn digest(&self) -> [u8; 32] {
+        let vc = &self.verifier_config;
+        let mut h = blake3::Hasher::new();
+        h.update(b"bitz/merge-plan/v1");
+        let mut put = |label: &[u8], values: &[usize]| {
+            h.update(label);
+            h.update(&(values.len() as u64).to_le_bytes());
+            for &v in values {
+                h.update(&(v as u64).to_le_bytes());
+            }
+        };
+        put(b"rates", &vc.log_inv_rates);
+        put(b"ks", &vc.recursive_ks);
+        put(b"msg-cols", &vc.recursive_log_msg_cols);
+        put(b"queries", &vc.queries);
+        put(b"grinding", &vc.grinding_bits);
+        put(b"fold-grinding", &vc.fold_grinding_bits);
+        put(b"ood", &vc.ood_samples);
+        put(
+            b"shape",
+            &[vc.initial_k, vc.initial_log_msg_cols, vc.recursive_steps, self.merge_iter, self.final_log_n],
+        );
+        let b = &self.branch;
+        put(b"branch", &[b.log_inv_rate, b.initial_k, b.queries, b.grinding_bits, b.fold_grinding_bits]);
+        *h.finalize().as_bytes()
+    }
+}
+
+/// How a second commitment joins the first one's Ligerito run (see
+/// [`Pcs::prove_lin_pair`]): the merged chain's configurations, the
+/// branch's level-0 parameters, the recursion iteration after which it
+/// joins, and the merged chain's residual size.
+#[derive(Clone, Debug)]
+pub struct MergePlan {
+    pub prover_config: ProverConfig,
+    pub verifier_config: VerifierConfig,
+    pub branch: BranchLevel0,
+    pub merge_iter: usize,
+    pub final_log_n: usize,
+}
+
+/// Bytes [`Pcs::prove_lin_pair`] wrote, as (narg, hints): each claim's
+/// reduction, the merged Ligerito run, the second tree's level-0 opening.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PairSizes {
+    pub reduce_a: (usize, usize),
+    pub reduce_b: (usize, usize),
+    pub chain: (usize, usize),
+    pub branch: (usize, usize),
+}
+
+fn write_branch_proof(proof: &RecursiveProof, transcript: &mut ProverState) -> Result<(), ProveError> {
+    let bytes = proof_options().serialize(proof).map_err(|_| ProveError::SerializationFailed)?;
+    transcript.hint_bytes(&bytes);
+    Ok(())
+}
+
+fn read_branch_proof(transcript: &mut VerifierState<'_>) -> Result<RecursiveProof, VerifyError> {
+    let bytes = transcript
+        .hint_bytes(PROOF_HINT_LIMIT)
+        .map_err(|_| VerifyError::MalformedProof)?;
+    proof_options()
+        .deserialize(&bytes)
+        .map_err(|_| VerifyError::MalformedProof)
+}
+
 fn proof_options() -> impl Options {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
@@ -963,6 +1773,27 @@ fn write_opening_proof(proof: &LigeritoProof, transcript: &mut ProverState) -> R
     Ok(())
 }
 
+fn write_opening_proof_ext(proof: &LigeritoProofExt, transcript: &mut ProverState) -> Result<(), ProveError> {
+    let proof_bytes = proof_options().serialize(proof).map_err(|error| {
+        if matches!(error.as_ref(), bincode::ErrorKind::SizeLimit) {
+            ProveError::ProofTooLarge
+        } else {
+            ProveError::SerializationFailed
+        }
+    })?;
+    transcript.hint_bytes(&proof_bytes);
+    Ok(())
+}
+
+fn read_opening_proof_ext(transcript: &mut VerifierState<'_>) -> Result<LigeritoProofExt, VerifyError> {
+    let proof_bytes = transcript
+        .hint_bytes(PROOF_HINT_LIMIT)
+        .map_err(|_| VerifyError::MalformedProof)?;
+    proof_options()
+        .deserialize(&proof_bytes)
+        .map_err(|_| VerifyError::MalformedProof)
+}
+
 fn read_opening_proof(transcript: &mut VerifierState<'_>) -> Result<LigeritoProof, VerifyError> {
     let proof_bytes = transcript
         .hint_bytes(PROOF_HINT_LIMIT)
@@ -972,7 +1803,84 @@ fn read_opening_proof(transcript: &mut VerifierState<'_>) -> Result<LigeritoProo
         .map_err(|_| VerifyError::MalformedProof)
 }
 
-fn rows_match(rows: &[Vec<Gf>], expected_rows: usize, expected_width: usize) -> bool {
+/// Bytes of each part of the Ligerito proof in an opening's hint stream (its
+/// last length-prefixed string), in the proof's own encoding: per level the
+/// opened rows and the Merkle multiproof, then the final message, roots,
+/// sumcheck messages, nonces and OOD values (diagnostic only). The parts
+/// sum to the hint stream's length.
+pub fn ligerito_hint_parts(hints: &[u8], extension: bool) -> Option<Vec<(String, usize)>> {
+    fn size<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+        proof_options()
+            .serialized_size(value)
+            .map_or(0, |bytes| bytes as usize)
+    }
+    fn level<T: serde::Serialize>(name: &str, rows: &[Vec<T>], merkle: &[[u8; 32]]) -> [(String, usize); 2] {
+        let width = rows.first().map_or(0, Vec::len);
+        [
+            (format!("{name} rows ({} x {width})", rows.len()), size(rows)),
+            (format!("{name} merkle ({} hashes)", merkle.len()), size(merkle)),
+        ]
+    }
+    let mut rest = hints;
+    let mut last = None;
+    while !rest.is_empty() {
+        let (len, tail) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*len) as usize;
+        if tail.len() < len {
+            return None;
+        }
+        last = Some(&tail[..len]);
+        rest = &tail[len..];
+    }
+    let blob = last?;
+    macro_rules! parts_of {
+        ($proof:expr) => {{
+            let proof = $proof;
+            let mut parts = vec![("root".to_string(), size(&proof.initial_root))];
+            let initial = &proof.initial_proof;
+            parts.extend(level("L0", &initial.opened_rows, &initial.merkle_proof));
+            for (i, p) in proof.recursive_proofs.iter().enumerate() {
+                parts.extend(level(&format!("L{}", i + 1), &p.opened_rows, &p.merkle_proof));
+            }
+            let last_level = format!("L{} (final)", proof.recursive_proofs.len() + 1);
+            let fin = &proof.final_proof;
+            parts.extend(level(&last_level, &fin.opened_rows, &fin.merkle_proof));
+            parts.push((format!("final message ({} values)", fin.yr.len()), size(&fin.yr)));
+            parts.push((
+                format!("recursive roots ({})", proof.recursive_roots.len()),
+                size(&proof.recursive_roots),
+            ));
+            parts.push((
+                format!("sumcheck ({} messages)", proof.sumcheck_transcript.len()),
+                size(&proof.sumcheck_transcript),
+            ));
+            parts.push((
+                "nonces".to_string(),
+                size(&proof.grinding_nonces) + size(&proof.fold_grinding_nonces),
+            ));
+            parts.push((format!("OOD values ({})", proof.ood_values.len()), size(&proof.ood_values)));
+            // The hint string's length and the recursive levels' vector length.
+            let levels: usize = proof
+                .recursive_proofs
+                .iter()
+                .map(|p| size(&p.opened_rows) + size(&p.merkle_proof))
+                .sum();
+            parts.push((
+                "hint framing".to_string(),
+                hints.len() - blob.len() + size(&proof.recursive_proofs) - levels,
+            ));
+            parts
+        }};
+    }
+    let parts = if extension {
+        parts_of!(proof_options().deserialize::<LigeritoProofExt>(blob).ok()?)
+    } else {
+        parts_of!(proof_options().deserialize::<LigeritoProof>(blob).ok()?)
+    };
+    Some(parts)
+}
+
+fn rows_match<T>(rows: &[Vec<T>], expected_rows: usize, expected_width: usize) -> bool {
     rows.len() == expected_rows && rows.iter().all(|row| row.len() == expected_width)
 }
 
@@ -988,12 +1896,12 @@ fn positive_fold_nonce_count(config: &VerifierConfig) -> Result<usize, VerifyErr
 
 /// Their `validate_ligerito_proof_shape`: every prover-supplied dimension
 /// against the config, before the replay.
-fn validate_ligerito_proof_shape(
-    lig: &LigeritoProof,
-    config: &VerifierConfig,
-    final_log_n: usize,
-    expected_root: &Hash,
-) -> Result<(), VerifyError> {
+/// The shape checks of [`validate_ligerito_proof_shape`], shared by the
+/// base and extension proofs (their fields have the same names).
+macro_rules! check_ligerito_proof_shape {
+    ($lig:ident, $config:ident, $final_log_n:ident, $expected_root:ident) => {{
+        let (lig, config, final_log_n, expected_root) = ($lig, $config, $final_log_n, $expected_root);
+
     if &lig.initial_root != expected_root {
         return Err(VerifyError::VerificationFailed);
     }
@@ -1046,6 +1954,26 @@ fn validate_ligerito_proof_shape(
         return Err(VerifyError::VerificationFailed);
     }
     Ok(())
+    }};
+}
+
+fn validate_ligerito_proof_shape(
+    lig: &LigeritoProof,
+    config: &VerifierConfig,
+    final_log_n: usize,
+    expected_root: &Hash,
+) -> Result<(), VerifyError> {
+    check_ligerito_proof_shape!(lig, config, final_log_n, expected_root)
+}
+
+/// [`validate_ligerito_proof_shape`] for the GF(2^256) opening's proof.
+fn validate_ligerito_proof_shape_ext(
+    lig: &LigeritoProofExt,
+    config: &VerifierConfig,
+    final_log_n: usize,
+    expected_root: &Hash,
+) -> Result<(), VerifyError> {
+    check_ligerito_proof_shape!(lig, config, final_log_n, expected_root)
 }
 
 // ---------------------------------------------------------------------
@@ -1053,10 +1981,38 @@ fn validate_ligerito_proof_shape(
 // `pcs::challenger`)
 // ---------------------------------------------------------------------
 
+/// The opening's first observations, checked against what the caller
+/// batched: the Ligerito label, then the claimed target — one GF(2^128)
+/// value, or a GF(2^256) value's two coordinates (`expected[..count]`).
 #[derive(Clone, Copy)]
 struct OpeningTargetPrefix {
-    expected_target: Gf,
+    label: &'static [u8],
+    expected: [Gf; 2],
+    count: usize,
+    seen: usize,
     label_seen: bool,
+}
+
+impl OpeningTargetPrefix {
+    fn base(target: Gf) -> Self {
+        Self {
+            label: LIGERITO_BASIS_LABEL,
+            expected: [target, Gf::ZERO],
+            count: 1,
+            seen: 0,
+            label_seen: false,
+        }
+    }
+
+    fn ext(target: Gf256) -> Self {
+        Self {
+            label: LIGERITO_BASIS_EXT_LABEL,
+            expected: [target.a, target.b],
+            count: 2,
+            seen: 0,
+            label_seen: false,
+        }
+    }
 }
 
 pub(crate) struct ProverChallenger<'a> {
@@ -1070,10 +2026,16 @@ impl<'a> ProverChallenger<'a> {
         Self {
             transcript,
             failed: false,
-            opening_target: Some(OpeningTargetPrefix {
-                expected_target,
-                label_seen: false,
-            }),
+            opening_target: Some(OpeningTargetPrefix::base(expected_target)),
+        }
+    }
+
+    /// [`Self::new_ligerito`] for the GF(2^256) opening.
+    pub(crate) fn new_ligerito_ext(transcript: &'a mut ProverState, expected_target: Gf256) -> Self {
+        Self {
+            transcript,
+            failed: false,
+            opening_target: Some(OpeningTargetPrefix::ext(expected_target)),
         }
     }
 
@@ -1096,10 +2058,19 @@ impl<'a, 'proof> VerifierChallenger<'a, 'proof> {
         Self {
             transcript,
             failed: false,
-            opening_target: Some(OpeningTargetPrefix {
-                expected_target,
-                label_seen: false,
-            }),
+            opening_target: Some(OpeningTargetPrefix::base(expected_target)),
+        }
+    }
+
+    /// [`Self::new_ligerito`] for the GF(2^256) opening.
+    pub(crate) fn new_ligerito_ext(
+        transcript: &'a mut VerifierState<'proof>,
+        expected_target: Gf256,
+    ) -> Self {
+        Self {
+            transcript,
+            failed: false,
+            opening_target: Some(OpeningTargetPrefix::ext(expected_target)),
         }
     }
 
@@ -1126,7 +2097,7 @@ impl Challenger for ProverChallenger<'_> {
         if let Some(prefix) = &mut self.opening_target
             && !prefix.label_seen
         {
-            if label != LIGERITO_BASIS_LABEL {
+            if label != prefix.label {
                 self.failed = true;
             }
             prefix.label_seen = true;
@@ -1135,9 +2106,13 @@ impl Challenger for ProverChallenger<'_> {
     }
 
     fn observe_f128(&mut self, value: Gf) {
-        if let Some(prefix) = self.opening_target.take() {
-            if !prefix.label_seen || value != prefix.expected_target {
+        if let Some(mut prefix) = self.opening_target.take() {
+            if !prefix.label_seen || value != prefix.expected[prefix.seen] {
                 self.failed = true;
+            }
+            prefix.seen += 1;
+            if prefix.seen < prefix.count {
+                self.opening_target = Some(prefix);
             }
             self.transcript.public_message(&value);
             return;
@@ -1172,7 +2147,11 @@ impl Challenger for ProverChallenger<'_> {
         self.transcript.public_message(POW_TAG);
         self.transcript.public_message(&bits);
         let seed = super::codec::gf_to_bytes(self.transcript.verifier_message::<Gf>());
-        let nonce = find_pow(&seed, bits);
+        let nonce = if bits == 0 {
+            find_pow(&seed, bits)
+        } else {
+            super::clock_grind(super::GRIND_FLOCK, bits, || find_pow(&seed, bits))
+        };
         self.transcript.prover_message(&nonce.to_le_bytes());
         nonce
     }
@@ -1187,7 +2166,7 @@ impl Challenger for VerifierChallenger<'_, '_> {
         if let Some(prefix) = &mut self.opening_target
             && !prefix.label_seen
         {
-            if label != LIGERITO_BASIS_LABEL {
+            if label != prefix.label {
                 self.failed = true;
             }
             prefix.label_seen = true;
@@ -1196,9 +2175,13 @@ impl Challenger for VerifierChallenger<'_, '_> {
     }
 
     fn observe_f128(&mut self, value: Gf) {
-        if let Some(prefix) = self.opening_target.take() {
-            if !prefix.label_seen || value != prefix.expected_target {
+        if let Some(mut prefix) = self.opening_target.take() {
+            if !prefix.label_seen || value != prefix.expected[prefix.seen] {
                 self.failed = true;
+            }
+            prefix.seen += 1;
+            if prefix.seen < prefix.count {
+                self.opening_target = Some(prefix);
             }
             self.transcript.public_message(&value);
             return;
