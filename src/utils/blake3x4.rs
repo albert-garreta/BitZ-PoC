@@ -7,11 +7,13 @@
 //! through its portable scalar kernel on aarch64 (its NEON code is the
 //! multi-chunk `hash_many` path), which made the level-0 fold grinding of a
 //! Johnson-regime opener (2^21–2^23 attempts at the hybrid shapes) the
-//! largest part of its Ligerito time. [`first_pow_nonce`] compresses eight
-//! nonces at once in NEON or AVX2 lanes and returns exactly the nonce a serial scan
-//! would: the SMALLEST hit of the range. Every kernel constant is the BLAKE3
-//! specification's (the equivalence tests below pin the lanes to
-//! `blake3::hash` bit for bit).
+//! largest part of its Ligerito time. [`first_pow_nonce`] compresses sixteen
+//! nonces at once in NEON lanes (eight in AVX2 lanes) and returns exactly the
+//! nonce a serial scan would: the SMALLEST hit of the range. Every kernel
+//! constant is the BLAKE3 specification's (the equivalence tests below pin
+//! the lanes to `blake3::hash` bit for bit). The NEON kernel does not redo
+//! per nonce what the prefix alone fixes (most of round 1) and stops round 7
+//! at the first output word, the only one a scan reads.
 //!
 //! A hash is a hit under one of two rules ([`PowTarget`]): at least `k`
 //! leading zero bits (one hash in `2^k`), or its first eight bytes at most
@@ -237,6 +239,11 @@ pub(crate) fn smallest_pow_nonce(prefix: &[u8], target: impl Into<PowTarget>) ->
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
+    // Every `unsafe` operation below is a NEON intrinsic, sound on any
+    // aarch64 target (NEON is a baseline feature there), or a load or store
+    // through a local array of exactly the vector's width.
+    #![allow(unsafe_op_in_unsafe_fn)]
+
     use core::arch::aarch64::*;
 
     use super::{FLAGS, IV, MSG_SCHEDULE};
@@ -260,121 +267,355 @@ mod neon {
     unsafe fn rotr7(x: uint32x4_t) -> uint32x4_t {
         vsriq_n_u32::<7>(vshlq_n_u32::<25>(x), x)
     }
-
-    /// Independent four-lane compressions interleaved per instruction, so
-    /// their dependency chains overlap (one G is an 8-deep chain).
-    const GROUPS: usize = 2;
-    const NONCES_PER_CALL: u64 = 4 * GROUPS as u64;
-
+    /// Every 32-bit lane with its bytes reversed: a first output word as the
+    /// big-endian integer of the hash's first four bytes.
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
+    unsafe fn swap_bytes(x: uint32x4_t) -> uint32x4_t {
+        vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(x)))
+    }
+
+    /// Independent four-lane compressions run side by side. A quarter-round
+    /// is a chain of a dozen dependent operations, so one group leaves most
+    /// of a core's vector units idle; with four the units stay busy, and
+    /// more groups gain nothing (measured on Apple M5 cores, where one, two,
+    /// three and four groups cost 1.55, 1.13, 1.06 and 1.00 times as much
+    /// per hash).
+    const GROUPS: usize = 4;
+    const LANES: usize = 4 * GROUPS;
+
+    /// One 32-bit word of every lane: a vector per group.
+    type Wide = [uint32x4_t; GROUPS];
+    type State = [[uint32x4_t; 16]; GROUPS];
+
+    /// The state words `a, b, c, d` of a round's eight quarter-rounds: the
+    /// column step, then the diagonal step.
+    const QUARTERS: [[usize; 4]; 8] = [
+        [0, 4, 8, 12],
+        [1, 5, 9, 13],
+        [2, 6, 10, 14],
+        [3, 7, 11, 15],
+        [0, 5, 10, 15],
+        [1, 6, 11, 12],
+        [2, 7, 8, 13],
+        [3, 4, 9, 14],
+    ];
+
+    /// How much of a quarter-round its caller reads afterwards: all four
+    /// state words; `a`, `d` and `c` (the last update of `b` is skipped);
+    /// or `a` alone (the second half stops after it). The skipped words
+    /// keep stale values.
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Reads {
+        All,
+        NotB,
+        OnlyA,
+    }
+
+    /// The quarter-round `G` on the state words `a, b, c, d` of every group.
+    /// A message word of `None` is a zero word, whose addition is skipped.
+    /// `b` is the last input ready (it ends the previous quarter-round), so
+    /// each message word joins `a` before `b` does.
+    #[inline(always)]
     unsafe fn g(
-        v: &mut [[uint32x4_t; 16]; GROUPS],
-        a: usize,
-        b: usize,
-        c: usize,
-        d: usize,
-        x: [uint32x4_t; GROUPS],
-        y: [uint32x4_t; GROUPS],
+        v: &mut State,
+        [a, b, c, d]: [usize; 4],
+        x: Option<Wide>,
+        y: Option<Wide>,
         idx: uint8x16_t,
+        reads: Reads,
     ) {
-        for (v, (x, y)) in v.iter_mut().zip(x.into_iter().zip(y)) {
-            v[a] = vaddq_u32(vaddq_u32(v[a], v[b]), x);
-            v[d] = rotr16(veorq_u32(v[d], v[a]));
-            v[c] = vaddq_u32(v[c], v[d]);
-            v[b] = rotr12(veorq_u32(v[b], v[c]));
-            v[a] = vaddq_u32(vaddq_u32(v[a], v[b]), y);
-            v[d] = rotr8(veorq_u32(v[d], v[a]), idx);
-            v[c] = vaddq_u32(v[c], v[d]);
-            v[b] = rotr7(veorq_u32(v[b], v[c]));
+        for (k, v) in v.iter_mut().enumerate() {
+            let mut va = v[a];
+            if let Some(x) = x {
+                va = vaddq_u32(va, x[k]);
+            }
+            va = vaddq_u32(va, v[b]);
+            let mut vd = rotr16(veorq_u32(v[d], va));
+            let mut vc = vaddq_u32(v[c], vd);
+            let vb = rotr12(veorq_u32(v[b], vc));
+            if let Some(y) = y {
+                va = vaddq_u32(va, y[k]);
+            }
+            va = vaddq_u32(va, vb);
+            v[a] = va;
+            if reads == Reads::OnlyA {
+                continue;
+            }
+            vd = rotr8(veorq_u32(vd, va), idx);
+            vc = vaddq_u32(vc, vd);
+            v[d] = vd;
+            v[c] = vc;
+            if reads == Reads::NotB {
+                continue;
+            }
+            v[b] = rotr7(veorq_u32(vb, vc));
         }
     }
 
+    /// Round `r` (zero-based) in full; `word(j)` is message word `j`.
     #[inline(always)]
     unsafe fn round(
-        v: &mut [[uint32x4_t; 16]; GROUPS],
-        m: &[[uint32x4_t; 16]; GROUPS],
+        v: &mut State,
+        word: impl Fn(usize) -> Option<Wide>,
         r: usize,
         idx: uint8x16_t,
     ) {
         let s = &MSG_SCHEDULE[r];
-        let w = |i: usize| -> [uint32x4_t; GROUPS] { core::array::from_fn(|k| m[k][s[i]]) };
-        g(v, 0, 4, 8, 12, w(0), w(1), idx);
-        g(v, 1, 5, 9, 13, w(2), w(3), idx);
-        g(v, 2, 6, 10, 14, w(4), w(5), idx);
-        g(v, 3, 7, 11, 15, w(6), w(7), idx);
-        g(v, 0, 5, 10, 15, w(8), w(9), idx);
-        g(v, 1, 6, 11, 12, w(10), w(11), idx);
-        g(v, 2, 7, 8, 13, w(12), w(13), idx);
-        g(v, 3, 4, 9, 14, w(14), w(15), idx);
+        g(v, QUARTERS[0], word(s[0]), word(s[1]), idx, Reads::All);
+        g(v, QUARTERS[1], word(s[2]), word(s[3]), idx, Reads::All);
+        g(v, QUARTERS[2], word(s[4]), word(s[5]), idx, Reads::All);
+        g(v, QUARTERS[3], word(s[6]), word(s[7]), idx, Reads::All);
+        g(v, QUARTERS[4], word(s[8]), word(s[9]), idx, Reads::All);
+        g(v, QUARTERS[5], word(s[10]), word(s[11]), idx, Reads::All);
+        g(v, QUARTERS[6], word(s[12]), word(s[13]), idx, Reads::All);
+        g(v, QUARTERS[7], word(s[14]), word(s[15]), idx, Reads::All);
     }
 
-    /// First output word (`state[0] ^ state[8]`, the hash's bytes 0..4 in
-    /// little-endian order) of `blake3(prefix ‖ nonce_le)` for the nonces
-    /// `base..base + NONCES_PER_CALL`, one per lane, in nonce order. The
-    /// prefix is `prefix.len()` whole words (at most 14).
+    /// The low and high words of the nonces `base, base + 1, ...` (wrapping),
+    /// one nonce per lane.
     #[inline(always)]
-    unsafe fn first_words(prefix: &[u32], base: u64) -> [u32; NONCES_PER_CALL as usize] {
-        let idx = vld1q_u8(ROTR8_BYTES.as_ptr());
-        let zero = vdupq_n_u32(0);
-        let words = prefix.len();
-        let block_len = 4 * (words as u32 + 2);
-        let mut m = [[zero; 16]; GROUPS];
-        let mut v = [[zero; 16]; GROUPS];
-        for (k, (m, v)) in m.iter_mut().zip(v.iter_mut()).enumerate() {
-            let first = base.wrapping_add(4 * k as u64);
-            let lo: [u32; 4] = core::array::from_fn(|j| first.wrapping_add(j as u64) as u32);
-            let hi: [u32; 4] =
-                core::array::from_fn(|j| (first.wrapping_add(j as u64) >> 32) as u32);
-            for (slot, &w) in m.iter_mut().zip(prefix) {
-                *slot = vdupq_n_u32(w);
-            }
-            m[words] = vld1q_u32(lo.as_ptr());
-            m[words + 1] = vld1q_u32(hi.as_ptr());
-            for (slot, &w) in v.iter_mut().zip(IV.iter().chain(&IV[..4])) {
-                *slot = vdupq_n_u32(w);
-            }
-            v[14] = vdupq_n_u32(block_len);
-            v[15] = vdupq_n_u32(FLAGS);
+    unsafe fn nonce_words(base: u64) -> (Wide, Wide) {
+        const STEPS: [u32; 4] = [0, 1, 2, 3];
+        let steps = vld1q_u32(STEPS.as_ptr());
+        let low = vdupq_n_u32(base as u32);
+        let high = vdupq_n_u32((base >> 32) as u32);
+        let mut lo = [low; GROUPS];
+        let mut hi = [high; GROUPS];
+        for (k, (lo, hi)) in lo.iter_mut().zip(&mut hi).enumerate() {
+            *lo = vaddq_u32(low, vaddq_u32(steps, vdupq_n_u32(4 * k as u32)));
+            // A lane whose low word wrapped carries into its high word: the
+            // comparison is all ones there, which subtracts as minus one.
+            *hi = vsubq_u32(high, vcltq_u32(*lo, low));
         }
-        for r in 0..7 {
-            round(&mut v, &m, r, idx);
-        }
-        let mut out = [0u32; NONCES_PER_CALL as usize];
-        for (k, v) in v.iter().enumerate() {
-            vst1q_u32(out.as_mut_ptr().add(4 * k), veorq_u32(v[0], v[8]));
-        }
-        out
+        (lo, hi)
     }
 
+    /// The state a one-block root compression of `block_len` bytes starts
+    /// from.
+    fn initial_state(block_len: u32) -> [u32; 16] {
+        let mut v = [0u32; 16];
+        v[..8].copy_from_slice(&IV);
+        v[8..12].copy_from_slice(&IV[..4]);
+        v[14] = block_len;
+        v[15] = FLAGS;
+        v
+    }
+
+    fn scalar_g(v: &mut [u32; 16], [a, b, c, d]: [usize; 4], x: u32, y: u32) {
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+        v[d] = (v[d] ^ v[a]).rotate_right(16);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(12);
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+        v[d] = (v[d] ^ v[a]).rotate_right(8);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(7);
+    }
+
+    /// Whether the nonce reaches quarter-round `i` of round 1, for a prefix
+    /// of `words` words. The nonce is message words `words` and `words + 1`,
+    /// and that quarter-round reads message words `2i` and `2i + 1` (round 1
+    /// takes the message in order). A column quarter-round is reached when
+    /// it reads a nonce word; a diagonal one when it reads a nonce word or
+    /// some column quarter-round was reached, since it takes a state word
+    /// from each of them. A prefix of eight words or more leaves the column
+    /// step to the prefix alone.
+    #[inline(always)]
+    fn reached(words: usize, i: usize) -> bool {
+        let reads = 2 * i == words || 2 * i + 1 == words || 2 * i == words + 1;
+        reads || (words < 8 && i >= 4)
+    }
+
+    /// What a scan computes once for its prefix.
+    struct Search {
+        /// The message words, one per vector: the prefix, then zeros.
+        m: [uint32x4_t; 16],
+        /// The state after the round-1 quarter-rounds the nonce does not
+        /// reach: seven of the eight for a 32-byte prefix, whose nonce
+        /// enters in the first diagonal one. Those run in any order with the
+        /// reached ones, which share no state word with them until round 2.
+        v: [uint32x4_t; 16],
+    }
+
+    impl Search {
+        /// `m` holds the prefix's `words` words, then zeros.
+        #[inline(always)]
+        unsafe fn new(m: &[u32; 16], words: usize) -> Self {
+            let mut v = initial_state(4 * (words as u32 + 2));
+            for (i, quarter) in QUARTERS.into_iter().enumerate() {
+                if !reached(words, i) {
+                    scalar_g(&mut v, quarter, m[2 * i], m[2 * i + 1]);
+                }
+            }
+            Self {
+                m: m.map(|w| vdupq_n_u32(w)),
+                v: v.map(|w| vdupq_n_u32(w)),
+            }
+        }
+
+        /// First output word (`state[0] ^ state[8]`, the hash's bytes 0..4
+        /// in little-endian order) of `blake3(prefix ‖ nonce_le)` for the
+        /// nonces `base..base + LANES` (wrapping), one per lane, in nonce
+        /// order. With `words` a constant every test on it folds away.
+        #[inline(always)]
+        unsafe fn first_words(&self, words: usize, base: u64, idx: uint8x16_t) -> Wide {
+            let (lo, hi) = nonce_words(base);
+            let word = |j: usize| {
+                if j == words {
+                    Some(lo)
+                } else if j == words + 1 {
+                    Some(hi)
+                } else if j < words {
+                    Some([self.m[j]; GROUPS])
+                } else {
+                    None
+                }
+            };
+            let mut state: State = [self.v; GROUPS];
+            let v = &mut state;
+            // Round 1, as far as the nonce reaches. (Written out, as the
+            // rounds below are: every state index must be a constant for
+            // the state to live in registers.)
+            if reached(words, 0) {
+                g(v, QUARTERS[0], word(0), word(1), idx, Reads::All);
+            }
+            if reached(words, 1) {
+                g(v, QUARTERS[1], word(2), word(3), idx, Reads::All);
+            }
+            if reached(words, 2) {
+                g(v, QUARTERS[2], word(4), word(5), idx, Reads::All);
+            }
+            if reached(words, 3) {
+                g(v, QUARTERS[3], word(6), word(7), idx, Reads::All);
+            }
+            if reached(words, 4) {
+                g(v, QUARTERS[4], word(8), word(9), idx, Reads::All);
+            }
+            if reached(words, 5) {
+                g(v, QUARTERS[5], word(10), word(11), idx, Reads::All);
+            }
+            if reached(words, 6) {
+                g(v, QUARTERS[6], word(12), word(13), idx, Reads::All);
+            }
+            if reached(words, 7) {
+                g(v, QUARTERS[7], word(14), word(15), idx, Reads::All);
+            }
+            round(v, word, 1, idx);
+            round(v, word, 2, idx);
+            round(v, word, 3, idx);
+            round(v, word, 4, idx);
+            round(v, word, 5, idx);
+            // Round 7, as far as the first output word `v[0] ^ v[8]` reads
+            // it. In the diagonal step `v[0]` is the `a` of the first
+            // quarter-round and `v[8]` the `c` of the third; the other two
+            // reach neither, and the column step owes them nothing: its `b`
+            // words 4 and 6 only feed those two.
+            let s = &MSG_SCHEDULE[6];
+            g(v, QUARTERS[0], word(s[0]), word(s[1]), idx, Reads::NotB);
+            g(v, QUARTERS[1], word(s[2]), word(s[3]), idx, Reads::All);
+            g(v, QUARTERS[2], word(s[4]), word(s[5]), idx, Reads::NotB);
+            g(v, QUARTERS[3], word(s[6]), word(s[7]), idx, Reads::All);
+            g(v, QUARTERS[4], word(s[8]), word(s[9]), idx, Reads::OnlyA);
+            g(v, QUARTERS[6], word(s[12]), word(s[13]), idx, Reads::NotB);
+            let mut out = lo;
+            for (out, v) in out.iter_mut().zip(v.iter()) {
+                *out = veorq_u32(v[0], v[8]);
+            }
+            out
+        }
+    }
+
+    /// The scan of [`first_pow_nonce`] for a prefix of `words` words, `m`
+    /// its message words. One vector comparison per batch settles that no
+    /// lane's first word comes near the target, almost always; the lanes of
+    /// the other batches are taken in nonce order.
+    #[inline(always)]
+    unsafe fn scan(
+        prefix: &[u8],
+        m: &[u32; 16],
+        words: usize,
+        start: u64,
+        end: u64,
+        target: super::PowTarget,
+    ) -> Option<u64> {
+        let search = Search::new(m, words);
+        let idx = vld1q_u8(ROTR8_BYTES.as_ptr());
+        let lanes = target.lanes();
+        let last = vdupq_n_u32(lanes.last);
+        let mut base = start;
+        while base < end {
+            let remaining = end - base;
+            let out = search.first_words(words, base, idx);
+            let mut near = vdupq_n_u32(0);
+            for word in out {
+                near = vorrq_u32(near, vcleq_u32(swap_bytes(word), last));
+            }
+            if vmaxvq_u32(near) != 0 {
+                let mut first = [0u32; LANES];
+                for (k, word) in out.into_iter().enumerate() {
+                    vst1q_u32(first.as_mut_ptr().add(4 * k), word);
+                }
+                // The lanes past `end` (a wrapped nonce included) are not
+                // looked at.
+                for (nonce, &word) in (base..end).zip(&first) {
+                    if lanes.admits(word, prefix, nonce, target) {
+                        return Some(nonce);
+                    }
+                }
+            }
+            if remaining <= LANES as u64 {
+                break;
+            }
+            base += LANES as u64;
+        }
+        None
+    }
+
+    /// The message block's words for a prefix of whole words: the prefix,
+    /// then zeros.
+    fn message_words(prefix: &[u8]) -> [u32; 16] {
+        debug_assert!(prefix.len() % 4 == 0 && prefix.len() <= super::MAX_PREFIX_LEN);
+        let mut m = [0u32; 16];
+        for (word, bytes) in m.iter_mut().zip(prefix.chunks_exact(4)) {
+            *word = u32::from_le_bytes(bytes.try_into().expect("four-byte prefix word"));
+        }
+        m
+    }
+
+    /// The two seed lengths the provers grind (32 bytes: the boundaries of
+    /// the interactive proof and the opening's own searches; 16 bytes: the
+    /// Ligerito challenger) each get a kernel built for that length; any
+    /// other prefix runs the same code with the length read at run time.
     pub(super) unsafe fn first_pow_nonce(
         prefix: &[u8],
         start: u64,
         end: u64,
         target: super::PowTarget,
     ) -> Option<u64> {
-        debug_assert!(prefix.len() % 4 == 0 && prefix.len() <= super::MAX_PREFIX_LEN);
-        let mut words = [0u32; super::MAX_PREFIX_LEN / 4];
-        for (word, bytes) in words.iter_mut().zip(prefix.chunks_exact(4)) {
-            *word = u32::from_le_bytes(bytes.try_into().expect("four-byte prefix word"));
+        let m = message_words(prefix);
+        match prefix.len() / 4 {
+            8 => scan(prefix, &m, 8, start, end, target),
+            4 => scan(prefix, &m, 4, start, end, target),
+            words => scan(prefix, &m, words, start, end, target),
         }
-        let words = &words[..prefix.len() / 4];
-        let lanes = target.lanes();
-        let mut base = start;
-        while base < end {
-            let w0 = first_words(words, base);
-            for (k, &w) in w0.iter().enumerate() {
-                let nonce = base.wrapping_add(k as u64);
-                if nonce >= end {
-                    return None;
-                }
-                if lanes.admits(w, prefix, nonce, target) {
-                    return Some(nonce);
-                }
-            }
-            base = base.wrapping_add(NONCES_PER_CALL);
+    }
+
+    /// The first hash words of the nonces `base..base + LANES` (wrapping)
+    /// through the kernel a scan of this prefix uses.
+    #[cfg(test)]
+    pub(super) unsafe fn first_words(prefix: &[u8], base: u64) -> [u32; LANES] {
+        let m = message_words(prefix);
+        let idx = vld1q_u8(ROTR8_BYTES.as_ptr());
+        let out = match prefix.len() / 4 {
+            8 => Search::new(&m, 8).first_words(8, base, idx),
+            4 => Search::new(&m, 4).first_words(4, base, idx),
+            words => Search::new(&m, words).first_words(words, base, idx),
+        };
+        let mut first = [0u32; LANES];
+        for (k, word) in out.into_iter().enumerate() {
+            vst1q_u32(first.as_mut_ptr().add(4 * k), word);
         }
-        None
+        first
     }
 }
 
@@ -423,6 +664,65 @@ mod tests {
                             "seed {seed} len {len} base {base} lane {lane}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// Every bit of the NEON kernel's first words, for every prefix length
+    /// in whole words (16 and 32 bytes take the kernels built for them) and
+    /// bases across a `2^32` nonce boundary and the end of the nonce space.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_words_match_the_blake3_crate() {
+        for seed in 0..8 {
+            for len in (0..=MAX_PREFIX_LEN).step_by(4) {
+                let prefix = prefix(seed, len);
+                for base in [0, 1, 4093, (1 << 32) - 3, (1 << 32) - 16, u64::MAX - 7] {
+                    // SAFETY: NEON is a baseline feature of every aarch64
+                    // target; the prefix leaves two nonce words in the block.
+                    let actual = unsafe { neon::first_words(&prefix, base) };
+                    for (lane, word) in actual.into_iter().enumerate() {
+                        let nonce = base.wrapping_add(lane as u64);
+                        let mut message = prefix.clone();
+                        message.extend_from_slice(&nonce.to_le_bytes());
+                        let hash = blake3::hash(&message);
+                        let expected = u32::from_le_bytes(hash.as_bytes()[..4].try_into().unwrap());
+                        assert_eq!(
+                            word, expected,
+                            "seed {seed} len {len} base {base} lane {lane}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scans that start off the batch grid, end inside a batch or at the end
+    /// of the nonce space, or admit every hash, against the reference hash,
+    /// for every prefix length in whole words.
+    #[test]
+    fn scans_match_the_reference_hash_at_every_prefix_length() {
+        for seed in 0..4 {
+            for len in (0..=MAX_PREFIX_LEN).step_by(4) {
+                let prefix = prefix(seed, len);
+                for (start, end, bits) in [
+                    (0u64, 1 << 12, 9u32),
+                    (3, 5000, 7),
+                    (1021, 1031, 2),
+                    ((1 << 32) - 5, (1 << 32) + 300, 5),
+                    (u64::MAX - 13, u64::MAX, 3),
+                    (u64::MAX - 40, u64::MAX, 4),
+                    (17, 18, 0),
+                    (100, 100, 0),
+                    (0, 40, 20),
+                ] {
+                    let expected = (start..end).find(|&n| pow_ok(&prefix, n, bits));
+                    assert_eq!(
+                        first_pow_nonce(&prefix, start, end, bits),
+                        expected,
+                        "seed {seed} len {len} range {start}..{end} bits {bits}"
+                    );
                 }
             }
         }

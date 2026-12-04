@@ -73,7 +73,7 @@ impl<T: Transcript + Send> Challenger for ZincChallenger<'_, T> {
         // the nonce space in order and the running minimum hit ends the
         // scan — exactly the serial scan's nonce, so the transcript stays
         // byte-identical. The expected serial cost is 2^bits compressions
-        // (four-lane NEON kernel). Below ~2^12 expected attempts the
+        // (multi-lane NEON kernel). Below ~2^12 expected attempts the
         // thread broadcast outweighs the win — stay serial there.
         #[cfg(feature = "parallel")]
         let nonce = if bits == 0 {
@@ -125,7 +125,7 @@ impl<T: Transcript + Send> ZincChallenger<'_, T> {
 }
 
 /// `blake3(seed || nonce)` has at least `bits` leading zero bits; the
-/// prover scans nonces four at a time ([`first_pow_nonce`]), the verifier
+/// prover scans nonces in vector lanes ([`first_pow_nonce`]), the verifier
 /// checks the one it receives.
 use crate::utils::blake3x4::{first_pow_nonce, pow_ok};
 

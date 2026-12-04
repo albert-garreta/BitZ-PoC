@@ -17,7 +17,7 @@
 //!
 //! The nonce is absorbed into the transcript as canonical little-endian bytes
 //! before the next Fiat--Shamir challenge is drawn.  The prover scans nonces
-//! with the eight-lane NEON BLAKE3 kernel of [`crate::utils::blake3x4`]; the
+//! with the multi-lane NEON BLAKE3 kernel of [`crate::utils::blake3x4`]; the
 //! parallel search returns the smallest hit of the whole scanned prefix of
 //! the nonce space, so enabling `parallel` does not change the proof or
 //! transcript.
