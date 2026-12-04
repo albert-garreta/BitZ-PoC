@@ -682,7 +682,8 @@ mod tests {
 
         // The PIOP runs over a full-width fingerprint prime (a few bits per
         // draw); the one large proof of work is the reduction draw, from
-        // [2^(c_w - 8), 2^c_w) with c_w = 126 - t (t = 13 here).
+        // [2^(b - 8), q_max] with q_max the largest modulus the opening's
+        // fold gate admits and b = 128 - t its bit length (t = 13 here).
         let security = prepared.security();
         let p = layout.bitz_params();
         assert_eq!(p.row_vars, 13);
@@ -690,15 +691,13 @@ mod tests {
         assert!(security.initial_grinding_bits <= 6);
         assert!(security.piop_round_grinding_bits <= 6);
         let reduction = security.reduction.expect("Strategy 2 draws a reduction prime");
-        assert_eq!(reduction.min, 1u128 << 105);
-        assert_eq!(reduction.max, (1u128 << 113) - 1);
-        // The draw lacks 22.30 bits: 22 + 20/64 are asked for, not 23.
-        assert_eq!(reduction.grinding.bits(), 22.3125);
-        assert!(
-            crate::bitz::Shape::new(p.row_vars, p.col_vars)
-                .unwrap()
-                .supports_modulus_bound(reduction.max)
-        );
+        assert_eq!(reduction.min, 1u128 << 107);
+        assert_eq!(reduction.max, (u128::MAX - 1) / ((1 << 13) + 1) + 1);
+        // The draw lacks 20.32 bits: 20 + 21/64 are asked for.
+        assert_eq!(reduction.grinding.bits(), 20.328125);
+        let shape = crate::bitz::Shape::new(p.row_vars, p.col_vars).unwrap();
+        assert!(shape.supports_modulus_bound(reduction.max));
+        assert!(!shape.supports_modulus_bound(reduction.max + 1));
         assert!(security.accounting.controllable_bits() >= 128.0);
 
         let hint = protocol::commit(&prepared, witness.bitz_bit_rows()).unwrap();
@@ -746,6 +745,32 @@ mod tests {
         let mut tampered = proof.clone();
         tampered.bitz_mut().transcript.narg_string[0] ^= 1;
         assert!(rejects(&tampered));
+    }
+
+    /// The reduction prime fills the opening's fold gate, so the heaviest
+    /// witness must still open: with every operand bit set, a column of
+    /// operand bits folds all `2^t` row weights of the reduced claim.
+    #[test]
+    fn strategy2_opens_a_batch_of_all_ones_operands() {
+        let _env = crate::utils::QUAD_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let witness = MulWitness::<u32>::from_fn(1 << 15, |_| (u32::MAX, u32::MAX)).unwrap();
+        let layout = *witness.layout();
+        let prepared =
+            PreparedRelation::<MulLayout<u32>>::new_with_profile::<Lambda128TwoPrime>(layout)
+                .unwrap();
+        let hint = protocol::commit(&prepared, witness.bitz_bit_rows()).unwrap();
+        let proof =
+            protocol::prove(&mut Blake3Transcript::new(), &prepared, &witness, &hint).unwrap();
+        protocol::verify(
+            &mut Blake3Transcript::new(),
+            &prepared,
+            &hint.commitment,
+            &proof,
+        )
+        .unwrap();
     }
 
     fn terminal_claim(

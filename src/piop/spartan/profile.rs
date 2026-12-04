@@ -331,6 +331,16 @@ pub trait IopSecurityProfile: 'static {
     /// `g`, not `2^⌈g⌉`. Off, the difficulty and every transcript byte are
     /// the whole-bit ones.
     const FRACTIONAL_REDUCTION_GRINDING: bool = false;
+    /// Strategy 2 with a direct opening only: the Step-5.0 reduction prime
+    /// is drawn up to the largest modulus the opening itself admits,
+    /// `(q - 1)(2^t + 1) < 2^128 - 1` (the fold gate of
+    /// [`crate::bitz::BitZParams`], which is also the lift's no-wrap bound),
+    /// instead of the `min(113, 126 - t)`-bit width a one-prime proof gives
+    /// its only prime. The reduction prime carries the opening alone, so
+    /// the PIOP's field policy does not bind it: the interval reaches
+    /// `2^(128 - t)`, four times as many primes at `t >= 13`, and the draw
+    /// lacks about two bits less.
+    const WIDE_REDUCTION_PRIME: bool = false;
     /// Largest single grinding difficulty this profile may derive.
     const MAX_GRINDING_BITS: u32 = MAX_DERIVED_GRINDING_BITS;
 
@@ -348,6 +358,7 @@ pub trait IopSecurityProfile: 'static {
                 span_bits: Self::REDUCTION_SPAN_BITS,
                 max_grinding_bits: Self::MAX_GRINDING_BITS,
                 fractional: Self::FRACTIONAL_REDUCTION_GRINDING,
+                wide: Self::WIDE_REDUCTION_PRIME,
             },
             facts,
         )
@@ -355,14 +366,15 @@ pub trait IopSecurityProfile: 'static {
 }
 
 /// The Step-5.0 draw policy of a profile (see
-/// [`IopSecurityProfile::REDUCTION_SPAN_BITS`] and
-/// [`IopSecurityProfile::FRACTIONAL_REDUCTION_GRINDING`]) and its grinding
-/// cap.
+/// [`IopSecurityProfile::REDUCTION_SPAN_BITS`],
+/// [`IopSecurityProfile::FRACTIONAL_REDUCTION_GRINDING`] and
+/// [`IopSecurityProfile::WIDE_REDUCTION_PRIME`]) and its grinding cap.
 #[derive(Clone, Copy, Debug)]
 struct ReductionDraw {
     span_bits: u32,
     max_grinding_bits: u32,
     fractional: bool,
+    wide: bool,
 }
 
 /// The default target: near-zero grinding, every controllable term
@@ -396,12 +408,14 @@ impl IopSecurityProfile for Lambda128 {
 /// Strategy 2 at λ = 128 (the paper's §B.3): the PIOP over a full-width
 /// `[2^127, 2^128)` fingerprint prime, so each PIOP draw needs only a few
 /// grinding bits, then ONE grinded Step-5.0 draw of the reduction prime from
-/// `[2^(b-8), q_max]`, `b` the opening's width rule. Forest, ring switch
-/// and Ligerito target as [`Lambda128`]. The single reduction grind is
-/// shape-dependent (about `t + 9.3` bits at a direct opening: 24.3 at
-/// `t = 15`, 26.3 at `t = 17`, i.e. 2^23 multiplications), so this profile
-/// allows up to 28 bits, and asks for exactly the bits the draw lacks
-/// rather than the next whole number.
+/// `[2^(b-8), q_max]`: at a direct opening `q_max` is the largest modulus
+/// the opening admits and `b` its bit length (`128 - t`), otherwise `b` is
+/// the opening's width rule. Forest, ring switch and Ligerito target as
+/// [`Lambda128`]. The single reduction grind is shape-dependent (about
+/// `t + 7.3` bits at a direct opening: 22.3 at `t = 15`, 24.3 at `t = 17`,
+/// i.e. 2^23 multiplications), so this profile allows up to 28 bits, and
+/// asks for exactly the bits the draw lacks rather than the next whole
+/// number.
 pub struct Lambda128TwoPrime;
 
 impl IopSecurityProfile for Lambda128TwoPrime {
@@ -413,6 +427,7 @@ impl IopSecurityProfile for Lambda128TwoPrime {
     const RING_SWITCH_GRINDING_BITS: u32 = derive_ring_switch_grinding(128);
     const REDUCTION_SPAN_BITS: u32 = 8;
     const FRACTIONAL_REDUCTION_GRINDING: bool = true;
+    const WIDE_REDUCTION_PRIME: bool = true;
     const MAX_GRINDING_BITS: u32 = 28;
 }
 
@@ -694,6 +709,33 @@ fn derive_params(
     // ── Step 5.0: the reduction draw (Strategy 2 only) ───────────────
     let reduction = match policy {
         PrimePolicy::SingleDerived => None,
+        PrimePolicy::TwoFullWidthFingerprint if reduction_draw.wide && facts.direct_opening => {
+            // The largest modulus of the opening's fold gate at `2^t` rows,
+            // `(q - 1)(2^t + 1) <= 2^128 - 2`, which is the lift's no-wrap
+            // bound at that arity; below the sampler's `2^126` cap.
+            let arity = facts.opening_t.max(facts.lift_arity_log2);
+            let max = ((u128::MAX - 1) / ((1u128 << arity) + 1) + 1).min((1u128 << 126) - 1);
+            let width = 128 - max.leading_zeros();
+            if width < 8 {
+                return Err(ProfileError::EmptyPrimeInterval {
+                    width_bits: i64::from(width),
+                });
+            }
+            let min = 1u128 << (width - reduction_draw.span_bits.clamp(1, width - 1));
+            let raw = reduction_draw_bits(facts.step50_magnitude_log2, min, max);
+            let grinding = grind_to(raw, "step5_0:reduction-draw", reduction_draw.fractional)?;
+            terms.push(SoundnessTerm {
+                name: "step5_0:reduction-draw",
+                bits: raw + grinding.bits(),
+                grinding_bits: grinding.ceil_bits(),
+                floor: false,
+            });
+            Some(ReductionPrimeParams {
+                min,
+                max,
+                grinding,
+            })
+        }
         PrimePolicy::TwoFullWidthFingerprint => {
             let width = derived_width(true)?;
             let (dyadic_min, max) = interval_endpoints(width);
@@ -1058,7 +1100,7 @@ mod tests {
             );
         }
         // 2^23 multiplications (t = 17): 26.25 bits where whole bits ask 27.
-        let params = Lambda128TwoPrime::instantiate(&mul_facts(17, 30)).unwrap();
+        let params = Fractional::instantiate(&mul_facts(17, 30)).unwrap();
         assert_eq!(params.reduction.unwrap().grinding.bits(), 26.25);
         // A whole-bit profile above the cap is still refused when fractional.
         struct Capped;
@@ -1076,6 +1118,77 @@ mod tests {
         assert!(matches!(
             Capped::instantiate(&mul_facts(17, 30)),
             Err(ProfileError::GrindingTooExpensive { bits: 27, cap: 26, .. })
+        ));
+    }
+
+    /// A wide reduction prime fills the opening's fold gate: its largest
+    /// value passes `(q - 1)(2^t + 1) < 2^128 - 1` and the next integer does
+    /// not; the interval keeps its span, holds four times the primes of the
+    /// `126 - t` width rule and the draw lacks two bits less.
+    #[test]
+    fn wide_reduction_primes_fill_the_fold_gate() {
+        struct Narrow;
+        impl IopSecurityProfile for Narrow {
+            const NAME: &'static str = "narrow-test";
+            const LAMBDA: u32 = 128;
+            const PRIME_POLICY: PrimePolicy = PrimePolicy::TwoFullWidthFingerprint;
+            const LIGERITO_TARGET_BITS: usize = 128;
+            const FOREST_ROUND_GRINDING_BITS: u32 = derive_forest_grinding(128);
+            const RING_SWITCH_GRINDING_BITS: u32 = derive_ring_switch_grinding(128);
+            const REDUCTION_SPAN_BITS: u32 = 8;
+            const FRACTIONAL_REDUCTION_GRINDING: bool = true;
+            const MAX_GRINDING_BITS: u32 = 28;
+        }
+        let fold_gate = |q: u128, t: u32| {
+            (q - 1)
+                .checked_mul((1u128 << t) + 1)
+                .is_some_and(|gap| gap < u128::MAX)
+        };
+        for (t, n) in [(9, 16), (11, 20), (13, 22), (14, 24), (15, 26), (16, 28), (17, 30)] {
+            let facts = mul_facts(t, n);
+            let wide = Lambda128TwoPrime::instantiate(&facts).unwrap();
+            let reduction = wide.reduction.unwrap();
+            assert!(fold_gate(reduction.max, t), "t = {t}");
+            assert!(!fold_gate(reduction.max + 1, t), "t = {t}");
+            assert_eq!(128 - reduction.max.leading_zeros(), 128 - t, "t = {t}");
+            assert_eq!(reduction.min, 1u128 << (120 - t), "t = {t}");
+            assert!(wide.accounting.controllable_bits() >= 128.0);
+            let raw = reduction_draw_bits(facts.step50_magnitude_log2, reduction.min, reduction.max);
+            let reached = raw + reduction.grinding.bits();
+            assert!((128.0..128.0 + 1.0 / 64.0).contains(&reached), "t = {t}: {reached}");
+
+            let narrow = Narrow::instantiate(&facts).unwrap().reduction.unwrap();
+            let saved = narrow.grinding.bits() - reduction.grinding.bits();
+            if t >= 13 {
+                // 126 - t bits against 128 - t.
+                assert_eq!(narrow.max, (1u128 << (126 - t)) - 1);
+                assert!((1.95..2.0).contains(&saved), "t = {t}: {saved}");
+            } else {
+                // The 113-bit policy bound the narrow prime below t = 13.
+                assert_eq!(narrow.max, (1u128 << 113) - 1);
+                assert!(saved > 2.0, "t = {t}: {saved}");
+            }
+        }
+        // 2^23 multiplications (t = 17): 24.28 bits; the narrow rule's 26.25.
+        let params = Lambda128TwoPrime::instantiate(&mul_facts(17, 30)).unwrap();
+        assert_eq!(params.reduction.unwrap().grinding.bits(), 24.28125);
+        // The exact divisors of 2^128 - 1 among the 2^t + 1 (t = 16 here)
+        // would let the old no-wrap endpoint reach the gate's bound itself.
+        let reduction = Lambda128TwoPrime::instantiate(&mul_facts(16, 28))
+            .unwrap()
+            .reduction
+            .unwrap();
+        assert_eq!(reduction.max, (u128::MAX - 1) / ((1 << 16) + 1) + 1);
+        assert_eq!((reduction.max - 1) * ((1 << 16) + 1), u128::MAX - ((1 << 16) + 1));
+        // A virtual opening keeps the width rule: its fold runs on another grid.
+        let mut facts = mul_facts(13, 22);
+        facts.direct_opening = false;
+        let virtual_opening = Lambda128TwoPrime::instantiate(&facts).unwrap().reduction.unwrap();
+        assert_eq!(virtual_opening.max, (1u128 << 113) - 1);
+        // No interval at all once the gate leaves fewer than eight bits.
+        assert!(matches!(
+            Lambda128TwoPrime::instantiate(&mul_facts(122, 130)),
+            Err(ProfileError::EmptyPrimeInterval { .. })
         ));
     }
 
