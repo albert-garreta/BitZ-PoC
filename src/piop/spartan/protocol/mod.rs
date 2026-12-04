@@ -60,7 +60,7 @@ use {
 use super::{
     ConstraintMatricesSkeleton, PreparedConstraintMatrices, SpartanField, absorb_spartan_message,
     grinding::{
-        GrindingError, ProverGrindingTranscript, VerifierGrindingTranscript,
+        Difficulty, GrindingError, ProverGrindingTranscript, VerifierGrindingTranscript,
         grind_and_absorb_in_domain, verify_and_absorb_in_domain,
     },
     matrix::{self, ScaledMleEvaluationClaim, SpartanMatrixCoefficient},
@@ -1566,7 +1566,7 @@ pub fn verify_piop<T: Transcript, S: RelationSpec>(
             if !messages.piop_nonces.is_empty() {
                 return Err(GrindingError::InvalidNonce {
                     nonce: messages.piop_nonces[0],
-                    bits: 0,
+                    bits: Difficulty::ZERO,
                 }
                 .into());
             }
@@ -1837,9 +1837,10 @@ pub fn piop_wrap_bits(security: &IopSecurityParams) -> u32 {
 pub fn grind_boundary<T: Transcript>(
     transcript: &mut T,
     domain: &[u8],
-    bits: u32,
+    bits: impl Into<Difficulty>,
 ) -> Result<u64, GrindingError> {
-    if bits == 0 {
+    let bits = bits.into();
+    if bits.is_zero() {
         return Ok(0);
     }
     grind_and_absorb_in_domain(transcript, domain, 0, bits)
@@ -1849,10 +1850,11 @@ pub fn grind_boundary<T: Transcript>(
 pub fn check_boundary<T: Transcript>(
     transcript: &mut T,
     domain: &[u8],
-    bits: u32,
+    bits: impl Into<Difficulty>,
     nonce: u64,
 ) -> Result<(), GrindingError> {
-    if bits == 0 {
+    let bits = bits.into();
+    if bits.is_zero() {
         if nonce != 0 {
             return Err(GrindingError::InvalidNonce { nonce, bits });
         }

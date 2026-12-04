@@ -307,7 +307,7 @@ impl RelationSpec for MultiswapSpec {
             p.col_vars,
             1usize,
             MULTISWAP_VALUE_BITS,
-            reduction.grinding_bits as usize,
+            reduction.grinding.wire() as usize,
         ])?;
         hasher
             .u128_le(security.projection_min)

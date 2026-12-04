@@ -2015,7 +2015,7 @@ pub(super) fn hash_security_params(
             hash.update(&[1]);
             hash.update(&reduction.min.to_le_bytes());
             hash.update(&reduction.max.to_le_bytes());
-            hash.update(&reduction.grinding_bits.to_le_bytes());
+            hash.update(&reduction.grinding.wire().to_le_bytes());
         }
         None => {
             hash.update(&[0]);

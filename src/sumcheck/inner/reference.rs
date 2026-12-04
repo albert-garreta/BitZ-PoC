@@ -1082,7 +1082,7 @@ mod tests {
             ),
             Err(SumcheckError::Grinding(GrindingError::InvalidNonce {
                 nonce: invalid_nonce,
-                bits: GRINDING_BITS,
+                bits: GRINDING_BITS.into(),
             }))
         );
     }

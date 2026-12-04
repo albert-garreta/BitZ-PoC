@@ -1403,7 +1403,7 @@ pub fn prove_reduced<T: Transcript + Send, S: RelationSpec>(
         transcript,
         domains.reduction_grinding,
         0,
-        reduction.grinding_bits,
+        reduction.grinding,
     )?;
     let reduced = sample_mod_q(
         transcript,
@@ -1553,7 +1553,7 @@ pub fn verify_reduced<T: Transcript + Send, S: RelationSpec>(
         transcript,
         domains.reduction_grinding,
         0,
-        reduction.grinding_bits,
+        reduction.grinding,
         lift.nonce,
     )?;
     let reduced = sample_mod_q(

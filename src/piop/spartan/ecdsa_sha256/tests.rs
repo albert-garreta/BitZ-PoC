@@ -1163,9 +1163,10 @@ fn split_modulus_proves_at_128_bits_with_little_grinding() {
 /// from `[2^106, q_max]` with `q_max` the 14-row fold gate's largest modulus;
 /// against a `2^274` defect (2^22 claim cells, `(q_1 − 1)^2 < 2^252`) at most
 /// two of those primes divide it, so the draw errs with probability at most
-/// `2^-106.6` and grinds 22 bits at λ = 128.
+/// `2^-106.68` and lacks 21.31 bits at λ = 128: the proof of work asks for
+/// 21 + 20/64 bits, not 22.
 #[test]
-fn reduced_modulus_grinds_22_bits_before_round1_at_2_7() {
+fn reduced_modulus_grinds_21_31_bits_before_round1_at_2_7() {
     use crate::ligerito_flock::LigeritoSelection;
     let prepared =
         prepare_sha256_ecdsa_on(EcdsaCircuit::Secp256k1BiniusMatched, 7, 128, OuterMode::Split)
@@ -1186,8 +1187,10 @@ fn reduced_modulus_grinds_22_bits_before_round1_at_2_7() {
     let security = prepared.security().unwrap();
     assert!(security.compute_economic_security_bits() >= 128.0 - 1e-9);
     let round1 = security.blocks.iter().find(|b| b.label == "round1-prime").unwrap();
+    assert_eq!(round1.difficulty.bits(), 21.3125);
     assert_eq!(round1.grinding_bits, 22);
     assert!(-round1.failure_probability_bound.log2() > 106.6);
+    assert!(-round1.failure_probability_bound.log2() + round1.difficulty.bits() >= 128.0);
     for block in &security.blocks {
         if ["prime+tau", "rho+sigma+gamma", "outer-round", "inner-round"].contains(&block.label.as_str()) {
             assert!(block.grinding_bits <= 12, "{} grinds {} bits", block.label, block.grinding_bits);

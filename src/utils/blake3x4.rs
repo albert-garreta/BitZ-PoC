@@ -12,6 +12,10 @@
 //! would: the SMALLEST hit of the range. Every kernel constant is the BLAKE3
 //! specification's (the equivalence tests below pin the lanes to
 //! `blake3::hash` bit for bit).
+//!
+//! A hash is a hit under one of two rules ([`PowTarget`]): at least `k`
+//! leading zero bits (one hash in `2^k`), or its first eight bytes at most
+//! a threshold (any work between two powers of two). A `u32` is the first.
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const IV: [u32; 8] = [
@@ -38,8 +42,90 @@ mod avx2;
 /// Longest prefix (bytes) that keeps `prefix ‖ nonce` inside one block.
 pub(crate) const MAX_PREFIX_LEN: usize = 56;
 
-/// `blake3(prefix ‖ nonce_le)` has at least `bits` leading zero bits.
-pub(crate) fn pow_ok(prefix: &[u8], nonce: u64, bits: u32) -> bool {
+/// What `blake3(prefix ‖ nonce_le)` must satisfy to be a valid proof of work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PowTarget {
+    /// At least this many leading zero bits: one hash in `2^bits`.
+    LeadingZeros(u32),
+    /// The first eight bytes, read as a big-endian integer, are at most
+    /// this value: `max + 1` hashes in `2^64`, so the expected work need not
+    /// be a power of two. `LeadingZeros(k)` with `k <= 64` accepts exactly
+    /// the hashes of `AtMost((2^64 >> k) - 1)`.
+    AtMost(u64),
+}
+
+impl From<u32> for PowTarget {
+    fn from(bits: u32) -> Self {
+        Self::LeadingZeros(bits)
+    }
+}
+
+/// Below `2^POOL_MIN_BITS` expected hashes a search runs on the calling
+/// thread: waking the pool costs more than the scan.
+#[cfg(feature = "parallel")]
+const POOL_MIN_BITS: u32 = 12;
+
+impl PowTarget {
+    /// Whether a digest meets the target.
+    pub(crate) fn admits(self, hash: &[u8; 32]) -> bool {
+        match self {
+            Self::LeadingZeros(bits) => leading_zero_bits(hash) >= bits,
+            Self::AtMost(max) => {
+                u64::from_be_bytes(hash[..8].try_into().expect("eight bytes")) <= max
+            }
+        }
+    }
+
+    /// Fewer than `2^POOL_MIN_BITS` expected hashes.
+    #[cfg(feature = "parallel")]
+    fn is_light(self) -> bool {
+        match self {
+            Self::LeadingZeros(bits) => bits < POOL_MIN_BITS,
+            Self::AtMost(max) => max >> (64 - POOL_MIN_BITS) != 0,
+        }
+    }
+
+    /// What the first hash word settles for this target.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn lanes(self) -> Lanes {
+        // The largest admitted value of the first eight bytes.
+        let max = match self {
+            Self::LeadingZeros(bits) => u64::MAX.checked_shr(bits).unwrap_or(0),
+            Self::AtMost(max) => max,
+        };
+        let last = (max >> 32) as u32;
+        Lanes {
+            last,
+            sure: u64::from(last) + u64::from(max as u32 == u32::MAX),
+        }
+    }
+}
+
+/// What a lane's first hash word settles. With `w` the hash's first four
+/// bytes read as a big-endian integer: `w > last` misses the target,
+/// `w < sure` meets it, and `w == last >= sure` needs the whole hash.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+struct Lanes {
+    last: u32,
+    sure: u64,
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+impl Lanes {
+    /// `word` is the first output word as the kernel leaves it (the hash's
+    /// bytes 0..4 little-endian); the whole hash is recomputed only for the
+    /// one first word that does not settle the target.
+    #[inline(always)]
+    fn admits(self, word: u32, prefix: &[u8], nonce: u64, target: PowTarget) -> bool {
+        let w = word.swap_bytes();
+        w <= self.last && (u64::from(w) < self.sure || pow_ok(prefix, nonce, target))
+    }
+}
+
+/// `blake3(prefix ‖ nonce_le)` meets `target` (a `u32`: at least that many
+/// leading zero bits).
+pub(crate) fn pow_ok(prefix: &[u8], nonce: u64, target: impl Into<PowTarget>) -> bool {
     assert!(
         prefix.len() <= MAX_PREFIX_LEN,
         "proof-of-work prefix exceeds one block"
@@ -48,7 +134,7 @@ pub(crate) fn pow_ok(prefix: &[u8], nonce: u64, bits: u32) -> bool {
     buf[..prefix.len()].copy_from_slice(prefix);
     buf[prefix.len()..prefix.len() + 8].copy_from_slice(&nonce.to_le_bytes());
     let hash = blake3::hash(&buf[..prefix.len() + 8]);
-    leading_zero_bits(hash.as_bytes()) >= bits
+    target.into().admits(hash.as_bytes())
 }
 
 pub(crate) fn leading_zero_bits(bytes: &[u8]) -> u32 {
@@ -64,44 +150,45 @@ pub(crate) fn leading_zero_bits(bytes: &[u8]) -> u32 {
 }
 
 /// The smallest nonce in `start..end` whose `blake3(prefix ‖ nonce_le)`
-/// has at least `bits` leading zero bits, scanning in increasing order.
+/// meets `target`, scanning in increasing order.
 /// `prefix` is at most [`MAX_PREFIX_LEN`] bytes; the NEON lanes take a
 /// prefix of whole 32-bit words (every BitZ seed), as do the AVX2 lanes; other inputs scan
 /// through the reference hash.
-pub(crate) fn first_pow_nonce(prefix: &[u8], start: u64, end: u64, bits: u32) -> Option<u64> {
+pub(crate) fn first_pow_nonce(
+    prefix: &[u8],
+    start: u64,
+    end: u64,
+    target: impl Into<PowTarget>,
+) -> Option<u64> {
     assert!(
         prefix.len() <= MAX_PREFIX_LEN,
         "proof-of-work prefix exceeds one block"
     );
+    let target = target.into();
     #[cfg(target_arch = "aarch64")]
     if prefix.len() % 4 == 0 {
         // SAFETY: NEON is a baseline feature of every aarch64 target.
-        return unsafe { neon::first_pow_nonce(prefix, start, end, bits) };
+        return unsafe { neon::first_pow_nonce(prefix, start, end, target) };
     }
     #[cfg(target_arch = "x86_64")]
     if prefix.len() % 4 == 0 && std::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 support was checked above; the public prefix bound is
         // asserted at entry and the kernel accepts whole-word prefixes.
-        return unsafe { avx2::first_pow_nonce(prefix, start, end, bits) };
+        return unsafe { avx2::first_pow_nonce(prefix, start, end, target) };
     }
-    (start..end).find(|&n| pow_ok(prefix, n, bits))
+    (start..end).find(|&n| pow_ok(prefix, n, target))
 }
 
-/// The smallest nonce of the whole `u64` space whose
-/// `blake3(prefix ‖ nonce_le)` has at least `bits` leading zero bits,
-/// scanned on the calling thread.
-pub(crate) fn scan_pow_nonce(prefix: &[u8], bits: u32) -> Option<u64> {
-    first_pow_nonce(prefix, 0, u64::MAX, bits)
-        .or_else(|| pow_ok(prefix, u64::MAX, bits).then_some(u64::MAX))
+/// The smallest nonce of the whole `u64` space meeting `target`, scanned on
+/// the calling thread.
+pub(crate) fn scan_pow_nonce(prefix: &[u8], target: impl Into<PowTarget>) -> Option<u64> {
+    let target = target.into();
+    first_pow_nonce(prefix, 0, u64::MAX, target)
+        .or_else(|| pow_ok(prefix, u64::MAX, target).then_some(u64::MAX))
 }
 
-/// Below `2^POOL_MIN_BITS` expected hashes a search runs on the calling
-/// thread: waking the pool costs more than the scan.
-#[cfg(feature = "parallel")]
-const POOL_MIN_BITS: u32 = 12;
-
-/// The smallest nonce whose `blake3(prefix ‖ nonce_le)` has at least `bits`
-/// leading zero bits, scanned by every thread of the pool: threads take
+/// The smallest nonce whose `blake3(prefix ‖ nonce_le)` meets `target`,
+/// scanned by every thread of the pool: threads take
 /// consecutive chunks of the nonce space from a shared counter and keep the
 /// running minimum hit; a thread stops once its next chunk starts at or
 /// above that minimum. Every chunk below the smallest hit's chunk is taken
@@ -109,16 +196,17 @@ const POOL_MIN_BITS: u32 = 12;
 /// its own smallest hit, so the result is exactly the serial scan's nonce
 /// whatever the scheduling — a single thread running every task included.
 /// Unlike a wave-synchronised search, no chunk beyond the hit's is scanned
-/// except those already in flight. Below [`POOL_MIN_BITS`] bits the search
-/// is that serial scan itself ([`scan_pow_nonce`]), with the same nonce.
-/// `None` once the `u64` nonce space is exhausted (a theoretical bound
-/// only).
+/// except those already in flight. A search expected to end within
+/// `2^POOL_MIN_BITS` hashes is that serial scan itself ([`scan_pow_nonce`]),
+/// with the same nonce. `None` once the `u64` nonce space is
+/// exhausted (a theoretical bound only).
 #[cfg(feature = "parallel")]
-pub(crate) fn smallest_pow_nonce(prefix: &[u8], bits: u32) -> Option<u64> {
+pub(crate) fn smallest_pow_nonce(prefix: &[u8], target: impl Into<PowTarget>) -> Option<u64> {
     use std::sync::atomic::{AtomicU64, Ordering};
     const CHUNK_LOG: u64 = 10;
-    if bits < POOL_MIN_BITS {
-        return scan_pow_nonce(prefix, bits);
+    let target = target.into();
+    if target.is_light() {
+        return scan_pow_nonce(prefix, target);
     }
     let next = AtomicU64::new(0);
     let best = AtomicU64::new(u64::MAX);
@@ -133,7 +221,7 @@ pub(crate) fn smallest_pow_nonce(prefix: &[u8], bits: u32) -> Option<u64> {
                 break;
             }
             if let Some(n) =
-                first_pow_nonce(prefix, start, start.saturating_add(1 << CHUNK_LOG), bits)
+                first_pow_nonce(prefix, start, start.saturating_add(1 << CHUNK_LOG), target)
             {
                 best.fetch_min(n, Ordering::Relaxed);
             }
@@ -141,7 +229,7 @@ pub(crate) fn smallest_pow_nonce(prefix: &[u8], bits: u32) -> Option<u64> {
     });
     let found = best.load(Ordering::Relaxed);
     // The last nonce of the space is excluded by the half-open chunks.
-    if found == u64::MAX && !pow_ok(prefix, u64::MAX, bits) {
+    if found == u64::MAX && !pow_ok(prefix, u64::MAX, target) {
         return None;
     }
     Some(found)
@@ -263,7 +351,7 @@ mod neon {
         prefix: &[u8],
         start: u64,
         end: u64,
-        bits: u32,
+        target: super::PowTarget,
     ) -> Option<u64> {
         debug_assert!(prefix.len() % 4 == 0 && prefix.len() <= super::MAX_PREFIX_LEN);
         let mut words = [0u32; super::MAX_PREFIX_LEN / 4];
@@ -271,6 +359,7 @@ mod neon {
             *word = u32::from_le_bytes(bytes.try_into().expect("four-byte prefix word"));
         }
         let words = &words[..prefix.len() / 4];
+        let lanes = target.lanes();
         let mut base = start;
         while base < end {
             let w0 = first_words(words, base);
@@ -279,10 +368,7 @@ mod neon {
                 if nonce >= end {
                     return None;
                 }
-                // Leading zero bits of the hash's byte string: bytes 0..4
-                // are this word little-endian, so byte-swap and count.
-                let leading = w.swap_bytes().leading_zeros();
-                if leading >= bits.min(32) && (bits <= 32 || super::pow_ok(prefix, nonce, bits)) {
+                if lanes.admits(w, prefix, nonce, target) {
                     return Some(nonce);
                 }
             }
@@ -442,6 +528,106 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The first eight bytes of the reference hash, as a big-endian integer.
+    fn first_eight(prefix: &[u8], nonce: u64) -> u64 {
+        let mut message = prefix.to_vec();
+        message.extend_from_slice(&nonce.to_le_bytes());
+        u64::from_be_bytes(blake3::hash(&message).as_bytes()[..8].try_into().unwrap())
+    }
+
+    /// `LeadingZeros(k)` and `AtMost((2^64 >> k) - 1)` accept the same
+    /// hashes for every `k <= 64`, so the two rules meet at whole bits.
+    #[test]
+    fn a_threshold_at_a_power_of_two_is_the_leading_zeros_rule() {
+        for s in 0..3u64 {
+            let seed = prefix(s + 300, 32);
+            for bits in 0..=64u32 {
+                let max = u64::MAX.checked_shr(bits).unwrap_or(0);
+                for nonce in 0..300u64 {
+                    assert_eq!(
+                        pow_ok(&seed, nonce, PowTarget::AtMost(max)),
+                        pow_ok(&seed, nonce, bits),
+                        "seed {s} bits {bits} nonce {nonce}"
+                    );
+                }
+                if bits <= 12 {
+                    assert_eq!(
+                        first_pow_nonce(&seed, 0, 1 << 16, PowTarget::AtMost(max)),
+                        first_pow_nonce(&seed, 0, 1 << 16, bits),
+                        "seed {s} bits {bits}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Threshold scans return the reference scan's smallest hit, or none,
+    /// for thresholds on both sides of a first-word boundary: the lanes
+    /// decide on the first hash word and recompute the hash only when that
+    /// word equals the threshold's.
+    #[test]
+    fn threshold_scans_match_the_serial_scan() {
+        for s in 0..4u64 {
+            for len in LENGTHS {
+                let seed = prefix(s + 500, len);
+                // Thresholds cut at the first eight bytes of actual hashes, so
+                // the equal-first-word path runs with hashes on either side.
+                let mut thresholds = vec![0, 1, u64::MAX, u64::MAX - 1, 1 << 32, (1 << 32) - 1];
+                for nonce in [3u64, 40, 77] {
+                    let value = first_eight(&seed, nonce);
+                    thresholds.extend([value, value.wrapping_sub(1), value.wrapping_add(1)]);
+                    // The same first word with the lowest and highest tails.
+                    thresholds.extend([value & !0xffff_ffff, value | 0xffff_ffff]);
+                }
+                for shift in [1u32, 3, 7, 11] {
+                    thresholds.push((u64::MAX >> shift) / 3 * 2);
+                }
+                for max in thresholds {
+                    let target = PowTarget::AtMost(max);
+                    for (start, n) in [(0u64, 1u64), (0, 90), (7, 4097), ((1 << 32) - 5, 600)] {
+                        let expected =
+                            (start..start + n).find(|&x| first_eight(&seed, x) <= max);
+                        assert_eq!(
+                            first_pow_nonce(&seed, start, start + n, target),
+                            expected,
+                            "len {len} seed {s} max {max:#x} start {start}"
+                        );
+                        if let Some(nonce) = expected {
+                            assert!(pow_ok(&seed, nonce, target));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pool-wide search returns the serial minimum under a threshold,
+    /// on both sides of the point where the search stays on the calling
+    /// thread (`2^12` expected hashes).
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn pool_search_returns_the_serial_minimum_under_a_threshold() {
+        for s in 0..3u64 {
+            for len in [16usize, 32] {
+                let seed = prefix(s + 80, len);
+                // One hash in 2^10.5, 2^12.5 and 2^14.3.
+                for max in [u64::MAX / 1448, u64::MAX / 5793, u64::MAX / 20171] {
+                    let target = PowTarget::AtMost(max);
+                    assert_eq!(target.is_light(), max == u64::MAX / 1448);
+                    let serial = (0..u64::MAX).find(|&x| first_eight(&seed, x) <= max);
+                    assert_eq!(
+                        smallest_pow_nonce(&seed, target),
+                        serial,
+                        "len {len} seed {s} max {max:#x}"
+                    );
+                    assert_eq!(scan_pow_nonce(&seed, target), serial);
+                }
+            }
+        }
+        assert!(PowTarget::LeadingZeros(11).is_light());
+        assert!(!PowTarget::LeadingZeros(12).is_light());
     }
 
     /// A search too short for the pool is the serial scan, with its nonce.

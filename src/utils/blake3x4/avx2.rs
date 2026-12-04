@@ -92,7 +92,7 @@ pub(super) unsafe fn first_pow_nonce(
     prefix: &[u8],
     start: u64,
     end: u64,
-    bits: u32,
+    target: super::PowTarget,
 ) -> Option<u64> {
     debug_assert!(prefix.len() <= super::MAX_PREFIX_LEN && prefix.len() % 4 == 0);
     let mut words = [0u32; super::MAX_PREFIX_LEN / 4];
@@ -100,6 +100,7 @@ pub(super) unsafe fn first_pow_nonce(
         *word = u32::from_le_bytes(bytes.try_into().expect("four-byte prefix word"));
     }
     let words = &words[..prefix.len() / 4];
+    let lanes = target.lanes();
     let mut base = start;
     while end.saturating_sub(base) >= LANES as u64 {
         // SAFETY: AVX2 is enabled, the prefix is bounded, and a complete batch
@@ -107,14 +108,12 @@ pub(super) unsafe fn first_pow_nonce(
         let hashes = unsafe { first_words(words, base) };
         for (lane, hash) in hashes.into_iter().enumerate() {
             let nonce = base + lane as u64;
-            if hash.swap_bytes().leading_zeros() >= bits.min(32)
-                && (bits <= 32 || super::pow_ok(prefix, nonce, bits))
-            {
+            if lanes.admits(hash, prefix, nonce, target) {
                 return Some(nonce);
             }
         }
         base += LANES as u64;
     }
     // Includes empty/reversed ranges and the final zero to seven nonces.
-    (base..end).find(|&nonce| super::pow_ok(prefix, nonce, bits))
+    (base..end).find(|&nonce| super::pow_ok(prefix, nonce, target))
 }

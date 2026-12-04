@@ -227,7 +227,7 @@ impl RelationSpec for MulLayout<u32> {
         match security.reduction {
             Some(reduction) => {
                 hasher.byte(1).u128_le(reduction.min).u128_le(reduction.max);
-                hasher.u32(reduction.grinding_bits)?;
+                hasher.u32(reduction.grinding.wire())?;
             }
             None => {
                 hasher.byte(0);
@@ -692,7 +692,8 @@ mod tests {
         let reduction = security.reduction.expect("Strategy 2 draws a reduction prime");
         assert_eq!(reduction.min, 1u128 << 105);
         assert_eq!(reduction.max, (1u128 << 113) - 1);
-        assert_eq!(reduction.grinding_bits, 23);
+        // The draw lacks 22.30 bits: 22 + 20/64 are asked for, not 23.
+        assert_eq!(reduction.grinding.bits(), 22.3125);
         assert!(
             crate::bitz::Shape::new(p.row_vars, p.col_vars)
                 .unwrap()

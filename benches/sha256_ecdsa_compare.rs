@@ -679,9 +679,11 @@ fn bitz(args: &Args, fixture: &Fixture, mode: OuterMode) -> Result<()> {
                     grind_clock: Some(grind_clock),
                     security: json!({"model": "round-by-round-economic", "economic_bits": security.compute_economic_security_bits(),
                     "statistical_bits_lower_bound": security.compute_statistical_security_bits(), "projection_bits": prepared.projection_bits(),
-                    // Each challenge block: raw soundness bits, proof-of-work bits, occurrences per proof.
+                    // Each challenge block: raw soundness bits, proof-of-work bits (rounded up to whole bits, then as
+                    // executed: Round 1's prime draw asks for a fraction), occurrences per proof.
                     "blocks": security.blocks.iter().map(|b| json!({"label": b.label, "raw_bits": -b.failure_probability_bound.log2(),
-                        "grinding_bits": b.grinding_bits, "occurrences": b.max_occurrences})).collect::<Vec<_>>(),
+                        "grinding_bits": b.grinding_bits, "difficulty_bits": b.difficulty.bits(),
+                        "occurrences": b.max_occurrences})).collect::<Vec<_>>(),
                     "ligerito": common::ligerito_report(prepared.ligerito_configuration(), prepared.ligerito_configuration().round0(args.target)?) }),
                     circuit: json!({"profile": circuit.profile(), "curve": circuit.curve().name,
                     "verifier_witness_bits": circuit.witness_bits(), "verifier_rows": circuit.r1cs_rows(),

@@ -2494,7 +2494,7 @@ fn mul_shape<P: IopSecurityProfile>(o: &Opts, e: usize) {
         bitz::piop::spartan::protocol::piop_wrap_bits(sec),
         proof.piop_nonces().len(),
         sec.terminal_grinding_bits,
-        sec.reduction.map_or(0, |r| r.grinding_bits),
+        sec.reduction.map_or_else(|| "0".to_string(), |r| r.grinding.to_string()),
         sec.reduction.map_or(0, |r| 127 - r.min.leading_zeros()),
         sec.reduction.map_or(0.0, |r| (r.max as f64).log2()),
         sec.forest_round_grinding_bits,

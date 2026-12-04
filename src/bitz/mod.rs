@@ -280,13 +280,15 @@ pub struct GrindTally {
     pub hashes: u64,
     /// Searches run.
     pub searches: u64,
-    /// Expected candidates, `Σ 2^bits`: the mean cost of the same searches is
+    /// Expected candidates, `Σ 2^bits` (each search's rounded to an
+    /// integer): the mean cost of the same searches is
     /// `nanos · expected / hashes`.
     pub expected: u64,
 }
 
-/// Runs one `bits`-bit proof-of-work search and adds it to the grinding clock.
-pub(crate) fn clock_grind(source: usize, bits: u32, search: impl FnOnce() -> u64) -> u64 {
+/// Runs one proof-of-work search expected to hash `expected` candidates
+/// (`2^bits`) and adds it to the grinding clock.
+pub(crate) fn clock_grind(source: usize, expected: f64, search: impl FnOnce() -> u64) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     let started = std::time::Instant::now();
     let nonce = search();
@@ -294,7 +296,8 @@ pub(crate) fn clock_grind(source: usize, bits: u32, search: impl FnOnce() -> u64
     GRIND_CLOCK[4 * source].fetch_add(nanos, Relaxed);
     GRIND_CLOCK[4 * source + 1].fetch_add(nonce.saturating_add(1), Relaxed);
     GRIND_CLOCK[4 * source + 2].fetch_add(1, Relaxed);
-    GRIND_CLOCK[4 * source + 3].fetch_add(1u64 << bits.min(63), Relaxed);
+    // A float-to-integer cast saturates.
+    GRIND_CLOCK[4 * source + 3].fetch_add(expected.round() as u64, Relaxed);
     nonce
 }
 

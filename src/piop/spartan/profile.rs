@@ -57,6 +57,7 @@
 use field::RingOps;
 use thiserror::Error;
 
+use super::grinding::Difficulty;
 use crate::ligerito_flock::OodRoundParams;
 
 /// Number of transcript primes.
@@ -102,8 +103,10 @@ pub struct ReductionPrimeParams {
     /// Inclusive interval endpoints.
     pub min: u128,
     pub max: u128,
-    /// Proof-of-work bits immediately before the draw.
-    pub grinding_bits: u32,
+    /// Proof of work immediately before the draw: a whole number of bits
+    /// unless the profile sets
+    /// [`IopSecurityProfile::FRACTIONAL_REDUCTION_GRINDING`].
+    pub grinding: Difficulty,
 }
 
 /// One soundness term of the round-by-round accounting.
@@ -113,7 +116,8 @@ pub struct SoundnessTerm {
     pub name: &'static str,
     /// `-log₂` of the term's error, including its grinding.
     pub bits: f64,
-    /// Grinding bits spent on this term.
+    /// Grinding bits spent on this term (a fractional difficulty is exact
+    /// in `bits` and rounded up here).
     pub grinding_bits: u32,
     /// `true` = outside this crate's control (the GF(2^128) floor);
     /// excluded from target validation, included in `achieved_bits`.
@@ -321,6 +325,12 @@ pub trait IopSecurityProfile: 'static {
     /// defect below `2^D` still has at most `floor(D / (b - span))` prime
     /// divisors in it (see [`reduction_draw_bits`]).
     const REDUCTION_SPAN_BITS: u32 = 1;
+    /// Strategy 2 only: the Step-5.0 proof of work asks for exactly the
+    /// bits its draw lacks, in steps of 1/64 bit ([`Difficulty`]), instead
+    /// of the next whole number: `2^g` expected hashes for a requirement
+    /// `g`, not `2^⌈g⌉`. Off, the difficulty and every transcript byte are
+    /// the whole-bit ones.
+    const FRACTIONAL_REDUCTION_GRINDING: bool = false;
     /// Largest single grinding difficulty this profile may derive.
     const MAX_GRINDING_BITS: u32 = MAX_DERIVED_GRINDING_BITS;
 
@@ -337,6 +347,7 @@ pub trait IopSecurityProfile: 'static {
             ReductionDraw {
                 span_bits: Self::REDUCTION_SPAN_BITS,
                 max_grinding_bits: Self::MAX_GRINDING_BITS,
+                fractional: Self::FRACTIONAL_REDUCTION_GRINDING,
             },
             facts,
         )
@@ -344,11 +355,14 @@ pub trait IopSecurityProfile: 'static {
 }
 
 /// The Step-5.0 draw policy of a profile (see
-/// [`IopSecurityProfile::REDUCTION_SPAN_BITS`]) and its grinding cap.
+/// [`IopSecurityProfile::REDUCTION_SPAN_BITS`] and
+/// [`IopSecurityProfile::FRACTIONAL_REDUCTION_GRINDING`]) and its grinding
+/// cap.
 #[derive(Clone, Copy, Debug)]
 struct ReductionDraw {
     span_bits: u32,
     max_grinding_bits: u32,
+    fractional: bool,
 }
 
 /// The default target: near-zero grinding, every controllable term
@@ -384,9 +398,10 @@ impl IopSecurityProfile for Lambda128 {
 /// grinding bits, then ONE grinded Step-5.0 draw of the reduction prime from
 /// `[2^(b-8), q_max]`, `b` the opening's width rule. Forest, ring switch
 /// and Ligerito target as [`Lambda128`]. The single reduction grind is
-/// shape-dependent (about `t + 10` bits at a direct opening: 25 at `t = 15`,
-/// 27 at `t = 17`, i.e. 2^23 multiplications), so this profile allows up to
-/// 28 bits.
+/// shape-dependent (about `t + 9.3` bits at a direct opening: 24.3 at
+/// `t = 15`, 26.3 at `t = 17`, i.e. 2^23 multiplications), so this profile
+/// allows up to 28 bits, and asks for exactly the bits the draw lacks
+/// rather than the next whole number.
 pub struct Lambda128TwoPrime;
 
 impl IopSecurityProfile for Lambda128TwoPrime {
@@ -397,6 +412,7 @@ impl IopSecurityProfile for Lambda128TwoPrime {
     const FOREST_ROUND_GRINDING_BITS: u32 = derive_forest_grinding(128);
     const RING_SWITCH_GRINDING_BITS: u32 = derive_ring_switch_grinding(128);
     const REDUCTION_SPAN_BITS: u32 = 8;
+    const FRACTIONAL_REDUCTION_GRINDING: bool = true;
     const MAX_GRINDING_BITS: u32 = 28;
 }
 
@@ -596,17 +612,28 @@ fn derive_params(
         };
         (min, bit_max.min(no_wrap_max))
     };
+    // The proof of work topping a draw of `raw_bits` up to λ: the next
+    // whole number of bits, or the next 1/64-bit step when `fractional`.
+    let grind_to =
+        |raw_bits: f64, term: &'static str, fractional: bool| -> Result<Difficulty, ProfileError> {
+            let lacking = lambda_f - raw_bits;
+            let difficulty = if fractional {
+                Difficulty::at_least(lacking)
+            } else {
+                Difficulty::from_bits(ceil_pos(lacking))
+            };
+            if difficulty.ceil_bits() > reduction_draw.max_grinding_bits && !design_only {
+                return Err(ProfileError::GrindingTooExpensive {
+                    profile: profile_name,
+                    term,
+                    bits: difficulty.ceil_bits(),
+                    cap: reduction_draw.max_grinding_bits,
+                });
+            }
+            Ok(difficulty)
+        };
     let grind = |raw_bits: f64, term: &'static str| -> Result<u32, ProfileError> {
-        let bits = ceil_pos(lambda_f - raw_bits);
-        if bits > reduction_draw.max_grinding_bits && !design_only {
-            return Err(ProfileError::GrindingTooExpensive {
-                profile: profile_name,
-                term,
-                bits,
-                cap: reduction_draw.max_grinding_bits,
-            });
-        }
-        Ok(bits)
+        grind_to(raw_bits, term, false).map(Difficulty::ceil_bits)
     };
 
     // ── Step 2: the projection/fingerprint prime ─────────────────────
@@ -679,17 +706,17 @@ fn derive_params(
                 let min = 1u128 << (width - span);
                 (min, reduction_draw_bits(facts.step50_magnitude_log2, min, max))
             };
-            let grinding_bits = grind(raw, "step5_0:reduction-draw")?;
+            let grinding = grind_to(raw, "step5_0:reduction-draw", reduction_draw.fractional)?;
             terms.push(SoundnessTerm {
                 name: "step5_0:reduction-draw",
-                bits: raw + f64::from(grinding_bits),
-                grinding_bits,
+                bits: raw + grinding.bits(),
+                grinding_bits: grinding.ceil_bits(),
                 floor: false,
             });
             Some(ReductionPrimeParams {
                 min,
                 max,
-                grinding_bits,
+                grinding,
             })
         }
     };
@@ -817,7 +844,7 @@ mod tests {
         let reduction = params.reduction.unwrap();
         assert_eq!(reduction.min, 1u128 << 112);
         assert_eq!(reduction.max, (1u128 << 113) - 1);
-        assert_eq!(reduction.grinding_bits, 10);
+        assert_eq!(reduction.grinding, Difficulty::from_bits(10));
         assert_eq!(params.forest_round_grinding_bits, 0);
         assert_eq!(params.ring_switch_grinding_bits, 0);
         assert_eq!(params.ligerito_target_bits, 114);
@@ -951,8 +978,105 @@ mod tests {
         }
         let params = Limber128::instantiate(&multiswap_facts()).unwrap();
         assert_eq!(params.initial_grinding_bits, 14);
-        assert_eq!(params.reduction.unwrap().grinding_bits, 24);
+        assert_eq!(params.reduction.unwrap().grinding, Difficulty::from_bits(24));
         assert!(params.accounting.controllable_bits() >= 128.0);
+    }
+
+    /// The u32 multiplication facts at `2^(n - 7)` rows of the relation.
+    fn mul_facts(t: u32, n: u32) -> IopInstanceFacts {
+        IopInstanceFacts {
+            defect_log2_bound: 80,
+            lift_arity_log2: t,
+            opening_t: t,
+
+            direct_opening: true,
+            tau_arity: n - 7,
+            piop_degree: 3,
+            step50_magnitude_log2: 257 + n,
+        }
+    }
+
+    /// A fractional reduction draw asks for the bits the whole-bit rule
+    /// rounds up, on the same interval, and moves nothing else.
+    #[test]
+    fn fractional_reduction_grinding_asks_for_the_bits_lacking() {
+        struct WholeBits;
+        impl IopSecurityProfile for WholeBits {
+            const NAME: &'static str = "whole-bits-test";
+            const LAMBDA: u32 = 128;
+            const PRIME_POLICY: PrimePolicy = PrimePolicy::TwoFullWidthFingerprint;
+            const LIGERITO_TARGET_BITS: usize = 128;
+            const FOREST_ROUND_GRINDING_BITS: u32 = derive_forest_grinding(128);
+            const RING_SWITCH_GRINDING_BITS: u32 = derive_ring_switch_grinding(128);
+            const REDUCTION_SPAN_BITS: u32 = 8;
+            const MAX_GRINDING_BITS: u32 = 28;
+        }
+        struct Fractional;
+        impl IopSecurityProfile for Fractional {
+            const NAME: &'static str = "fractional-test";
+            const LAMBDA: u32 = 128;
+            const PRIME_POLICY: PrimePolicy = PrimePolicy::TwoFullWidthFingerprint;
+            const LIGERITO_TARGET_BITS: usize = 128;
+            const FOREST_ROUND_GRINDING_BITS: u32 = derive_forest_grinding(128);
+            const RING_SWITCH_GRINDING_BITS: u32 = derive_ring_switch_grinding(128);
+            const REDUCTION_SPAN_BITS: u32 = 8;
+            const FRACTIONAL_REDUCTION_GRINDING: bool = true;
+            const MAX_GRINDING_BITS: u32 = 28;
+        }
+        for (t, n) in [(13, 22), (14, 24), (15, 26), (16, 28), (17, 30)] {
+            let facts = mul_facts(t, n);
+            let whole = WholeBits::instantiate(&facts).unwrap();
+            let fractional = Fractional::instantiate(&facts).unwrap();
+            let (w, f) = (whole.reduction.unwrap(), fractional.reduction.unwrap());
+            assert_eq!((w.min, w.max), (f.min, f.max), "t = {t}");
+            assert_eq!(w.grinding, Difficulty::from_bits(f.grinding.ceil_bits()));
+            assert!(f.grinding < w.grinding, "t = {t}");
+            // Enough for the target, and no more than one step above it.
+            let raw = reduction_draw_bits(facts.step50_magnitude_log2, f.min, f.max);
+            let reached = raw + f.grinding.bits();
+            assert!((128.0..128.0 + 1.0 / 64.0).contains(&reached), "t = {t}: {reached}");
+            assert!(fractional.accounting.controllable_bits() >= 128.0);
+            assert_eq!(
+                (
+                    whole.projection_min,
+                    whole.projection_max,
+                    whole.initial_grinding_bits,
+                    whole.piop_round_grinding_bits,
+                    whole.terminal_grinding_bits,
+                    whole.forest_round_grinding_bits,
+                    whole.ring_switch_grinding_bits,
+                ),
+                (
+                    fractional.projection_min,
+                    fractional.projection_max,
+                    fractional.initial_grinding_bits,
+                    fractional.piop_round_grinding_bits,
+                    fractional.terminal_grinding_bits,
+                    fractional.forest_round_grinding_bits,
+                    fractional.ring_switch_grinding_bits,
+                ),
+            );
+        }
+        // 2^23 multiplications (t = 17): 26.25 bits where whole bits ask 27.
+        let params = Lambda128TwoPrime::instantiate(&mul_facts(17, 30)).unwrap();
+        assert_eq!(params.reduction.unwrap().grinding.bits(), 26.25);
+        // A whole-bit profile above the cap is still refused when fractional.
+        struct Capped;
+        impl IopSecurityProfile for Capped {
+            const NAME: &'static str = "capped-test";
+            const LAMBDA: u32 = 128;
+            const PRIME_POLICY: PrimePolicy = PrimePolicy::TwoFullWidthFingerprint;
+            const LIGERITO_TARGET_BITS: usize = 128;
+            const FOREST_ROUND_GRINDING_BITS: u32 = derive_forest_grinding(128);
+            const RING_SWITCH_GRINDING_BITS: u32 = derive_ring_switch_grinding(128);
+            const REDUCTION_SPAN_BITS: u32 = 8;
+            const FRACTIONAL_REDUCTION_GRINDING: bool = true;
+            const MAX_GRINDING_BITS: u32 = 26;
+        }
+        assert!(matches!(
+            Capped::instantiate(&mul_facts(17, 30)),
+            Err(ProfileError::GrindingTooExpensive { bits: 27, cap: 26, .. })
+        ));
     }
 
     #[test]
