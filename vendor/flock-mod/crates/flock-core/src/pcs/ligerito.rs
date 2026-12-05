@@ -31,7 +31,7 @@
 
 use crate::challenger::Challenger;
 use crate::field::Gf128;
-use crate::lincheck::build_eq_table;
+use crate::lincheck::{build_eq_table, build_eq_table_into};
 use crate::merkle::{self, Hash, HashKind};
 use crate::ntt::additive_ntt_f128::AdditiveNttF128;
 use serde::{Deserialize, Serialize};
@@ -1855,21 +1855,6 @@ pub(crate) fn induce_sumcheck_enforced_sum(
     sum
 }
 
-/// **Succinct** evaluator for the induced basis poly's MLE at residual points.
-/// Replaces `induce_sumcheck_poly` + `partial_eval_lsb` in the verifier:
-/// instead of materializing the dense `2^log_msg_cols` basis_poly, evaluates
-/// its MLE directly using the closed-form identity:
-///   `MLE(basis_poly)(p) = Σ_i α^i · Π_k (1 + p[k] · (1 + Ŵ_k(q_i)))`
-/// where each `q_i` is the field embedding of `queries[i]`.
-///
-/// `ris_for_basis` is the fixed prefix of the residual point (the ris range
-/// that would have been passed to `partial_eval_lsb(basis_poly, ris_for_basis)`).
-/// Length must be `log_msg_cols - yr_log_n`. The function returns evaluations
-/// at `2^yr_log_n` points: `ris_for_basis ++ y_bits` for `y ∈ [0, 2^yr_log_n)`.
-///
-/// Cost: O(num_queries × yr_log_n × 2^yr_log_n + num_queries × log_msg_cols),
-/// vs the dense path's O(num_queries × log_msg_cols × 2^log_msg_cols). At m=30
-/// L0 with 221 queries, log_msg_cols=17, yr_log_n=4: ~18k ops vs ~500M ops.
 /// `⌈log₂ n⌉`. Number of bits needed to index `n` items. Used to size the
 /// per-level `alpha` slice for the eq-tensor basis-induction combination.
 #[inline]
@@ -1881,6 +1866,22 @@ pub(crate) fn ceil_log2(n: usize) -> usize {
     }
 }
 
+/// **Succinct** evaluator for the induced basis poly's MLE at residual points.
+/// Replaces `induce_sumcheck_poly` + `partial_eval_lsb` in the verifier:
+/// instead of materializing the dense `2^log_msg_cols` basis_poly, evaluates
+/// its MLE directly using the closed-form identity:
+///   `MLE(basis_poly)(p) = Σ_i eq(α, bin(i)) · Π_k (1 + p[k] · (1 + Ŵ_k(q_i)))`
+/// where each `q_i` is the field embedding of `queries[i]` and `bin(i)` the
+/// bits of `i`, least significant first.
+///
+/// `ris_for_basis` is the fixed prefix of the residual point (the ris range
+/// that would have been passed to `partial_eval_lsb(basis_poly, ris_for_basis)`).
+/// Length must be `log_msg_cols - yr_log_n`. The function returns evaluations
+/// at `2^yr_log_n` points: `ris_for_basis ++ y_bits` for `y ∈ [0, 2^yr_log_n)`.
+///
+/// Cost: O(num_queries × 2^yr_log_n + num_queries × log_msg_cols),
+/// vs the dense path's O(num_queries × log_msg_cols × 2^log_msg_cols). At m=30
+/// L0 with 221 queries, log_msg_cols=17, yr_log_n=4: ~20k ops vs ~500M ops.
 pub(crate) fn induce_sumcheck_evaluate_at_residual(
     log_msg_cols: usize,
     sks_vks: &[Gf128],
@@ -1908,16 +1909,26 @@ pub(crate) fn induce_sumcheck_evaluate_at_residual(
         table.into_iter().take(n_queries).collect()
     };
 
-    let inv_sks_vks: Vec<Gf128> = sks_vks
-        .iter()
-        .map(|&v| {
-            if v.is_zero() {
-                Gf128::ZERO
-            } else {
-                v.inverse_or_zero()
-            }
-        })
-        .collect();
+    // `1/s_k(v_k)` for every k from one inversion: the running products of
+    // the non-zero values, then back down from the inverse of them all. A
+    // zero keeps zero, as `inverse_or_zero` gives it.
+    let mut inv_sks_vks: Vec<Gf128> = Vec::with_capacity(sks_vks.len());
+    let mut running = Gf128::ONE;
+    for &v in sks_vks {
+        inv_sks_vks.push(running);
+        if !v.is_zero() {
+            running *= v;
+        }
+    }
+    let mut running_inv = running.inverse_or_zero();
+    for (slot, &v) in inv_sks_vks.iter_mut().zip(sks_vks.iter()).rev() {
+        if v.is_zero() {
+            *slot = Gf128::ZERO;
+        } else {
+            *slot *= running_inv;
+            running_inv *= v;
+        }
+    }
 
     let prefix_len = ris_for_basis.len();
 
@@ -1967,28 +1978,51 @@ pub(crate) fn induce_sumcheck_evaluate_at_residual(
         queries.iter().map(compute_query).collect()
     };
 
-    // For each residual position y, accumulate the suffix product per query.
-    let compute_y = |y: usize| -> Gf128 {
-        let mut sum = Gf128::ZERO;
-        for i in 0..n_queries {
-            let pq = &per_query[i];
-            let mut suffix_prod = Gf128::ONE;
-            for j in 0..yr_log_n {
-                let p_j = if (y >> j) & 1 == 1 {
-                    Gf128::ONE
-                } else {
-                    Gf128::ZERO
-                };
-                suffix_prod *= Gf128::ONE + p_j * (Gf128::ONE + pq.suffix_w[j]);
+    // One query's residual values. At position `y` the factor of suffix
+    // coordinate `j` is `1` where bit `j` of `y` is clear and `Ŵ_j(q)` where
+    // it is set (`1 + p·(1 + w)` in characteristic 2), so the `2^yr_log_n`
+    // values are the query's weight times the subset products of its suffix
+    // values: built by doubling, one multiply per value, and added to `out`.
+    let add_query = |out: &mut [Gf128], buf: &mut [Gf128], i: usize| {
+        let pq = &per_query[i];
+        buf[0] = alpha_pows[i] * pq.prefix_prod;
+        for (j, &w) in pq.suffix_w.iter().enumerate() {
+            let (done, next) = buf[..2 << j].split_at_mut(1 << j);
+            for (n, &d) in next.iter_mut().zip(done.iter()) {
+                *n = d * w;
             }
-            sum += alpha_pows[i] * pq.prefix_prod * suffix_prod;
         }
-        sum
+        for (o, &b) in out.iter_mut().zip(buf.iter()) {
+            *o += b;
+        }
     };
-    if yr_len > PAR_FLOOR {
-        (0..yr_len).into_par_iter().map(compute_y).collect()
+    if n_queries > PAR_FLOOR {
+        (0..n_queries)
+            .into_par_iter()
+            .fold(
+                || (vec![Gf128::ZERO; yr_len], vec![Gf128::ZERO; yr_len]),
+                |(mut out, mut buf), i| {
+                    add_query(&mut out, &mut buf, i);
+                    (out, buf)
+                },
+            )
+            .map(|(out, _)| out)
+            .reduce(
+                || vec![Gf128::ZERO; yr_len],
+                |mut a, b| {
+                    for (x, y) in a.iter_mut().zip(b) {
+                        *x += y;
+                    }
+                    a
+                },
+            )
     } else {
-        (0..yr_len).map(compute_y).collect()
+        let mut out = vec![Gf128::ZERO; yr_len];
+        let mut buf = vec![Gf128::ZERO; yr_len];
+        for i in 0..n_queries {
+            add_query(&mut out, &mut buf, i);
+        }
+        out
     }
 }
 
@@ -2210,8 +2244,11 @@ pub fn induce_sumcheck_poly_via_ntt(
 /// blow-up and depth:
 ///   `n_queries  >  C · 2^log_inv_rate · log_block`   (C≈4: the NTT is ~2×
 /// costlier per op — memory-bound, multi-pass — plus margin so we only switch
-/// when clearly ahead). In the recursive PCS this fires only at the top level
-/// (large message domain, many queries); deeper levels stay dense.
+/// when clearly ahead). In the recursive PCS that rule fires only at the top
+/// level (large message domain, many queries). The rule applied is the
+/// multiplication count [`induce_ntt_is_cheaper`], which takes every shape
+/// that rule takes and also the large recursive levels, which dispatch through
+/// here too.
 ///
 /// Both paths are byte-identical (see `induce_sumcheck_poly_via_ntt_matches_dense`),
 /// so a mis-dispatch only costs time. Tuned/validated at blake m=30.
@@ -2224,10 +2261,7 @@ pub(crate) fn induce_sumcheck_poly_auto(
     queries: &[usize],
     alpha: &[Gf128],
 ) -> (Vec<Gf128>, Gf128) {
-    let log_block = log_msg_cols + log_inv_rate;
-    let use_ntt =
-        log_msg_cols >= 12 && queries.len() > 4 * (1usize << log_inv_rate) * log_block.max(1);
-    if use_ntt {
+    if induce_ntt_is_cheaper(log_msg_cols, log_inv_rate, queries.len()) {
         induce_sumcheck_poly_via_ntt(
             log_msg_cols,
             log_inv_rate,
@@ -2246,6 +2280,34 @@ pub(crate) fn induce_sumcheck_poly_auto(
             alpha,
         )
     }
+}
+
+/// Whether the sparse-NTT induce is clearly cheaper than the dense one, by
+/// multiplication count.
+///
+/// The dense path spends one multiplication per basis entry per query,
+/// `Q · 2^log_msg_cols`. The sparse NTT ([`transpose_forward_ntt_sparse`])
+/// spends `k · 2^(k−1)` per active `2^k` window (at most `Q` of them; `k = 8`
+/// once `log_block ≥ 12`) and then `2^(log_block−1)` per remaining layer. The
+/// NTT is taken when the dense count is more than twice its count (margin
+/// for the NTT's per-layer passes and window bookkeeping), and never below
+/// `log_msg_cols = 12`, the floor of the earlier rule
+/// `Q > 4 · 2^rate · log_block`.
+///
+/// Whenever that earlier rule takes the NTT this one does too, so the first
+/// level stays on it. It adds the large recursive levels, e.g. `log_msg_cols
+/// = 14`, rate 1/4, 90 queries (1.47M dense against 0.35M NTT
+/// multiplications), which the earlier rule rejected (90 ≤ 256).
+fn induce_ntt_is_cheaper(log_msg_cols: usize, log_inv_rate: usize, n_queries: usize) -> bool {
+    if log_msg_cols < 12 {
+        return false;
+    }
+    let log_block = log_msg_cols + log_inv_rate;
+    let k = 8usize;
+    let windows = n_queries.min(1usize << (log_block - k));
+    let ntt = windows * (k << k) / 2 + (log_block - k) * (1usize << log_block) / 2;
+    let dense = n_queries << log_msg_cols;
+    dense > 2 * ntt
 }
 
 /// Sparse-prefix variant of [`transpose_forward_ntt`]: exploits that the input
@@ -2298,9 +2360,14 @@ fn transpose_forward_ntt_sparse(
                 let bsh = 1usize << s; // pairing distance
                 let block_size = bsh << 1;
                 let nblocks = (1usize << k) / block_size;
+                // global block index = ((w<<k) + jb*block_size) >> (s+1). The
+                // window's blocks are consecutive, so their twiddles are walked
+                // (one XOR each) instead of each being a span sum over up to
+                // `layer` basis elements, which cost more than the window's
+                // butterflies at the deepest steps.
+                let mut twiddles = ntt.layer_twiddles(layer, w << (k - s - 1), true);
                 for jb in 0..nblocks {
-                    // global block index = ((w<<k) + jb*block_size) >> (s+1).
-                    let t = ntt.twiddle(layer, (w << (k - s - 1)) + jb);
+                    let t = twiddles.take();
                     let base = jb * block_size;
                     for r in 0..bsh {
                         let a = buf[base + r];
@@ -2343,24 +2410,43 @@ fn transpose_forward_ntt_sparse(
                     }
                 });
         } else {
-            for block in 0..num_blocks {
+            // Fewer blocks than threads: one parallel pass over the layer's
+            // butterflies, cut into chunks of `TRANSPOSE_FEW_BLOCKS_CHUNK`,
+            // instead of one parallel call per block. Same butterflies with
+            // the same twiddles, so the same output.
+            let mut tasks: Vec<(Gf128, &mut [Gf128], &mut [Gf128])> =
+                Vec::with_capacity(num_blocks * bsh.div_ceil(TRANSPOSE_FEW_BLOCKS_CHUNK));
+            for (block, chunk) in data.chunks_mut(block_size).enumerate() {
                 let t = ntt.twiddle(layer, block);
-                let chunk = &mut data[block * block_size..(block + 1) * block_size];
                 let (top, bot) = chunk.split_at_mut(bsh);
-                top.par_iter_mut()
-                    .zip(bot.par_iter_mut())
-                    .for_each(|(a_ref, b_ref)| {
-                        let a = *a_ref;
-                        let b = *b_ref;
-                        let sab = a + b;
-                        *a_ref = sab;
-                        *b_ref = t * sab + b;
-                    });
+                for (a, b) in top
+                    .chunks_mut(TRANSPOSE_FEW_BLOCKS_CHUNK)
+                    .zip(bot.chunks_mut(TRANSPOSE_FEW_BLOCKS_CHUNK))
+                {
+                    tasks.push((t, a, b));
+                }
             }
+            tasks.into_par_iter().for_each(|(t, top, bot)| {
+                for (a_ref, b_ref) in top.iter_mut().zip(bot.iter_mut()) {
+                    let a = *a_ref;
+                    let b = *b_ref;
+                    let sab = a + b;
+                    *a_ref = sab;
+                    *b_ref = t * sab + b;
+                }
+            });
         }
     }
     data
 }
+
+/// Butterflies per task in a layer of the sparse transposed NTT that has
+/// fewer blocks than threads (16 KB of each half). On Apple M5 Pro (6
+/// performance + 12 slower cores), 6 threads, the passes in chunks of this
+/// size take the sparse NTT of the second level at n = 28 (2^16 entries) from
+/// 0.20 to 0.16 ms against one parallel call per block; a wrong value costs
+/// speed only.
+const TRANSPOSE_FEW_BLOCKS_CHUNK: usize = 1 << 10;
 
 // ===================================================================
 // ligero_commit
@@ -3155,6 +3241,12 @@ impl<'a> SumcheckProver<'a> {
     /// Combine the introduced basis into `combined_basis` with separation α.
     /// `combined_basis[j] += α · b_new[j]` (pointwise), `T_r += α · h_new`.
     pub fn glue(&mut self, alpha: Gf128) {
+        drop(self.glue_reclaim(alpha));
+    }
+
+    /// [`Self::glue`], handing the introduced basis buffer back to the caller
+    /// (e.g. to rebuild the next OOD `eq(z, ·)` table in the same allocation).
+    pub fn glue_reclaim(&mut self, alpha: Gf128) -> Vec<Gf128> {
         use rayon::prelude::*;
         let (b_new, h_new) = self
             .pending_glue
@@ -3174,6 +3266,7 @@ impl<'a> SumcheckProver<'a> {
                 .for_each(|(acc, &v)| *acc += alpha * v);
         }
         self.t_r += alpha * h_new;
+        b_new
     }
 
     pub fn f(&self) -> &[Gf128] {
@@ -3712,6 +3805,10 @@ where
     }
     challenger.observe_bytes(&wtns_1.root());
 
+    // One `eq(z, ·)` buffer serves every OOD sample of every level (the
+    // levels shrink): `build_eq_table_into` rebuilds the table in place.
+    let mut eq_z_buf: Vec<Gf128> = Vec::new();
+
     // OOD binding for the L1 commit: each sample evaluates f1's multilinear
     // extension at a random transcript point z ∈ F^{n1}, sends the claimed
     // value, and folds the claim `Σ_x f1(x)·eq(z,x) = y` into the running
@@ -3724,14 +3821,15 @@ where
             // Build eq(z, ·) once and fuse the MLE eval `y = f̂1(z)` into the
             // introduce round message (single pass over f1 + eq_z), instead of
             // a separate `mle_eval_inline` fold.
-            let eq_z = build_eq_table(&z);
+            build_eq_table_into(&z, &mut eq_z_buf);
+            let eq_z = std::mem::take(&mut eq_z_buf);
             let (intro, y) = sc_prover.introduce_new_with_eval(eq_z);
             challenger.observe_f128(y);
             ood_values.push(y);
             challenger.observe_f128(intro.u_0);
             challenger.observe_f128(intro.u_2);
             let beta = challenger.sample_f128();
-            sc_prover.glue(beta);
+            eq_z_buf = sc_prover.glue_reclaim(beta);
         }
         if trace {
             t_ood += _t.elapsed();
@@ -3765,8 +3863,8 @@ where
     }
 
     // Induce basis_0 from wtns_0 opens. L0 dominates the induce phase, where the
-    // sparse-prefix Fᵀ-NTT path wins; the dispatcher auto-selects it (deeper
-    // levels stay dense).
+    // sparse-prefix Fᵀ-NTT path wins; the dispatcher auto-selects it (of the
+    // deeper levels, only the large ones take it too).
     let sks_vks_n1 = eval_sk_at_vks(n1);
     let _t = std::time::Instant::now();
     let (basis_0_induced, enforced_sum_0) = induce_sumcheck_poly_auto(
@@ -3920,14 +4018,15 @@ where
             let _t = std::time::Instant::now();
             for _ in 0..ood_count(i + 2) {
                 let z = challenger.sample_f128_vec(n_next);
-                let eq_z = build_eq_table(&z);
+                build_eq_table_into(&z, &mut eq_z_buf);
+                let eq_z = std::mem::take(&mut eq_z_buf);
                 let (intro, y) = sc_prover.introduce_new_with_eval(eq_z);
                 challenger.observe_f128(y);
                 ood_values.push(y);
                 challenger.observe_f128(intro.u_0);
                 challenger.observe_f128(intro.u_2);
                 let beta = challenger.sample_f128();
-                sc_prover.glue(beta);
+                eq_z_buf = sc_prover.glue_reclaim(beta);
             }
             if trace {
                 t_ood += _t.elapsed();
@@ -3953,8 +4052,15 @@ where
 
         let sks_vks_i = eval_sk_at_vks(n_next);
         let _t = std::time::Instant::now();
-        let (basis_i_induced, enforced_sum_i) = induce_sumcheck_poly(
+        // The opened level's codeword has `2^(n_next + log_inv_rates[i + 1])`
+        // positions: its message is the current `2^n_next` basis domain. Large
+        // levels take the sparse-NTT induce when it is clearly cheaper (see
+        // `induce_ntt_is_cheaper`); both paths are byte-identical.
+        let log_inv_rate_prev = config.log_inv_rates[i + 1];
+        debug_assert_eq!(wtns_prev.block_len, 1usize << (n_next + log_inv_rate_prev));
+        let (basis_i_induced, enforced_sum_i) = induce_sumcheck_poly_auto(
             n_next,
+            log_inv_rate_prev,
             &sks_vks_i,
             &opened_rows_i,
             &level_rs,
@@ -6269,7 +6375,7 @@ fn verify_level_opens(
     if queries.len() != opened_rows.len() {
         return false;
     }
-    let mut leaf_hashes: Vec<Hash> = Vec::with_capacity(opened_rows.len());
+    let mut leaves: Vec<&[u8]> = Vec::with_capacity(opened_rows.len());
     for row in opened_rows {
         if row.len() != expected_num_interleaved {
             return false;
@@ -6280,8 +6386,9 @@ fn verify_level_opens(
                 row.len() * core::mem::size_of::<Gf128>(),
             )
         };
-        leaf_hashes.push(merkle::hash_leaf(bytes, kind));
+        leaves.push(bytes);
     }
+    let leaf_hashes = merkle::hash_leaves_apart(&leaves, kind);
     merkle::verify_merkle_multi_proof(root, block_len, queries, &leaf_hashes, multi_proof, kind)
 }
 
@@ -7600,6 +7707,12 @@ mod tests {
             (8, 3, 3, 71),
             (5, 5, 3, 43),
             (0, 2, 1, 3),
+            // A recursive level the gate sends to the NTT (rate 1/4, 90
+            // queries): log_block ≥ 12, so the k = 8 sparse-prefix branch at
+            // a rate below 1/2, with layers of fewer blocks than threads.
+            (14, 2, 3, 90),
+            // A level just under the gate (rate 1/8, 60 queries).
+            (13, 3, 3, 60),
         ];
         for (si, &(log_msg, log_inv_rate, log_int, n_queries)) in shapes.iter().enumerate() {
             let block_len = 1usize << (log_msg + log_inv_rate);
@@ -7639,6 +7752,41 @@ mod tests {
             assert_eq!(ntt.1, dense.1, "shape {si}: enforced_sum");
             assert_eq!(ntt.0, dense.0, "shape {si}: basis_poly");
         }
+    }
+
+    /// The multiplication-count gate takes the NTT whenever the earlier
+    /// `Q > 4·2^rate·log_block` rule did (so the first level never moves
+    /// back to the dense path). Under the rate-1/2 ladder with 183, 90, 60
+    /// queries it takes the first level and the second level from
+    /// `log_msg_cols = 12` (rate 1/4) up, and leaves the third level dense.
+    #[test]
+    fn induce_cost_gate_extends_the_old_rule() {
+        for log_msg in 0..=26usize {
+            for log_inv_rate in 0..=6usize {
+                let log_block = log_msg + log_inv_rate;
+                for n_queries in [1usize, 30, 60, 90, 150, 183, 196, 300, 1000, 5000] {
+                    let old = log_msg >= 12
+                        && n_queries > 4 * (1usize << log_inv_rate) * log_block.max(1);
+                    if old {
+                        assert!(
+                            induce_ntt_is_cheaper(log_msg, log_inv_rate, n_queries),
+                            "log_msg={log_msg} rate={log_inv_rate} Q={n_queries}"
+                        );
+                    }
+                }
+            }
+        }
+        // First level (rate 1/2, 183 queries): log_msg 17 / 19.
+        assert!(induce_ntt_is_cheaper(17, 1, 183));
+        assert!(induce_ntt_is_cheaper(19, 1, 183));
+        // Second level (rate 1/4, 90 queries): log_msg 12, 14, 16.
+        assert!(induce_ntt_is_cheaper(12, 2, 90));
+        assert!(induce_ntt_is_cheaper(14, 2, 90));
+        assert!(induce_ntt_is_cheaper(16, 2, 90));
+        // Third level (rate 1/8, 60 queries) and deeper stay dense.
+        assert!(!induce_ntt_is_cheaper(11, 3, 60));
+        assert!(!induce_ntt_is_cheaper(13, 3, 60));
+        assert!(!induce_ntt_is_cheaper(10, 4, 45));
     }
 
     /// The sparse-prefix transpose must equal the baseline dense transpose on
@@ -8442,6 +8590,45 @@ mod tests {
             .enumerate()
         {
             assert_eq!(s, d, "residual mismatch at y={i}");
+        }
+    }
+
+    /// The same comparison for every split of the point into a folded prefix
+    /// and a residual suffix (the two ends included), with one query and with
+    /// more queries than the serial path takes.
+    #[test]
+    fn induce_sumcheck_evaluate_at_residual_matches_dense_at_every_split() {
+        use crate::challenger::Challenger;
+        let log_msg_cols = 6;
+        let mut rng = crate::challenger::RandomChallenger::new(0x5EED_2026);
+        let sks_vks = eval_sk_at_vks(log_msg_cols);
+        for num_queries in [1usize, 5, 1100] {
+            let queries: Vec<usize> = (0..num_queries).map(|i| (i * 7 + 3) % (1 << 8)).collect();
+            let opened_rows: Vec<Vec<Gf128>> =
+                (0..num_queries).map(|_| vec![rng.sample_f128()]).collect();
+            let alpha: Vec<Gf128> = (0..ceil_log2(num_queries))
+                .map(|_| rng.sample_f128())
+                .collect();
+            let (basis_dense, _) =
+                induce_sumcheck_poly(log_msg_cols, &sks_vks, &opened_rows, &[], &queries, &alpha);
+            for yr_log_n in 0..=log_msg_cols {
+                let ris_for_basis: Vec<Gf128> = (0..log_msg_cols - yr_log_n)
+                    .map(|_| rng.sample_f128())
+                    .collect();
+                let dense_residual = partial_eval_lsb(&basis_dense, &ris_for_basis);
+                let succinct_residual = induce_sumcheck_evaluate_at_residual(
+                    log_msg_cols,
+                    &sks_vks,
+                    &queries,
+                    &alpha,
+                    &ris_for_basis,
+                    yr_log_n,
+                );
+                assert_eq!(
+                    succinct_residual, dense_residual,
+                    "queries {num_queries}, yr_log_n {yr_log_n}"
+                );
+            }
         }
     }
 

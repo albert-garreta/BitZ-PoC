@@ -10,7 +10,9 @@
 //! warm up and then `R` times (medians of the wall time and of every traced
 //! phase, the paper's buckets summed from them), verifies every timed proof
 //! (median), and prints one `RESULT` line (with the source revision, as the
-//! header does). The claimed value is computed once, outside the timers (as
+//! header does), preceded by a `DIGEST` line: the BLAKE3 digest of the
+//! encoded proof and the commitment root, so that two builds can be checked
+//! for byte-identical output. The claimed value is computed once, outside the timers (as
 //! the CLI does). One size per process so the peak resident set is the
 //! shape's; the thread count is rayon's (`RAYON_NUM_THREADS`).
 //!
@@ -166,6 +168,9 @@ fn main() {
     let mut verify_times = Vec::with_capacity(reps);
     let mut phase_times: Vec<(String, Vec<Duration>)> = Vec::new();
     let mut sizes = (0usize, 0usize, 0usize, 0usize);
+    // The BLAKE3 digest of the encoded proof, for byte-identity checks across
+    // builds; the prover is deterministic, so every repetition must agree.
+    let mut proof_digest: Option<blake3::Hash> = None;
     for rep in 0..=reps {
         record_phases(true);
         let started = Instant::now();
@@ -186,7 +191,14 @@ fn main() {
         let started = Instant::now();
         verify_standalone(&opener, &hint.commitment, claimed, &proof).expect("verify");
         verify_times.push(started.elapsed());
-        let total = proof.to_bytes().len();
+        let encoded = proof.to_bytes();
+        let digest = blake3::hash(&encoded);
+        assert!(
+            proof_digest.is_none_or(|previous| previous == digest),
+            "the proof bytes changed between repetitions"
+        );
+        proof_digest = Some(digest);
+        let total = encoded.len();
         let ood = proof.ood.map_or(0, |round| 16 + round.nonce.map_or(0, |_| 8));
         sizes = (
             proof.transcript.narg_string.len(),
@@ -217,6 +229,11 @@ fn main() {
     println!(
         "verify: median {:.2} ms; proof: narg {} B + hints {} B + ood {} B = {} B (encoded {} B)",
         ms(verify), sizes.0, sizes.1, sizes.2, sizes.0 + sizes.1 + sizes.2, sizes.3
+    );
+    println!(
+        "DIGEST proof={} root={}",
+        proof_digest.expect("reps").to_hex(),
+        blake3::Hash::from(hint.commitment.root).to_hex()
     );
     let rss = peak_rss_bytes();
     println!("peak rss: {:.2} GB", rss as f64 / 1e9);

@@ -609,27 +609,68 @@ pub(crate) fn xi_combined_rows_packed(
     // Group-OUTER accumulation per output chunk: each group's positions
     // stream sequentially, its 32 KB table stays L1-hot, and the chunk's
     // output slots are L1-resident RMW — no cross-group pointer chases in
-    // the inner loop and no 256-deep serial add chain per output.
+    // the inner loop and no 256-deep serial add chain per output. Two
+    // groups share each pass over the chunk: half the output RMW, with
+    // 64 KB of tables hot.
+    let chunk_rows = combine_chunk_rows();
     let mut m = vec![Gf::zero(); len];
-    cfg_chunks_mut!(m, 1 << 10)
+    cfg_chunks_mut!(m, chunk_rows)
         .enumerate()
         .for_each(|(ci, chunk)| {
-            let base = ci << 10;
-            for (g, tg) in tables.iter().enumerate() {
-                let src = &packed_cols[g][base..base + chunk.len()];
-                for (slot, &x) in chunk.iter_mut().zip(src.iter()) {
+            let (base, n) = (ci * chunk_rows, chunk.len());
+            let source = |g: usize| &packed_cols[g][base..base + n];
+            let table = |g: usize| -> &[Gf; 8 << 8] {
+                tables[g].as_slice().try_into().expect("eight byte tables")
+            };
+            let mut g = 0;
+            while g + 1 < groups {
+                let (t0, t1) = (table(g), table(g + 1));
+                for ((slot, &x0), &x1) in chunk.iter_mut().zip(source(g)).zip(source(g + 1)) {
+                    if x0 | x1 == 0 {
+                        continue;
+                    }
+                    *slot += byte_table_sum(t0, x0) + byte_table_sum(t1, x1);
+                }
+                g += 2;
+            }
+            if g < groups {
+                let tg = table(g);
+                for (slot, &x) in chunk.iter_mut().zip(source(g)) {
                     if x == 0 {
                         continue;
                     }
-                    // Entry 0 of every byte table is zero, so each word takes
-                    // its eight lookups without a branch, summed in pairs to
-                    // keep the additions off one dependency chain.
-                    let b = |pos: usize| tg[(pos << 8) | ((x >> (8 * pos)) & 0xFF) as usize];
-                    *slot += ((b(0) + b(1)) + (b(2) + b(3))) + ((b(4) + b(5)) + (b(6) + b(7)));
+                    *slot += byte_table_sum(tg, x);
                 }
             }
         });
     m
+}
+
+/// `Σ_pos tg[256·pos + byte_pos(x)]` over the eight bytes of `x`. Entry 0
+/// of every byte table is zero, so a word takes its eight lookups without
+/// a branch, summed in pairs to keep the additions off one dependency
+/// chain. The fixed table length makes every index provably in bounds, so
+/// the lookups carry no bounds checks.
+#[inline(always)]
+#[allow(clippy::arithmetic_side_effects)]
+pub(crate) fn byte_table_sum(tg: &[Gf; 8 << 8], x: u64) -> Gf {
+    let b = |pos: usize| tg[(pos << 8) | ((x >> (8 * pos)) & 0xFF) as usize];
+    ((b(0) + b(1)) + (b(2) + b(3))) + ((b(4) + b(5)) + (b(6) + b(7)))
+}
+
+/// Output rows per task of [`xi_combined_rows_packed`]. Each task loads
+/// every group's tables into L1 once, so larger chunks load them less
+/// often and smaller ones spread the work over more threads. Measured on
+/// an Apple M5 Pro (6 performance + 12 slower cores): on one thread
+/// `2^11`-row chunks are 8 to 11 % faster than `2^10`-row ones from `2^11`
+/// to `2^16` rows; on more threads they are no faster at `2^16` rows and
+/// slower below. A wrong value costs speed only.
+fn combine_chunk_rows() -> usize {
+    #[cfg(feature = "parallel")]
+    if rayon::current_num_threads() > 1 {
+        return 1 << 10;
+    }
+    1 << 11
 }
 
 /// Classic 64×64 bit-matrix transpose (6 mask/shift rounds): output word
@@ -653,10 +694,133 @@ pub(crate) fn transpose_64x64(a: &mut [u64; 64]) {
     }
 }
 
+/// Two adjacent [`transpose_64x64`]s at once, one per NEON lane: lane 0
+/// transposes word `wi` of the 64 `lanes`, lane 1 word `wi + 1`; `out[t]`
+/// receives the first's output word `t` and `out[64 + t]` the second's.
+///
+/// Round `j` of the transpose exchanges bit `log₂ j` of the row index with
+/// bit `log₂ j` of the column index, so the six rounds act on different
+/// index bits and commute: rounds 1, 2 and 4 run first on each run of 8
+/// consecutive rows, then rounds 8, 16 and 32 on each set of rows 8 apart,
+/// each set held in 8 registers. A round keeps the bits of one row under
+/// its mask and takes the other row's, shifted by `j`, into the rest:
+/// rounds 4..32 are one shift-and-insert (`sli`/`sri` at lane width `2j`)
+/// per row of a pair, rounds 1 and 2 a shift and a bit select.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[allow(clippy::arithmetic_side_effects)]
+fn transpose_64x64_pair(lanes: &[&[u64]; 64], wi: usize, out: &mut [core::mem::MaybeUninit<u64>]) {
+    use core::arch::aarch64::*;
+    assert!(out.len() == 128 && lanes.iter().all(|lane| lane.len() >= wi + 2));
+
+    // Round j = 1 or 2 on rows (a, b): a keeps its bits under `mask` and
+    // takes b's shifted up into the rest; b the converse.
+    #[inline(always)]
+    fn select<const J: i32>(r: &mut [uint64x2_t; 8], a: usize, b: usize, mask: uint64x2_t) {
+        // SAFETY: NEON register operations only; this function is compiled
+        // only with NEON.
+        unsafe {
+            let (x, y) = (r[a], r[b]);
+            r[a] = vbslq_u64(mask, x, vshlq_n_u64::<J>(y));
+            r[b] = vbslq_u64(mask, vshrq_n_u64::<J>(x), y);
+        }
+    }
+    // Rounds j = 4, 8, 16, 32 on rows (a, b), lane width 2j.
+    #[inline(always)]
+    fn insert4(r: &mut [uint64x2_t; 8], a: usize, b: usize) {
+        // SAFETY: NEON register operations only; this function is compiled
+        // only with NEON.
+        unsafe {
+            let (x, y) = (vreinterpretq_u8_u64(r[a]), vreinterpretq_u8_u64(r[b]));
+            r[a] = vreinterpretq_u64_u8(vsliq_n_u8::<4>(x, y));
+            r[b] = vreinterpretq_u64_u8(vsriq_n_u8::<4>(y, x));
+        }
+    }
+    #[inline(always)]
+    fn insert8(r: &mut [uint64x2_t; 8], a: usize, b: usize) {
+        // SAFETY: NEON register operations only; this function is compiled
+        // only with NEON.
+        unsafe {
+            let (x, y) = (vreinterpretq_u16_u64(r[a]), vreinterpretq_u16_u64(r[b]));
+            r[a] = vreinterpretq_u64_u16(vsliq_n_u16::<8>(x, y));
+            r[b] = vreinterpretq_u64_u16(vsriq_n_u16::<8>(y, x));
+        }
+    }
+    #[inline(always)]
+    fn insert16(r: &mut [uint64x2_t; 8], a: usize, b: usize) {
+        // SAFETY: NEON register operations only; this function is compiled
+        // only with NEON.
+        unsafe {
+            let (x, y) = (vreinterpretq_u32_u64(r[a]), vreinterpretq_u32_u64(r[b]));
+            r[a] = vreinterpretq_u64_u32(vsliq_n_u32::<16>(x, y));
+            r[b] = vreinterpretq_u64_u32(vsriq_n_u32::<16>(y, x));
+        }
+    }
+    #[inline(always)]
+    fn insert32(r: &mut [uint64x2_t; 8], a: usize, b: usize) {
+        // SAFETY: NEON register operations only; this function is compiled
+        // only with NEON.
+        unsafe {
+            let (x, y) = (r[a], r[b]);
+            r[a] = vsliq_n_u64::<32>(x, y);
+            r[b] = vsriq_n_u64::<32>(y, x);
+        }
+    }
+    const STEP1: [(usize, usize); 4] = [(0, 1), (2, 3), (4, 5), (6, 7)];
+    const STEP2: [(usize, usize); 4] = [(0, 2), (1, 3), (4, 6), (5, 7)];
+    const STEP4: [(usize, usize); 4] = [(0, 4), (1, 5), (2, 6), (3, 7)];
+
+    // SAFETY: this function is compiled only with NEON; every load reads
+    // `lanes[k][wi..wi + 2]` and every store writes two words of `out`,
+    // whose lengths the assertion above checked.
+    unsafe {
+        let m1 = vdupq_n_u64(0x5555_5555_5555_5555);
+        let m2 = vdupq_n_u64(0x3333_3333_3333_3333);
+        let mut v = [vdupq_n_u64(0); 64];
+        for g in 0..8 {
+            let mut r: [uint64x2_t; 8] =
+                core::array::from_fn(|i| vld1q_u64(lanes[8 * g + i].as_ptr().add(wi)));
+            for (a, b) in STEP1 {
+                select::<1>(&mut r, a, b, m1);
+            }
+            for (a, b) in STEP2 {
+                select::<2>(&mut r, a, b, m2);
+            }
+            for (a, b) in STEP4 {
+                insert4(&mut r, a, b);
+            }
+            v[8 * g..8 * g + 8].copy_from_slice(&r);
+        }
+        for row in 0..8 {
+            let mut r: [uint64x2_t; 8] = core::array::from_fn(|i| v[row + 8 * i]);
+            for (a, b) in STEP1 {
+                insert8(&mut r, a, b);
+            }
+            for (a, b) in STEP2 {
+                insert16(&mut r, a, b);
+            }
+            for (a, b) in STEP4 {
+                insert32(&mut r, a, b);
+            }
+            for (i, x) in r.into_iter().enumerate() {
+                v[row + 8 * i] = x;
+            }
+        }
+        let dst = out.as_mut_ptr().cast::<u64>();
+        for t in (0..64).step_by(2) {
+            vst1q_u64(dst.add(t), vzip1q_u64(v[t], v[t + 1]));
+            vst1q_u64(dst.add(64 + t), vzip2q_u64(v[t], v[t + 1]));
+        }
+    }
+}
+
 /// Derive the column-lane packing from the row-major packed rows: block
 /// (g, wi) of `packed_cols` is the bit-transpose of rows `64g..64g+64` at
 /// word `wi`. One pass over the 8-byte-per-64-bits rows instead of a second
-/// sweep of the u128 data tensor.
+/// sweep of the u128 data tensor. Every output word is written exactly
+/// once, into memory that is not zero-filled first, and on aarch64 two
+/// adjacent words' blocks are transposed at once
+/// ([`transpose_64x64_pair`]); a last odd word, a row shorter than two
+/// words and every other target take [`transpose_64x64`].
 #[allow(clippy::arithmetic_side_effects)]
 pub(crate) fn pack_columns_from_rows(p: &IntegerMatrixLayout, rows: &[Vec<u64>]) -> Vec<Vec<u64>> {
     let row_len = p.rows();
@@ -664,25 +828,44 @@ pub(crate) fn pack_columns_from_rows(p: &IntegerMatrixLayout, rows: &[Vec<u64>])
     let num_groups = p.cols().div_ceil(64);
     cfg_into_iter!(0..num_groups)
         .map(|g| {
-            let mut out = vec![0u64; row_len];
-            for wi in 0..words {
-                let mut blk = [0u64; 64];
-                for k in 0..64usize {
-                    let c = (g << 6) | k;
-                    if c < p.cols() {
-                        blk[k] = rows[c][wi];
-                    }
+            // Lanes past the last column read a zero row.
+            let zeros = if (g + 1) << 6 > p.cols() {
+                vec![0u64; words]
+            } else {
+                Vec::new()
+            };
+            let lanes: [&[u64]; 64] = core::array::from_fn(|k| {
+                let c = (g << 6) | k;
+                if c < p.cols() {
+                    &rows[c][..words]
+                } else {
+                    &zeros[..]
                 }
-                transpose_64x64(&mut blk);
-                // blk[t] now holds, per lane k, bit (64·wi + t) of row 64g+k
-                // — wait: transpose maps bit t of blk[k] to bit k of blk[t].
-                let base = wi << 6;
-                for (t, &v) in blk.iter().enumerate() {
-                    if base + t < row_len {
-                        out[base + t] = v;
-                    }
-                }
+            });
+            let mut out: Vec<u64> = Vec::with_capacity(row_len);
+            let dst = &mut out.spare_capacity_mut()[..row_len];
+            let mut wi = 0usize;
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            while (wi + 2) << 6 <= row_len {
+                transpose_64x64_pair(&lanes, wi, &mut dst[wi << 6..(wi + 2) << 6]);
+                wi += 2;
             }
+            while wi < words {
+                // Bit `t` of `blk[k]` becomes bit `k` of `blk[t]`: word
+                // `64·wi + t` of the group, one bit per lane.
+                let mut blk: [u64; 64] = core::array::from_fn(|k| lanes[k][wi]);
+                transpose_64x64(&mut blk);
+                let base = wi << 6;
+                for (slot, &v) in dst[base..row_len.min(base + 64)].iter_mut().zip(&blk) {
+                    slot.write(v);
+                }
+                wi += 1;
+            }
+            debug_assert!(wi << 6 >= row_len);
+            // SAFETY: the word blocks `0..words` cover every slot below
+            // `row_len` (the last one clipped to it), and the two loops
+            // above wrote each of them.
+            unsafe { out.set_len(row_len) };
             out
         })
         .collect()
@@ -733,11 +916,21 @@ mod tests {
     }
 
     /// The packed column combination (eight branch-free byte lookups per
-    /// word) equals the per-bit reference on dense, sparse and all-zero
-    /// words, including a partial column group.
+    /// word, two column groups per pass) equals the per-bit reference on
+    /// dense, sparse and all-zero words, including a partial column group,
+    /// a lone group, many groups and several output chunks, with the chunks
+    /// of a one-thread pool and of a wider one.
     #[test]
     fn packed_combination_matches_the_bit_walk() {
-        for (t, s) in [(7usize, 3usize), (8, 6), (9, 7), (10, 8)] {
+        for (t, s) in [
+            (7usize, 3usize),
+            (8, 6),
+            (9, 7),
+            (10, 8),
+            (11, 7),
+            (12, 8),
+            (13, 6),
+        ] {
             let p = IntegerMatrixLayout {
                 row_vars: t,
                 col_vars: s,
@@ -775,11 +968,104 @@ mod tests {
                 })
                 .collect();
             let eq_xi: Vec<Gf> = (0..cols).map(|c| sample(c as u64 * 7 + 3)).collect();
+            let expected = xi_combined_rows(&p, &rows, &eq_xi);
             assert_eq!(
                 xi_combined_rows_packed(&p, &packed, &eq_xi),
-                xi_combined_rows(&p, &rows, &eq_xi),
+                expected,
                 "t={t} s={s}"
             );
+            #[cfg(feature = "parallel")]
+            {
+                let one_thread = rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .expect("one-thread pool");
+                assert_eq!(
+                    one_thread.install(|| xi_combined_rows_packed(&p, &packed, &eq_xi)),
+                    expected,
+                    "t={t} s={s}, one thread"
+                );
+            }
+        }
+    }
+
+    /// The column packing holds bit `b` of column `64g + k` at bit `k` of
+    /// word `b` of group `g`: partial column groups, a row shorter than one
+    /// word, one word (the scalar transpose) and several (the paired one),
+    /// and several groups.
+    #[test]
+    fn column_packing_matches_the_bit_walk() {
+        let mut state = 0x7061_636bu64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for (t, s) in [
+            (5usize, 2usize),
+            (6, 7),
+            (7, 3),
+            (7, 4),
+            (8, 6),
+            (9, 7),
+            (12, 8),
+        ] {
+            let p = IntegerMatrixLayout {
+                row_vars: t,
+                col_vars: s,
+            };
+            let (cols, words) = (p.cols(), p.rows().div_ceil(64));
+            let rows: Vec<Vec<u64>> = (0..cols)
+                .map(|_| (0..words).map(|_| next()).collect())
+                .collect();
+            let expected: Vec<Vec<u64>> = (0..cols.div_ceil(64))
+                .map(|g| {
+                    (0..p.rows())
+                        .map(|b| {
+                            (0..64.min(cols - 64 * g)).fold(0u64, |word, lane| {
+                                word | (((rows[64 * g + lane][b / 64] >> (b % 64)) & 1) << lane)
+                            })
+                        })
+                        .collect()
+                })
+                .collect();
+            assert!(
+                pack_columns_from_rows(&p, &rows) == expected,
+                "(t={t},s={s})"
+            );
+        }
+    }
+
+    /// One NEON pair transpose equals two scalar [`transpose_64x64`]s.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn neon_pair_transpose_matches_scalar() {
+        let mut state = 0x7472_616eu64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for wi in [0usize, 1, 5] {
+            let rows: Vec<Vec<u64>> = (0..64)
+                .map(|_| (0..wi + 2).map(|_| next()).collect())
+                .collect();
+            let lanes: [&[u64]; 64] = core::array::from_fn(|k| &rows[k][..]);
+            let mut out = [core::mem::MaybeUninit::<u64>::uninit(); 128];
+            transpose_64x64_pair(&lanes, wi, &mut out);
+            // SAFETY: the pair transpose writes all 128 words.
+            let out: Vec<u64> = out.iter().map(|x| unsafe { x.assume_init() }).collect();
+            for half in 0..2 {
+                let mut blk: [u64; 64] = core::array::from_fn(|k| rows[k][wi + half]);
+                transpose_64x64(&mut blk);
+                assert_eq!(
+                    &out[64 * half..64 * half + 64],
+                    &blk[..],
+                    "wi={wi} half={half}"
+                );
+            }
         }
     }
 

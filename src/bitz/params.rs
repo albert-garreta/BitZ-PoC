@@ -4,6 +4,7 @@
 use spongefish::Encoding;
 
 use super::codec::{FqWire, gf_to_bytes};
+use super::transcript::PublicTranscript;
 use crate::pcs::is_generator;
 use field::Gf128 as Gf;
 
@@ -299,6 +300,39 @@ impl LinearClaim {
     }
 }
 
+/// The 16-byte records one absorbed block of weights carries (4 KB of stack).
+const ABSORB_BLOCK: usize = 256;
+
+/// Absorbs the 16-byte record of every weight, in order, a block at a time.
+/// The sponge takes its input without framing, so the blocks leave the state
+/// that one message of all the records leaves.
+fn absorb_records<W: Copy>(
+    transcript: &mut impl PublicTranscript,
+    weights: &[W],
+    record: impl Fn(W) -> [u8; 16],
+) {
+    let mut block = [0u8; 16 * ABSORB_BLOCK];
+    for chunk in weights.chunks(ABSORB_BLOCK) {
+        for (bytes, &weight) in block.chunks_exact_mut(16).zip(chunk) {
+            bytes.copy_from_slice(&record(weight));
+        }
+        transcript.public_message(&block[..16 * chunk.len()]);
+    }
+}
+
+impl LinearClaim {
+    /// Absorbs the bytes of the claim's encoding as public input, without
+    /// building them: `public_message(self)` copies every weight into a
+    /// growing vector first (1.1 MB of them at 2^28 bits).
+    pub(crate) fn absorb_into(&self, transcript: &mut impl PublicTranscript) {
+        for weights in [&self.row_weights, &self.column_weights] {
+            transcript.public_message(&(weights.len() as u64));
+            absorb_records(transcript, weights, u128::to_le_bytes);
+        }
+        transcript.public_message(&FqWire(self.target));
+    }
+}
+
 /// Each weight vector with a little-endian `u64` length, then the target.
 impl Encoding<[u8]> for LinearClaim {
     fn encode(&self) -> impl AsRef<[u8]> {
@@ -424,6 +458,18 @@ impl Encoding<[u8]> for SumClaimGf {
     }
 }
 
+impl LinearClaimGf {
+    /// Absorbs the bytes of the claim's encoding as public input, without
+    /// building them (see [`LinearClaim::absorb_into`]).
+    pub(crate) fn absorb_into(&self, transcript: &mut impl PublicTranscript) {
+        for weights in [&self.row_weights, &self.column_weights] {
+            transcript.public_message(&(weights.len() as u64));
+            absorb_records(transcript, weights, gf_to_bytes);
+        }
+        transcript.public_message(&gf_to_bytes(self.target)[..]);
+    }
+}
+
 impl Encoding<[u8]> for LinearClaimGf {
     fn encode(&self) -> impl AsRef<[u8]> {
         let mut bytes = Vec::new();
@@ -511,6 +557,58 @@ mod tests {
                 Err(ClaimError::TargetOutOfRange)
             );
         }
+    }
+
+    /// A transcript that keeps what it is given.
+    struct Absorbed(Vec<u8>);
+
+    impl PublicTranscript for Absorbed {
+        fn public_message<T: Encoding<[u8]> + ?Sized>(&mut self, message: &T) {
+            self.0.extend_from_slice(message.encode().as_ref());
+        }
+    }
+
+    #[test]
+    fn absorbing_a_claim_in_blocks_gives_the_bytes_of_its_encoding() {
+        // Around the block size, and the sizes of a claim: 512 rows and 2 columns.
+        for len in [0usize, 1, 255, 256, 257, 600] {
+            let weights: Vec<u128> = (0..len as u128).map(|i| (i + 3) << 97 | i).collect();
+            let mut absorbed = Absorbed(Vec::new());
+            absorb_records(&mut absorbed, &weights, u128::to_le_bytes);
+            let expected: Vec<u8> = weights.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(absorbed.0, expected, "{len} records");
+        }
+
+        let params = BitZParams::new(
+            Shape::new(9, 1).unwrap(),
+            (1u128 << 61) - 1,
+            crate::pcs::smallest_generator().into(),
+        )
+        .unwrap();
+        let shape = *params.shape();
+        let residue = |i: usize| (i as u128 * 0x9E37_79B9_7F4A_7C15) % params.q();
+        let claim = LinearClaim::new(
+            &params,
+            (0..shape.rows()).map(residue).collect(),
+            (0..shape.columns()).map(|i| residue(i + 1000)).collect(),
+            residue(7),
+        )
+        .unwrap();
+        let mut absorbed = Absorbed(Vec::new());
+        claim.absorb_into(&mut absorbed);
+        assert_eq!(absorbed.0, claim.encode().as_ref());
+
+        let element = |i: usize| Gf::from_polynomial_words([i as u64 + 1, !(i as u64) << 3]);
+        let claim = LinearClaimGf::from_shape(
+            &shape,
+            (0..shape.rows()).map(element).collect(),
+            (0..shape.columns()).map(|i| element(i + 1000)).collect(),
+            element(7),
+        )
+        .unwrap();
+        let mut absorbed = Absorbed(Vec::new());
+        claim.absorb_into(&mut absorbed);
+        assert_eq!(absorbed.0, claim.encode().as_ref());
     }
 
     #[test]

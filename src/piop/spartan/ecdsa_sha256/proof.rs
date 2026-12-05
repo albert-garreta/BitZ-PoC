@@ -66,14 +66,7 @@ pub fn commit_sha256_ecdsa(
     if let Some(chained) = &prepared.bitz {
         // The structured bitz opening commits the sources in its block layout.
         let rows = witness
-            .bitz_rows
-            .get_or_init(|| {
-                std::sync::Arc::new(
-                    chained
-                        .geometry
-                        .committed_rows(&prepared.f_layout, &witness.f_rows),
-                )
-            })
+            .bitz_block_rows(&chained.geometry, &prepared.f_layout)
             .clone();
         return Ok(commit_rs_ligerito_shared_rows(
             &chained.layout,
@@ -206,13 +199,7 @@ pub fn prove_sha256_ecdsa<T: Transcript + Send>(
     let (pc, hint_matches) = match &prepared.bitz {
         Some(chained) => (
             chained.ligerito.prover(),
-            hint.matches_rows(witness.bitz_rows.get_or_init(|| {
-                std::sync::Arc::new(
-                    chained
-                        .geometry
-                        .committed_rows(&prepared.f_layout, &witness.f_rows),
-                )
-            })),
+            hint.matches_rows(witness.bitz_block_rows(&chained.geometry, &prepared.f_layout)),
         ),
         None => (
             prepared.ligerito.prover(),

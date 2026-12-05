@@ -32,6 +32,23 @@ pub struct Sha256EcdsaWitness {
 }
 
 impl Sha256EcdsaWitness {
+    /// [`Self::bitz_rows`], built on first use. Built outside the cell: the
+    /// build runs on the pool, and a worker that waits there for a stolen
+    /// part may run another commitment or proof of this witness, which would
+    /// block on the cell that worker is still filling. Callers that race
+    /// each build the rows once; the cell keeps the first.
+    pub(super) fn bitz_block_rows(
+        &self,
+        geometry: &crate::bitz::chained::ChainedGeometry,
+        f_layout: &IntegerMatrixLayout,
+    ) -> &std::sync::Arc<Vec<Vec<u64>>> {
+        if let Some(rows) = self.bitz_rows.get() {
+            return rows;
+        }
+        let rows = std::sync::Arc::new(geometry.committed_rows(f_layout, &self.f_rows));
+        self.bitz_rows.get_or_init(|| rows)
+    }
+
     /// Borrow exact P-256 rows; SHA and padding rows are structural zeros.
     pub(super) fn outer_integer_rows<'a>(
         &'a self,

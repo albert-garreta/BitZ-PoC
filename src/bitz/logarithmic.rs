@@ -1126,7 +1126,7 @@ pub fn prove(
     let images = fold::column_images(&comb, &claimed_folds);
     let e0 = mle_eval(&images, &zeta);
     transcript.prover_message(&e0);
-    let row_images = fold::row_images(&comb, &gamma);
+    let row_images = fold::row_images(&comb, &gamma, statement.q);
     trace("log: images", started);
     sizes.head = take(transcript).0;
 
@@ -1407,7 +1407,7 @@ pub fn verify(
     let rec_e0 = mle_eval(&rec_images, &rec_zeta);
     trace("v: rec fold", started);
     let started = std::time::Instant::now();
-    let rec_row_images = fold::row_images(&comb, rec_claim.row_exponents());
+    let rec_row_images = fold::row_images(&comb, rec_claim.row_exponents(), statement.q);
     trace("v: (*') rec row images", started);
     let started = std::time::Instant::now();
     let (rec_point, rec_claim_value) =
@@ -1431,7 +1431,7 @@ pub fn verify(
     let gamma = eq_table_mod_q(&arith, &statement.r1);
     trace("v: (*) eq table r1", started);
     let started = std::time::Instant::now();
-    let row_images = fold::row_images(&comb, &gamma);
+    let row_images = fold::row_images(&comb, &gamma, statement.q);
     trace("v: (*) row images", started);
     if let Some(plan) = &opener.merge {
         // One Ligerito run for both commitments.
@@ -1644,7 +1644,7 @@ pub fn prove_virtual<S: LogMap + ?Sized>(
     let images = fold::column_images(&comb, &claimed_folds);
     let e0 = mle_eval(&images, &zeta);
     transcript.prover_message(&e0);
-    let row_images = fold::row_images(&comb, &gamma);
+    let row_images = fold::row_images(&comb, &gamma, statement.q);
     trace("log: images", started);
     sizes.head = take(transcript).0;
 
@@ -1888,7 +1888,7 @@ pub fn verify_virtual<S: LogMap + ?Sized>(
     let fold_f = Fold {
         folds: Vec::new(),
         images: Vec::new(),
-        row_images: fold::row_images(&comb, &gamma),
+        row_images: fold::row_images(&comb, &gamma, statement.q),
         zeta: zeta.clone(),
         e0,
     };
@@ -1943,7 +1943,7 @@ pub fn verify_virtual<S: LogMap + ?Sized>(
     let rec_e0 = mle_eval(&rec_images, &rec_zeta);
     trace("v: rec fold", started);
     let started = std::time::Instant::now();
-    let rec_row_images = fold::row_images(&comb, rec_claim.row_exponents());
+    let rec_row_images = fold::row_images(&comb, rec_claim.row_exponents(), statement.q);
     trace("v: (*') rec row images", started);
     let started = std::time::Instant::now();
     let (rec_point, rec_claim_value) =

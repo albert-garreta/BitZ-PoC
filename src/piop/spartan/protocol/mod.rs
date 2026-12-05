@@ -26,6 +26,8 @@ pub mod binding;
 pub mod bitify;
 pub mod linear;
 pub mod bitz_opener;
+pub mod lookup;
+pub use lookup::{LookupColumn, LookupProof, LookupSpec, Table as LookupTableKind};
 use crate::bitz::{LinearClaim, VirtualStatement};
 use bitz_opener::{BitZOpeningProof, opening_params, opening_shape, pcs_from_config};
 pub use bitz_opener::{prove_reduced, verify_reduced};
@@ -227,6 +229,24 @@ pub enum ProtocolError {
     /// A SHA-256 relation projection failed.
     #[error(transparent)]
     Constraint(#[from] super::sha256::Sha256ConstraintError),
+
+    /// The relation declares lookups but the discharge path cannot run them
+    /// (only the direct discharge does), or the relation cannot provide
+    /// its lookup assignment.
+    #[error("the relation's lookups are not supported on this discharge path")]
+    UnsupportedLookup,
+
+    /// A lookup proof is missing, unexpected, or malformed.
+    #[error("the lookup proof does not match the relation's lookups")]
+    LookupProofShape,
+
+    /// The relation's lookup specification is inconsistent with its layout.
+    #[error("invalid lookup specification")]
+    InvalidLookupSpec,
+
+    /// The lookup argument rejected.
+    #[error(transparent)]
+    Lookup(crate::piop::lookup::LookupError),
 }
 
 impl ProtocolError {
@@ -577,6 +597,22 @@ pub trait RelationSpec: Sync {
         let _ = frame;
         Err(ProtocolError::UnsupportedDischarge)
     }
+
+    /// Membership lookups the assignment must satisfy ([`lookup`]); none by
+    /// default. Relations that declare them run the direct discharge only,
+    /// under a resolved Ligerito selection: the relation's commitment and the
+    /// multiplicities' are opened jointly ([`lookup::LookupGeometry`]).
+    fn lookup(&self) -> Option<&LookupSpec> {
+        None
+    }
+
+    /// The padded integer assignment the lookup reads: `2^(gate_vars +
+    /// selector_vars)` entries, entry `x + 2^gate_vars · code` being gate
+    /// `x` of block `code` (block 0 the constant block `[1, 0, …]`).
+    fn lookup_assignment(&self, witness: &Self::Witness) -> Result<Vec<u128>, ProtocolError> {
+        let _ = witness;
+        Err(ProtocolError::UnsupportedLookup)
+    }
 }
 
 /// The opener configuration of a prepared relation.
@@ -755,6 +791,37 @@ impl<S: RelationSpec> PreparedRelation<S> {
     ) -> Result<Self, ProtocolError> {
         if prefix.spec.gate_vars() < MIN_PRODUCTION_GATE_VARS {
             return Err(ProtocolError::UnauditedBitzParameters);
+        }
+        if let Some(lookup_spec) = prefix.spec.lookup() {
+            // The relation's commitment and the multiplicities' are opened by
+            // one Ligerito at their joint (virtual) size, without ring-switch
+            // grinding.
+            if prefix.security.ring_switch_grinding_bits != 0 {
+                return Err(ProtocolError::UnsupportedProfile);
+            }
+            let packed_log = lookup::LookupGeometry::virtual_packed_log(&prefix.spec, lookup_spec)?;
+            let ligerito = selection
+                .resolve(packed_log, prefix.security.ligerito_target_bits)
+                .map_err(ProtocolError::LigeritoConfig)?;
+            let lookup_geometry =
+                lookup::LookupGeometry::new(&prefix.spec, lookup_spec, ligerito.prover())?;
+            prefix.security.adopt_ood_round(ligerito.ood_bits())?;
+            let geometry = relation_native_geometry(&prefix.spec);
+            prefix.security.adopt_native_opening(geometry)?;
+            let multiplicity = lookup_geometry.multiplicity.params;
+            prefix.security.adopt_lookup(&crate::piop::spartan::profile::LookupFacts {
+                lookups: lookup_spec.columns.len() << prefix.spec.gate_vars(),
+                columns: lookup_spec.columns.len(),
+                table_len: 1usize << crate::piop::lookup::LookupTable::log_len(&lookup_spec.table),
+                piop_grinding: prefix.spec.schedule().piop_grinding,
+                multiplicity_shape: (multiplicity.row_vars, multiplicity.col_vars),
+                joint_packed_log: lookup_geometry.joint.packed_log(),
+            })?;
+            return Ok(Self {
+                prefix,
+                selection: Some(selection),
+                opener: Opener::Resolved(ligerito),
+            });
         }
         let p = prefix.params();
         let ligerito = selection
@@ -1007,6 +1074,7 @@ pub struct Proof {
     prefix: SpartanPrefixProof,
     reduction: Option<ReductionProof>,
     bitz: BitZOpeningProof,
+    lookup: Option<Box<LookupProof>>,
 }
 
 impl Proof {
@@ -1015,9 +1083,27 @@ impl Proof {
         &self.prefix.spartan
     }
 
-    /// The BitZ opening proof.
+    /// The BitZ opening proof. For a lookup relation it carries the
+    /// relation's folds and forest and its Round 0; the joint opening is in
+    /// the lookup part.
     pub const fn bitz(&self) -> &BitZOpeningProof {
         &self.bitz
+    }
+
+    /// The lookup part, for relations that declare lookups.
+    pub fn lookup(&self) -> Option<&LookupProof> {
+        self.lookup.as_deref()
+    }
+
+    /// Mutable access to the lookup part (tests).
+    pub fn lookup_mut(&mut self) -> Option<&mut LookupProof> {
+        self.lookup.as_deref_mut()
+    }
+
+    /// Attaches the lookup part.
+    pub fn with_lookup(mut self, lookup: LookupProof) -> Self {
+        self.lookup = Some(Box::new(lookup));
+        self
     }
 
     /// The prefix messages.
@@ -1063,6 +1149,7 @@ impl Proof {
         self.spartan_payload_elements() * 16
             + (self.grinding_nonce_count(security) - security.native_grinding_nonce_count()) * 8
             + self.bitz.to_bytes().len()
+            + self.lookup().map_or(0, LookupProof::size_bytes)
     }
 
     /// Splits the proof into its parts (tests and codecs).
@@ -1086,6 +1173,7 @@ impl Proof {
             prefix,
             reduction,
             bitz,
+            lookup: None,
         }
     }
 
@@ -1130,6 +1218,13 @@ pub fn commit<S: RelationSpec>(
     prepared.prefix.spec.validate_geometry()?;
     validate_bit_rows(&p, &rows)?;
     let pc = prepared.opener.prover()?;
+    if let Some(lookup_spec) = prepared.prefix.spec.lookup() {
+        // Committed at the joint opening's geometry (see `lookup`).
+        let geometry = lookup::LookupGeometry::new(&prepared.prefix.spec, lookup_spec, pc)?;
+        let hint = geometry.commit_main(&p, rows);
+        geometry.validate(0, &hint.commitment)?;
+        return Ok(hint);
+    }
     if let Ok(vc) = prepared.opener.verifier() {
         validate_config_pair(&p, pc, vc)?;
     }
@@ -1170,6 +1265,9 @@ pub fn prove_with_opener<T: Transcript + Send, S: RelationSpec>(
     witness: &S::Witness,
     hint: &FlockCommitHint,
 ) -> Result<Proof, ProtocolError> {
+    if prefix.spec.lookup().is_some() {
+        return bitz_opener::prove_lookup(transcript, prefix, opener, witness, hint);
+    }
     if prefix.spec.map().is_some() {
         return prove_virtual_with_opener(transcript, prefix, opener, witness, hint);
     }
@@ -1209,6 +1307,9 @@ pub fn verify_with_opener<T: Transcript + Send, S: RelationSpec>(
     commitment: &Commitment,
     proof: &Proof,
 ) -> Result<(), ProtocolError> {
+    if prefix.spec.lookup().is_some() {
+        return bitz_opener::verify_lookup(transcript, prefix, opener, commitment, proof);
+    }
     if prefix.spec.map().is_some() {
         return verify_virtual_with_opener(transcript, prefix, opener, commitment, proof);
     }
@@ -1303,11 +1404,7 @@ pub fn prove_virtual_with_opener<T: Transcript + Send, S: RelationSpec>(
         bitz_opener::prove_virtual_opening(transcript, &statement, &pcs, hint, h_rows, ood)?
     };
 
-    Ok(Proof {
-        prefix: proved.messages,
-        reduction: None,
-        bitz,
-    })
+    Ok(Proof::from_parts(proved.messages, None, bitz))
 }
 
 /// Verifies a virtual-discharge proof.
@@ -1428,6 +1525,27 @@ pub fn prove_piop<T: Transcript, S: RelationSpec>(
     witness: &S::Witness,
     binding: &[u8; 32],
 ) -> Result<ProvedPrefix, ProtocolError> {
+    if prefix.spec.lookup().is_some() {
+        return Err(ProtocolError::UnsupportedLookup);
+    }
+    prove_piop_with(transcript, prefix, witness, binding, |_, _, claim| Ok((claim, ())))
+        .map(|(proved, ())| proved)
+}
+
+/// [`prove_piop`] with a hook between the Spartan PIOP and bitification: it
+/// receives the terminal claim and returns the claim bitification consumes
+/// (the lookup phase merges its column claims there).
+pub(crate) fn prove_piop_with<T: Transcript, S: RelationSpec, L>(
+    transcript: &mut T,
+    prefix: &PreparedRelationPrefix<S>,
+    witness: &S::Witness,
+    binding: &[u8; 32],
+    hook: impl FnOnce(
+        &mut T,
+        &field::FpCtx<2>,
+        ScaledMleEvaluationClaim<SpartanBitzField>,
+    ) -> Result<(ScaledMleEvaluationClaim<SpartanBitzField>, L), ProtocolError>,
+) -> Result<(ProvedPrefix, L), ProtocolError> {
     let spec = &prefix.spec;
     spec.check_witness(witness)?;
     let security = &prefix.security;
@@ -1480,6 +1598,7 @@ pub fn prove_piop<T: Transcript, S: RelationSpec>(
             (spartan, terminal_claim, Vec::new())
         }
     };
+    let (terminal_claim, extra) = hook(transcript, &prime, terminal_claim)?;
 
     // Step 4: bitification at the runtime prime, plus the terminal
     // boundary protecting the opening challenges.
@@ -1504,20 +1623,23 @@ pub fn prove_piop<T: Transcript, S: RelationSpec>(
     )?;
     drop(step4_scope);
 
-    Ok(ProvedPrefix {
-        messages: SpartanPrefixProof {
-            initial_nonce,
-            piop_nonces,
-            spartan,
-            terminal_nonce,
+    Ok((
+        ProvedPrefix {
+            messages: SpartanPrefixProof {
+                initial_nonce,
+                piop_nonces,
+                spartan,
+                terminal_nonce,
+            },
+            terminal_claim,
+            matrices_digest: *matrices.digest(),
+            opening,
+            bridge_digest,
+            prime,
+            table,
         },
-        terminal_claim,
-        matrices_digest: *matrices.digest(),
-        opening,
-        bridge_digest,
-        prime,
-        table,
-    })
+        extra,
+    ))
 }
 
 /// Verifier twin of [`prove_piop`].
@@ -1527,6 +1649,25 @@ pub fn verify_piop<T: Transcript, S: RelationSpec>(
     binding: &[u8; 32],
     messages: &SpartanPrefixProof,
 ) -> Result<VerifiedPrefix, ProtocolError> {
+    if prefix.spec.lookup().is_some() {
+        return Err(ProtocolError::UnsupportedLookup);
+    }
+    verify_piop_with(transcript, prefix, binding, messages, |_, _, claim| Ok((claim, ())))
+        .map(|(verified, ())| verified)
+}
+
+/// Verifier twin of [`prove_piop_with`].
+pub(crate) fn verify_piop_with<T: Transcript, S: RelationSpec, L>(
+    transcript: &mut T,
+    prefix: &PreparedRelationPrefix<S>,
+    binding: &[u8; 32],
+    messages: &SpartanPrefixProof,
+    hook: impl FnOnce(
+        &mut T,
+        &field::FpCtx<2>,
+        ScaledMleEvaluationClaim<SpartanBitzField>,
+    ) -> Result<(ScaledMleEvaluationClaim<SpartanBitzField>, L), ProtocolError>,
+) -> Result<(VerifiedPrefix, L), ProtocolError> {
     let spec = &prefix.spec;
     let security = &prefix.security;
     let domains = spec.domains();
@@ -1573,6 +1714,7 @@ pub fn verify_piop<T: Transcript, S: RelationSpec>(
             verify_kernel(transcript, &matrices, binding, &messages.spartan)?
         }
     };
+    let (terminal_claim, extra) = hook(transcript, &prime, terminal_claim)?;
 
     let step4_scope = tracing::info_span!("step4:bitify_verify").entered();
     let table = spec.block_table();
@@ -1596,14 +1738,17 @@ pub fn verify_piop<T: Transcript, S: RelationSpec>(
     )?;
     drop(step4_scope);
 
-    Ok(VerifiedPrefix {
-        terminal_claim,
-        matrices_digest: *matrices.digest(),
-        opening,
-        bridge_digest,
-        prime,
-        table,
-    })
+    Ok((
+        VerifiedPrefix {
+            terminal_claim,
+            matrices_digest: *matrices.digest(),
+            opening,
+            bridge_digest,
+            prime,
+            table,
+        },
+        extra,
+    ))
 }
 
 /// Runs the relation's Spartan kernel on the witness tables.
@@ -2281,6 +2426,11 @@ pub(crate) fn relation_native_geometry<S: RelationSpec>(
 ) -> crate::bitz::grinding::Geometry {
     let derived = spec.opening_layout();
     let committed = spec.committed_layout();
+    // A lookup relation's native schedule is its folds and forest; the joint
+    // opening's sumcheck and ring switch run over GF(2^128) without grinding.
+    if spec.lookup().is_some() {
+        return crate::bitz::grinding::Geometry::prefix(committed.row_vars, committed.col_vars);
+    }
     let direct = spec.map().is_none_or(|map| {
         map.is_identity() && derived == committed && map.cols() == committed.cells()
     });

@@ -41,6 +41,7 @@ pub mod transcript;
 pub mod virt;
 
 use crate::ligerito_flock::FlockCommitHint;
+use crate::utils::parallel::{wide_from, wide_if};
 use field::Gf128 as Gf;
 
 pub use params::{BitZParams, LinearClaim, ParamsError, Root, Shape, ShapeError, SumClaimGf};
@@ -63,6 +64,17 @@ impl FixedBasePow {
     pub fn pow(&self, exp: u128) -> Gf {
         self.0
             .pow_public(&field::Uint::<2>::from_words([exp as u64, (exp >> 64) as u64]))
+    }
+
+    /// [`Self::pow`] for a caller whose exponents are below `2^112`: the same
+    /// power for every exponent, with two multiplications fewer below the
+    /// bound.
+    #[inline]
+    pub fn pow_below_2_112(&self, exp: u128) -> Gf {
+        self.0.pow_public_below_2_112(&field::Uint::<2>::from_words([
+            exp as u64,
+            (exp >> 64) as u64,
+        ]))
     }
 }
 
@@ -149,6 +161,17 @@ impl BitZProver {
         transcript: &mut ProverState,
         ood: Option<crate::ligerito_flock::OodClaim<'_>>,
     ) -> Result<(), ProveError> {
+        crate::utils::parallel::in_pool(|| self.prove_in_pool(claim, pcs, hint, transcript, ood))
+    }
+
+    fn prove_in_pool(
+        &self,
+        claim: &LinearClaim,
+        pcs: &Pcs,
+        hint: &FlockCommitHint,
+        transcript: &mut ProverState,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
+    ) -> Result<(), ProveError> {
         let shape = *self.params.shape();
         let rows = hint.rows();
         if rows.len() != shape.columns()
@@ -162,7 +185,7 @@ impl BitZProver {
         // prover can choose its row weights after seeing that challenge.
         transcript.public_message(&root.0);
         transcript.public_message(&self.params);
-        transcript.public_message(claim);
+        claim.absorb_into(transcript);
 
         // Steps 3 and 4: integer column folds, then GKR to a factored bit claim.
         // The forest's nibble rows come first: the folds read them too.
@@ -170,7 +193,10 @@ impl BitZProver {
         let started = std::time::Instant::now();
         let nibble = {
             let started = std::time::Instant::now();
-            let nibble = forest::nibble_rows_for(shape.log_rows(), shape.log_columns(), hint.packed_cols());
+            let nibble_wide = shape.log_rows() + shape.log_columns() >= wide_from::PASS_BITS;
+            let nibble = wide_if(nibble_wide, || {
+                forest::nibble_rows_for(shape.log_rows(), shape.log_columns(), hint.packed_cols())
+            });
             if nibble.is_some() {
                 trace("  nibble rows", started);
             }
@@ -222,12 +248,25 @@ impl BitZVerifier {
         claim: &LinearClaim,
         pcs: &Pcs,
         com: Root,
+        transcript: VerifierState<'_>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
+    ) -> Result<(), VerifyError> {
+        crate::utils::parallel::in_pool(|| self.verify_in_pool(claim, pcs, com, transcript, ood))
+    }
+
+    fn verify_in_pool(
+        &self,
+        claim: &LinearClaim,
+        pcs: &Pcs,
+        com: Root,
         mut transcript: VerifierState<'_>,
         ood: Option<crate::ligerito_flock::OodClaim<'_>>,
     ) -> Result<(), VerifyError> {
         transcript.public_message(&com.0);
         transcript.public_message(&self.params);
-        transcript.public_message(claim);
+        let row_images = fold::row_images_alongside(self.comb(), claim, self.params.q(), || {
+            claim.absorb_into(&mut transcript)
+        });
 
         let started = std::time::Instant::now();
         let shape = *self.params.shape();
@@ -237,7 +276,7 @@ impl BitZVerifier {
         transcript.start_native(native)
             .map_err(|_| VerifyError::Opening(crate::bitz::pcs::VerifyError::Internal))?;
         let fold = self
-            .receive_fold(claim, &mut transcript)
+            .receive_fold_with(claim, row_images, &mut transcript)
             .map_err(VerifyError::Fold)?;
         trace("v: fold", started);
         let started = std::time::Instant::now();

@@ -5,6 +5,7 @@
 mod atomic;
 use atomic::AtomicChallenger;
 use crate::ligerito_flock::grinding_plan::GrindingPlan;
+use crate::utils::parallel::{wide_from, wide_if};
 use std::sync::Arc;
 use core::mem::size_of;
 
@@ -13,16 +14,19 @@ use flock_core::challenger::Challenger;
 use flock_core::merkle::{Hash, HashKind};
 use flock_core::pcs::commit::PcsParams;
 use flock_core::pcs::ligerito::{
-    BranchLevel0, LigeritoProfile, LigeritoProof, LigeritoSecurityConfig, MergeBranchProver,
-    MergeBranchVerifier, ProverConfig, RecursiveProof, VerifierConfig, embedded_security_config,
-    recursive_prover_with_basis, recursive_prover_with_basis_merged,
+    BranchLevel0, FinalProof, LigeritoProfile, LigeritoProof, LigeritoSecurityConfig,
+    MergeBranchProver, MergeBranchVerifier, ProverConfig, RecursiveProof, SumcheckMessage,
+    VerifierConfig, embedded_security_config, recursive_prover_with_basis,
+    recursive_prover_with_basis_merged, recursive_prover_with_basis_precomputed_round0,
     recursive_verifier_with_basis_merged, recursive_verifier_with_basis_succinct,
 };
 use flock_core::pcs::pack::{LOG_PACKING, PACKING_WIDTH as CLAIM_COUNT};
 use flock_core::pcs::ring_switch::{
     build_eq_split, claim_check, eval_rs_eq_finish_from_prefix_binary_q, eval_rs_eq_prefix,
-    fold_1b_rows_naive, fold_b128_elems, inner_product, tensor_algebra_transpose,
+    fold_1b_rows_naive, fold_1b_rows_split, fold_b128_elems, fold_b128_elems_split,
+    fold_b128_elems_split_fused, inner_product, split_n_lo, tensor_algebra_transpose,
 };
+use flock_core::zerocheck::PaddingSpec;
 use flock_core::zerocheck::univariate_skip::build_eq;
 use spongefish::Encoding;
 
@@ -30,11 +34,13 @@ use super::params::{LinearClaimGf, SumClaimGf, Root, Shape};
 use super::sumcheck;
 use super::grinding::{Geometry, Policy, Schedule, Stage};
 use super::transcript::{ProverState, PublicTranscript, VerifierState};
+use crate::ligerito::xi_combined_rows_packed;
 use crate::ligerito_flock::{
     FlockCommitHint, OodClaim, add_ood_basis, add_ood_basis_ext, commit_rs_ligerito_rows,
-    ood_residual_evals, ood_residual_evals_ext,
+    ood_basis_factors, ood_residual_evals, ood_residual_evals_ext,
 };
-use field::Gf128 as Gf;
+use crate::pcs::IntegerMatrixLayout;
+use field::{Gf128 as Gf, Gf128Product};
 use flock_core::field::Gf256;
 use flock_core::pcs::ligerito::ext::{
     LigeritoProofExt, recursive_prover_with_basis_ext, recursive_verifier_with_basis_succinct_ext,
@@ -947,7 +953,10 @@ impl Pcs {
     }
 
     /// Their `prove_mle`: the 128 ring-switch claims, seven batching
-    /// challenges, the dense packed basis, then Ligerito.
+    /// challenges, the dense packed basis, then Ligerito. The suffix eq
+    /// table that the claims and the basis are folded against stays split
+    /// in two factors ([`SuffixEq`]), and the claims are read off the
+    /// hint's packed columns when it has them ([`claims_from_columns`]).
     fn prove_mle(
         &self,
         hint: &FlockCommitHint,
@@ -958,14 +967,52 @@ impl Pcs {
     ) -> Result<(), ProveError> {
         let started_rs = std::time::Instant::now();
         let packed = hint.packed_message();
-        let (prefix_tensor, suffix_tensor) = build_eq_split(ring_switch.point, LOG_PACKING);
-        if suffix_tensor.len() != packed.len() {
+        let ring_wide = self.params.m >= wide_from::RING_SWITCH_BITS;
+        let prefix_tensor = build_eq(&ring_switch.point[..LOG_PACKING]);
+        let suffix_point = &ring_switch.point[LOG_PACKING..];
+        if Some(packed.len()) != 1usize.checked_shl(suffix_point.len() as u32) {
             return Err(ProveError::PackedWitnessLengthMismatch);
         }
-        let claims = fold_1b_rows_naive(packed, &suffix_tensor);
-        let claims: [Gf; CLAIM_COUNT] = claims
-            .try_into()
-            .map_err(|_: Vec<Gf>| ProveError::Internal)?;
+        // The claims `s_v[u] = Σ_j eq(j, suffix)·bit_u(P[j])`: from the
+        // hint's packed columns when it has built them (an opening of the
+        // committed grid has, for its sumcheck) and the grid has columns
+        // enough, from flock's fold of the packed message otherwise.
+        let layout = hint.row_layout();
+        let columns = hint.packed_cols_if_built().filter(|_| {
+            layout.col_vars >= CLAIMS_FROM_COLUMNS_MIN_COL_VARS
+                && layout.row_vars >= LOG_PACKING
+                && layout.row_vars + layout.col_vars == self.params.m
+        });
+        let (suffix, claims): (SuffixEq, [Gf; CLAIM_COUNT]) = match columns {
+            Some(columns) => {
+                let (eq_rows, eq_cols) =
+                    build_eq_split(suffix_point, layout.row_vars - LOG_PACKING);
+                let claims = claims_from_columns(layout, columns, &eq_rows, &eq_cols, ring_wide);
+                (SuffixEq { lo: eq_rows, hi: eq_cols }, claims)
+            }
+            // A suffix too short for flock's split fold (a small second
+            // commitment of the logarithmic scheme, opened in a run of its
+            // own): the table stays whole, as the high factor of a split
+            // after no variable, and the claims are flock's fold against it.
+            None if suffix_point.len() < SPLIT_MIN_VARS => {
+                let (lo, hi) = build_eq_split(suffix_point, 0);
+                let claims = fold_1b_rows_naive(packed, &hi)
+                    .try_into()
+                    .map_err(|_: Vec<Gf>| ProveError::Internal)?;
+                (SuffixEq { lo, hi }, claims)
+            }
+            None => {
+                let suffix = SuffixEq::new(suffix_point);
+                let SuffixEq { lo, hi } = &suffix;
+                let claims = wide_if(ring_wide, || {
+                    fold_1b_rows_split(packed, lo, hi, &PaddingSpec::dense(self.params.m))
+                });
+                let claims = claims
+                    .try_into()
+                    .map_err(|_: Vec<Gf>| ProveError::Internal)?;
+                (suffix, claims)
+            }
+        };
         if claim_check(&prefix_tensor, &claims) != target {
             return Err(ProveError::InvalidClaim);
         }
@@ -979,25 +1026,50 @@ impl Pcs {
         // reduce_dense
         let batching_weights = build_eq(&batching_point);
         let mut packed_target = batch_claims(&claims, &batching_weights);
-        let mut packed_basis = fold_b128_elems(&suffix_tensor, &batching_weights);
-        debug_assert_eq!(packed_basis.len(), suffix_tensor.len());
 
         if self.extension {
+            // The GF(2^256) opening takes the dense basis: flock's split
+            // fold of the two suffix factors, which is its fold of the full
+            // suffix table entry for entry (a table entry is the product of
+            // its two factors, exactly).
+            let SuffixEq { lo, hi } = &suffix;
+            let packed_basis = fold_b128_elems_split(lo, hi, &batching_weights);
             return self.prove_mle_ext(hint, ring_switch, packed_basis, packed_target, transcript, ood, started_rs);
         }
 
         // The caller's Round-0 claim joins the batch: `η_ood·eq(·, point)`
-        // into the basis, `η_ood·y` into the target.
-        if let Some(claim) = ood {
-            let (point, y) = claim.base().ok_or(ProveError::Internal)?;
-            if point.len() != ring_switch.suffix_dimension() {
-                return Err(ProveError::Internal);
+        // into the basis, `η_ood·y` into the target. The basis enters no
+        // transcript, so it can be built once `η_ood` is drawn.
+        let ood = match ood {
+            Some(claim) => {
+                let (point, y) = claim.base().ok_or(ProveError::Internal)?;
+                if point.len() != ring_switch.suffix_dimension() {
+                    return Err(ProveError::Internal);
+                }
+                bind_ood_claim(transcript, point, y);
+                let eta = transcript.native_scalar(Stage::OodBatch);
+                packed_target = packed_target + eta * y;
+                Some((point, eta))
             }
-            bind_ood_claim(transcript, point, y);
-            let eta = transcript.native_scalar(Stage::OodBatch);
-            add_ood_basis(&mut packed_basis, packed, point, eta, None);
-            packed_target = packed_target + eta * y;
-        }
+            None => None,
+        };
+        // With the suffix table split, one pass builds the basis block by
+        // block, adds the out-of-domain term to each block and, while the
+        // block is in cache, accumulates Ligerito's first round message over
+        // it and the packed message, which Ligerito then takes instead of
+        // reading both vectors again. Ligerito's second round coefficients,
+        // which it could take too, are left to it: here they would double
+        // the pass's products, which at n = 28 cost more than the pass they
+        // save on one thread, as much on six and 0.3 ms less on 18.
+        let SuffixEq { lo, hi } = &suffix;
+        let n_lo = lo.len().ilog2() as usize;
+        let add = ood.map(|(point, eta)| ood_basis_factors(point, n_lo, eta));
+        let add = add.as_ref().map(|(add_lo, add_hi)| (&add_lo[..], &add_hi[..]));
+        let witness = lo.len().is_multiple_of(2).then_some(packed);
+        let (packed_basis, round0) = wide_if(ring_wide, || {
+            fold_b128_elems_split_fused(lo, hi, &batching_weights, add, witness)
+        });
+        debug_assert_eq!(packed_basis.len(), suffix.len());
 
         super::trace("  ring switch", started_rs);
         super::size_mark("ring switch", transcript);
@@ -1008,15 +1080,30 @@ impl Pcs {
         transcript.finish_native().map_err(|_| ProveError::Internal)?;
         let raw = ProverChallenger::new_ligerito(transcript, packed_target);
         let mut challenger = AtomicChallenger::new(raw, self.flock_plan.as_deref());
-        let ligerito = recursive_prover_with_basis(
-            &self.prover_config,
-            packed.to_vec(),
-            packed_basis,
-            packed_target,
-            &data.codeword,
-            &data.merkle_tree,
-            &mut challenger,
-        );
+        // Ligerito reads the committed message in place: its prover folds
+        // into buffers of its own and never writes the level-0 message.
+        let ligerito = match round0 {
+            Some(round0_uv) => recursive_prover_with_basis_precomputed_round0(
+                &self.prover_config,
+                packed,
+                packed_basis,
+                packed_target,
+                &data.codeword,
+                &data.merkle_tree,
+                round0_uv,
+                None,
+                &mut challenger,
+            ),
+            None => recursive_prover_with_basis(
+                &self.prover_config,
+                packed,
+                packed_basis,
+                packed_target,
+                &data.codeword,
+                &data.merkle_tree,
+                &mut challenger,
+            ),
+        };
         if !challenger.finish() {
             return Err(ProveError::Internal);
         }
@@ -1578,7 +1665,7 @@ fn bind_inner_product_statement(
     transcript.public_message(INNER_PRODUCT_STATEMENT_LABEL);
     transcript.public_message(root);
     transcript.public_message(pcs);
-    transcript.public_message(claim);
+    claim.absorb_into(transcript);
 }
 
 fn bind_sum_statement(
@@ -1624,6 +1711,132 @@ fn batch_claims(claims: &[Gf; CLAIM_COUNT], batching_weights: &[Gf]) -> Gf {
     let transposed_claims = tensor_algebra_transpose(claims);
     inner_product(&transposed_claims, batching_weights)
 }
+
+/// The fewest suffix variables [`SuffixEq::new`] splits: flock's split fold
+/// of the claims walks whole 16-element chunks of the low factor
+/// (`split_n_lo` is at least 4). A BitZ opener's suffix has `m − 7`
+/// variables, at least 13 under the crate's Ligerito selections, which
+/// resolve for `m = 20..35` only; the logarithmic scheme's explicit ladders
+/// open smaller commitments, and [`Pcs::prove_mle`] keeps the table of a
+/// shorter suffix whole.
+const SPLIT_MIN_VARS: usize = 4;
+
+/// `eq(·, point[7..])` over the packed positions, which the ring-switch
+/// claims and the Ligerito basis are folded against, as two factors: entry
+/// `j·|lo| + i` of the table is `lo[i]·hi[j]`.
+///
+/// The factors (flock's `build_eq_split` at `split_n_lo`, `2^10` and `2^11`
+/// entries for `2^28` committed bits, or at the committed grid's row/column
+/// boundary when the claims come from its columns) replace a
+/// `2^{m−7}`-entry table: no `2^{m−6}` multiplications to build it and no
+/// pass over it per consumer. The claims come from the packed columns
+/// ([`claims_from_columns`]) or from flock's split fold, which sums a block
+/// against `lo` and scales the block's 128 sums by its `hi` entry; the
+/// basis from flock's fused split fold, which forms each table entry with
+/// one multiplication, adds the out-of-domain term if there is one,
+/// accumulates Ligerito's first message when a block holds whole pairs,
+/// and writes into a buffer of flock's scratch pool, where Ligerito
+/// returns it after its first fold.
+/// Each gives the field elements of the fold against the full table: the
+/// table entry is that product, exactly, and the sums are the same sums
+/// regrouped.
+struct SuffixEq {
+    lo: Vec<Gf>,
+    hi: Vec<Gf>,
+}
+
+impl SuffixEq {
+    /// The table split for flock's folds.
+    fn new(suffix_point: &[Gf]) -> Self {
+        assert!(
+            suffix_point.len() >= SPLIT_MIN_VARS,
+            "the ring-switch suffix has {} variables; its split eq table needs at least {}",
+            suffix_point.len(),
+            SPLIT_MIN_VARS
+        );
+        let (lo, hi) = build_eq_split(suffix_point, split_n_lo(suffix_point.len()));
+        Self { lo, hi }
+    }
+
+    /// The number of table entries, `2^{m−7}`.
+    fn len(&self) -> usize {
+        self.lo.len() * self.hi.len()
+    }
+}
+
+/// The fewest column variables of the committed grid from which the
+/// ring-switch claims are read off its packed columns
+/// ([`claims_from_columns`]) rather than folded out of the packed message.
+/// On a grid of `2^t` rows by `2^s` columns the column pass writes a
+/// combination of `2^t` elements, `2^(7 - s)` times the packed message the
+/// fold reads, so the route gains with the columns. Measured on an Apple
+/// M5 Pro (6 performance + 12 slower cores), the claims alone on grids of
+/// 2^24 and 2^26 bits at 1, 6 and 18 threads and of 2^28 bits on all
+/// cores: from 2^8 columns the column route was the faster everywhere
+/// (2^24 bits: 0.51 against 0.99 ms at one thread, 0.15 against 0.20 at
+/// six; 2^28 bits: 1.19 against 1.41); at 2^7 columns it lost on all cores
+/// at 2^28 bits (1.48 against 1.39), at 2^6 with more than one thread, at
+/// 2^5 everywhere. The reference shape has 2^8 columns or more from n = 18.
+/// A wrong value costs speed only.
+const CLAIMS_FROM_COLUMNS_MIN_COL_VARS: usize = 8;
+
+/// The 128 ring-switch claims `s_v[u] = Σ_j eq(j, suffix)·bit_u(P[j])` from
+/// the committed grid's packed columns, `2^t` rows by `2^s` columns.
+///
+/// Element `c·2^{t−7} + i` of the packed message `P` holds rows
+/// `128i..128i+127` of column `c`, and the suffix point is the row
+/// coordinates above the seventh followed by the column coordinates, so
+/// with `eq_rows`, `eq_cols` the eq tables of those two parts the weight of
+/// that element is `eq_rows[i]·eq_cols[c]` and
+///
+/// `s_v[u] = Σ_i eq_rows[i]·C[128i + u]`, `C[b] = Σ_c eq_cols[c]·bit(c, b)`.
+///
+/// `C` is the sumcheck's column combination at the column point: one pass
+/// of byte-table lookups over the packed columns, eight per 64 bits, where
+/// flock's fold of the packed message takes 32 per 128 bits and a bit
+/// transpose. The outer sums are `2^t` multiplications, unreduced partial
+/// sums per task of [`CLAIM_ROWS_PER_TASK`] weights, added up and reduced
+/// once per claim. Each claim is the same sum of the same products as the
+/// fold's, regrouped, so the same field element.
+fn claims_from_columns(
+    layout: &IntegerMatrixLayout,
+    columns: &[Vec<u64>],
+    eq_rows: &[Gf],
+    eq_cols: &[Gf],
+    wide: bool,
+) -> [Gf; CLAIM_COUNT] {
+    #[cfg(feature = "parallel")]
+    use rayon::prelude::*;
+    wide_if(wide, || {
+        let combined = xi_combined_rows_packed(layout, columns, eq_cols);
+        debug_assert_eq!(combined.len(), eq_rows.len() * CLAIM_COUNT);
+        let partials: Vec<[Gf128Product; CLAIM_COUNT]> =
+            crate::cfg_chunks!(combined, CLAIM_COUNT * CLAIM_ROWS_PER_TASK)
+                .zip(crate::cfg_chunks!(eq_rows, CLAIM_ROWS_PER_TASK))
+                .map(|(blocks, weights)| {
+                    let mut sums = [Gf128Product::zero(); CLAIM_COUNT];
+                    for (block, &weight) in blocks.chunks_exact(CLAIM_COUNT).zip(weights) {
+                        for (sum, &value) in sums.iter_mut().zip(block) {
+                            *sum ^= weight.mul_unreduced(value);
+                        }
+                    }
+                    sums
+                })
+                .collect();
+        let mut sums = [Gf128Product::zero(); CLAIM_COUNT];
+        for partial in &partials {
+            for (sum, &value) in sums.iter_mut().zip(partial) {
+                *sum ^= value;
+            }
+        }
+        sums.map(Gf128Product::reduce)
+    })
+}
+
+/// Weights per task of the outer sums of [`claims_from_columns`]: 2^14
+/// multiplications, a few microseconds, and a 4 KB partial per task. Not
+/// swept; a wrong value costs speed only.
+const CLAIM_ROWS_PER_TASK: usize = 128;
 
 /// A validated MLE point for ring switching.
 struct RingSwitch<'a> {
@@ -1796,11 +2009,99 @@ fn read_opening_proof_ext(transcript: &mut VerifierState<'_>) -> Result<Ligerito
 
 fn read_opening_proof(transcript: &mut VerifierState<'_>) -> Result<LigeritoProof, VerifyError> {
     let proof_bytes = transcript
-        .hint_bytes(PROOF_HINT_LIMIT)
+        .hint_slice(PROOF_HINT_LIMIT)
         .map_err(|_| VerifyError::MalformedProof)?;
+    decode_opening_proof(proof_bytes)
+}
+
+/// The proof from the bytes `write_opening_proof` makes of it. A Merkle hash
+/// is 32 bytes on the wire, and the derived decoder of `[u8; 32]` reads them
+/// one at a time, each read with its own limit and end-of-input check: most
+/// of the decoding, for the few thousand hashes of a proof. With fixed-width
+/// integers the same 32 bytes are four little-endian words, so the `Wire*`
+/// types below repeat the proof field for field with its hashes read that
+/// way. The same byte strings decode, to the same proof.
+fn decode_opening_proof(bytes: &[u8]) -> Result<LigeritoProof, VerifyError> {
     proof_options()
-        .deserialize(&proof_bytes)
+        .deserialize::<WireProof>(bytes)
+        .map(LigeritoProof::from)
         .map_err(|_| VerifyError::MalformedProof)
+}
+
+struct WireHash(Hash);
+
+impl<'de> serde::Deserialize<'de> for WireHash {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let words = <[u64; 4] as serde::Deserialize>::deserialize(deserializer)?;
+        let mut hash = [0u8; 32];
+        for (bytes, word) in hash.chunks_exact_mut(8).zip(words) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        Ok(Self(hash))
+    }
+}
+
+fn hashes(wire: Vec<WireHash>) -> Vec<Hash> {
+    wire.into_iter().map(|hash| hash.0).collect()
+}
+
+#[derive(serde::Deserialize)]
+struct WireLevel {
+    opened_rows: Vec<Vec<Gf>>,
+    merkle_proof: Vec<WireHash>,
+}
+
+impl From<WireLevel> for RecursiveProof {
+    fn from(wire: WireLevel) -> Self {
+        Self {
+            opened_rows: wire.opened_rows,
+            merkle_proof: hashes(wire.merkle_proof),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct WireFinal {
+    yr: Vec<Gf>,
+    opened_rows: Vec<Vec<Gf>>,
+    merkle_proof: Vec<WireHash>,
+}
+
+/// `LigeritoProof`, in its field order and with its defaults.
+#[derive(serde::Deserialize)]
+struct WireProof {
+    initial_root: WireHash,
+    initial_proof: WireLevel,
+    recursive_roots: Vec<WireHash>,
+    recursive_proofs: Vec<WireLevel>,
+    final_proof: WireFinal,
+    sumcheck_transcript: Vec<SumcheckMessage>,
+    #[serde(default)]
+    grinding_nonces: Vec<u64>,
+    #[serde(default)]
+    ood_values: Vec<Gf>,
+    #[serde(default)]
+    fold_grinding_nonces: Vec<u64>,
+}
+
+impl From<WireProof> for LigeritoProof {
+    fn from(wire: WireProof) -> Self {
+        Self {
+            initial_root: wire.initial_root.0,
+            initial_proof: wire.initial_proof.into(),
+            recursive_roots: hashes(wire.recursive_roots),
+            recursive_proofs: wire.recursive_proofs.into_iter().map(RecursiveProof::from).collect(),
+            final_proof: FinalProof {
+                yr: wire.final_proof.yr,
+                opened_rows: wire.final_proof.opened_rows,
+                merkle_proof: hashes(wire.final_proof.merkle_proof),
+            },
+            sumcheck_transcript: wire.sumcheck_transcript,
+            grinding_nonces: wire.grinding_nonces,
+            ood_values: wire.ood_values,
+            fold_grinding_nonces: wire.fold_grinding_nonces,
+        }
+    }
 }
 
 /// Bytes of each part of the Ligerito proof in an opening's hint stream (its
@@ -2278,4 +2579,214 @@ fn leading_zero_bits(bytes: &[u8]) -> u32 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ligerito::pack_columns_from_rows;
+    use crate::ligerito_flock::add_ood_basis;
+    use flock_core::pcs::ring_switch::{
+        fold_1b_rows_naive, fold_b128_elems, fold_b128_elems_split,
+    };
+
+    /// SplitMix64: the tests' source of bits and field elements.
+    fn next_word(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_gf(state: &mut u64) -> Gf {
+        Gf {
+            lo: next_word(state),
+            hi: next_word(state),
+        }
+    }
+
+    /// The factors of [`SuffixEq`] multiply out to the eq table, and flock's
+    /// folds against them are its folds against the table (the ring
+    /// switch's claims and basis), for every table size from
+    /// `2^SPLIT_MIN_VARS` to `2^9`.
+    #[test]
+    fn split_suffix_eq_gives_the_folds_of_the_table() {
+        let mut state = 0x5EED_0001u64;
+        for vars in SPLIT_MIN_VARS..=9usize {
+            let point: Vec<Gf> = (0..vars).map(|_| next_gf(&mut state)).collect();
+            let table = build_eq(&point);
+            let packed: Vec<Gf> = (0..table.len()).map(|_| next_gf(&mut state)).collect();
+            let weights: Vec<Gf> = (0..CLAIM_COUNT).map(|_| next_gf(&mut state)).collect();
+            let suffix = SuffixEq::new(&point);
+            assert_eq!(suffix.len(), table.len());
+            let SuffixEq { lo, hi } = &suffix;
+            assert_eq!(lo.len() % 16, 0);
+            for (j, &entry) in table.iter().enumerate() {
+                assert_eq!(
+                    lo[j % lo.len()] * hi[j / lo.len()],
+                    entry,
+                    "vars = {vars}, entry {j}"
+                );
+            }
+            assert_eq!(
+                fold_1b_rows_split(&packed, lo, hi, &PaddingSpec::dense(vars + LOG_PACKING)),
+                fold_1b_rows_naive(&packed, &table),
+                "claims, vars = {vars}"
+            );
+            assert_eq!(
+                fold_b128_elems_split(lo, hi, &weights),
+                fold_b128_elems(&table, &weights),
+                "basis, vars = {vars}"
+            );
+        }
+    }
+
+    /// A suffix too short for the split table is refused.
+    #[test]
+    #[should_panic(expected = "split eq table needs at least")]
+    fn suffix_eq_refuses_a_short_suffix() {
+        SuffixEq::new(&[Gf::zero(); SPLIT_MIN_VARS - 1]);
+    }
+
+    /// The claims read off the packed columns are flock's fold of the
+    /// packed message against the full suffix table, on random bits and a
+    /// random point, for grids on both sides of every chunk size involved.
+    #[test]
+    fn column_claims_match_the_fold_of_the_packed_message() {
+        let mut state = 0x5EED_0002u64;
+        for (t, s) in [
+            (7, 0), (7, 3), (7, 6), (7, 9), (8, 7), (9, 6), (10, 5), (11, 8), (12, 1), (16, 1),
+        ] {
+            let layout = IntegerMatrixLayout { row_vars: t, col_vars: s };
+            let rows: Vec<Vec<u64>> = (0..layout.cols())
+                .map(|_| (0..layout.rows() / 64).map(|_| next_word(&mut state)).collect())
+                .collect();
+            // The packed message as the commitment lays it out.
+            let packed: Vec<Gf> = rows
+                .iter()
+                .flat_map(|row| row.chunks_exact(2).map(|pair| Gf { lo: pair[0], hi: pair[1] }))
+                .collect();
+            let columns = pack_columns_from_rows(&layout, &rows);
+            let point: Vec<Gf> = (0..t - LOG_PACKING + s).map(|_| next_gf(&mut state)).collect();
+            let expected = fold_1b_rows_naive(&packed, &build_eq(&point));
+            let (eq_rows, eq_cols) = build_eq_split(&point, t - LOG_PACKING);
+            let claims = claims_from_columns(&layout, &columns, &eq_rows, &eq_cols, false);
+            assert_eq!(claims.to_vec(), expected, "t = {t}, s = {s}");
+        }
+    }
+
+    /// One pass with the out-of-domain term and Ligerito's first message
+    /// gives the split fold plus [`add_ood_basis`]'s term and the message
+    /// formed over the finished basis; for split points on both sides of
+    /// [`add_ood_basis`]'s own block size, with and without the term, and a
+    /// block of one element (no message).
+    #[test]
+    fn fused_basis_pass_matches_the_separate_passes() {
+        let mut state = 0x5EED_0003u64;
+        for (vars, n_lo) in [(3, 0), (1, 1), (4, 1), (5, 4), (9, 4), (9, 5), (13, 4), (14, 13)] {
+            let point: Vec<Gf> = (0..vars).map(|_| next_gf(&mut state)).collect();
+            let ood_point: Vec<Gf> = (0..vars).map(|_| next_gf(&mut state)).collect();
+            let eta = next_gf(&mut state);
+            let weights: Vec<Gf> = (0..CLAIM_COUNT).map(|_| next_gf(&mut state)).collect();
+            let packed: Vec<Gf> = (0..1usize << vars).map(|_| next_gf(&mut state)).collect();
+            let (lo, hi) = build_eq_split(&point, n_lo);
+            let (add_lo, add_hi) = ood_basis_factors(&ood_point, n_lo, eta);
+            for with_ood in [false, true] {
+                let mut expected = fold_b128_elems_split(&lo, &hi, &weights);
+                if with_ood {
+                    add_ood_basis(&mut expected, &packed, &ood_point, eta, None);
+                }
+                let add = with_ood.then_some((&add_lo[..], &add_hi[..]));
+                let what = format!("vars = {vars}, n_lo = {n_lo}, ood = {with_ood}");
+                let (basis, none) = fold_b128_elems_split_fused(&lo, &hi, &weights, add, None);
+                assert_eq!(basis, expected, "{what}");
+                assert!(none.is_none(), "{what}");
+                if lo.len() % 2 == 1 {
+                    continue;
+                }
+                let message = packed.chunks_exact(2).zip(expected.chunks_exact(2)).fold(
+                    (Gf::ZERO, Gf::ZERO),
+                    |(u0, u2), (f, b)| (u0 + f[0] * b[0], u2 + (f[0] + f[1]) * (b[0] + b[1])),
+                );
+                let (basis, round0) =
+                    fold_b128_elems_split_fused(&lo, &hi, &weights, add, Some(&packed[..]));
+                assert_eq!(basis, expected, "{what}");
+                assert_eq!(round0, Some(message), "{what}");
+            }
+        }
+    }
+
+    /// The word-wise decoder against the derived one: the same proof from
+    /// the prover's bytes, and the same refusal of every cut of them, of a
+    /// trailing byte and of lengths that run past the end.
+    #[test]
+    fn opening_proof_decodes_as_the_derived_decoder_does() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut word = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut element = || Gf::from_polynomial_words([word(), word()]);
+        let mut rows = |count: usize, width: usize| -> Vec<Vec<Gf>> {
+            (0..count).map(|_| (0..width).map(|_| element()).collect()).collect()
+        };
+        let initial_rows = rows(3, 4);
+        let recursive_rows = [rows(2, 2), rows(0, 0)];
+        let final_rows = rows(2, 1);
+        let mut element = || Gf::from_polynomial_words([word(), word()]);
+        let yr: Vec<Gf> = (0..4).map(|_| element()).collect();
+        let sumcheck_transcript: Vec<SumcheckMessage> =
+            (0..5).map(|_| SumcheckMessage { u_0: element(), u_2: element() }).collect();
+        let ood_values: Vec<Gf> = (0..2).map(|_| element()).collect();
+        let mut hash = || -> Hash {
+            let mut hash = [0u8; 32];
+            for bytes in hash.chunks_exact_mut(8) {
+                bytes.copy_from_slice(&word().to_le_bytes());
+            }
+            hash
+        };
+        let mut path = |count: usize| -> Vec<Hash> { (0..count).map(|_| hash()).collect() };
+        let [first_rows, second_rows] = recursive_rows;
+        let proof = LigeritoProof {
+            initial_proof: RecursiveProof { opened_rows: initial_rows, merkle_proof: path(7) },
+            recursive_roots: path(2),
+            recursive_proofs: vec![
+                RecursiveProof { opened_rows: first_rows, merkle_proof: path(3) },
+                RecursiveProof { opened_rows: second_rows, merkle_proof: path(0) },
+            ],
+            final_proof: FinalProof { yr, opened_rows: final_rows, merkle_proof: path(1) },
+            initial_root: hash(),
+            sumcheck_transcript,
+            grinding_nonces: vec![word(), 0, word()],
+            ood_values,
+            fold_grinding_nonces: vec![word()],
+        };
+
+        let derived = |bytes: &[u8]| -> Option<LigeritoProof> {
+            proof_options().deserialize::<LigeritoProof>(bytes).ok()
+        };
+        let bytes = proof_options().serialize(&proof).unwrap();
+        assert_eq!(derived(&bytes).as_ref(), Some(&proof));
+        assert_eq!(decode_opening_proof(&bytes).ok().as_ref(), Some(&proof));
+
+        for cut in 0..bytes.len() {
+            assert!(derived(&bytes[..cut]).is_none(), "cut at {cut}");
+            assert!(decode_opening_proof(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(derived(&longer).is_none());
+        assert!(decode_opening_proof(&longer).is_err());
+
+        // Any change of one byte: a different proof, or a length that no
+        // longer fits. Both decoders agree on which, and on the proof.
+        for at in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            changed[at] ^= 0x41;
+            assert_eq!(decode_opening_proof(&changed).ok(), derived(&changed), "byte {at}");
+        }
+    }
 }

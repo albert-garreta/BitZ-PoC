@@ -59,6 +59,14 @@ pub enum Error {
     Codec(#[from] crate::proof_codec::CodecError),
 }
 
+impl From<crate::joint::Error> for Error {
+    fn from(error: crate::joint::Error) -> Self {
+        match error {
+            crate::joint::Error::Invalid(reason) => Self::Invalid(reason),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Parameters {
     pub multiplications: usize,
@@ -89,11 +97,7 @@ pub struct HybridProof {
     opening: opening::Proof,
 }
 
-pub(crate) struct BinaryClaim {
-    pub low: Vec<Gf128>,
-    pub high_point: Vec<Gf128>,
-    pub value: Gf128,
-}
+pub(crate) use crate::joint::BinaryClaim;
 
 /// Prepared circuit and verifier parameters. Preparation is independent of the
 /// witness and final SHA state; it is reusable across instances of this shape.

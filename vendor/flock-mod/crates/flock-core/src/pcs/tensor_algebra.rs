@@ -117,35 +117,47 @@ impl AddAssign<&TensorAlgebra> for TensorAlgebra {
 /// at position `(i, j)`.
 /// On output: bit `j` of `elems[i]` becomes the old bit `i` of `elems[j]`.
 ///
-/// V1 implementation: naive O(D²) bit-scan. Each of 128² output bits is read
-/// from exactly one input bit.
-fn square_transpose(elems: &mut [Gf128]) {
+/// Transposing exchanges the row index with the column index. This exchanges
+/// them one index bit at a time: for the bit of weight `w`, the entries with
+/// that bit clear in the row and set in the column trade places with the
+/// entries `w` rows down and `w` columns back. The seven exchanges act on
+/// different index bits, so together they are the transpose. For `w = 64` the
+/// trade is whole words; below, it is a masked shift inside each word. About
+/// 450 row-pair steps, against one read per bit (16,384) in the scan this
+/// replaces.
+pub(crate) fn square_transpose(elems: &mut [Gf128]) {
     assert_eq!(
         elems.len(),
         DEGREE,
         "square_transpose: input must be length 128"
     );
 
-    let mut out = [Gf128::ZERO; DEGREE];
-    for j in 0..DEGREE {
-        let src_bit = |k: usize| -> u64 {
-            if j < 64 {
-                (elems[k].lo >> j) & 1
-            } else {
-                (elems[k].hi >> (j - 64)) & 1
-            }
-        };
-        let mut lo: u64 = 0;
-        let mut hi: u64 = 0;
-        for i in 0..64 {
-            lo |= src_bit(i) << i;
-        }
-        for i in 64..128 {
-            hi |= src_bit(i) << (i - 64);
-        }
-        out[j] = Gf128 { lo, hi };
+    let (upper, lower) = elems.split_at_mut(DEGREE / 2);
+    for (a, b) in upper.iter_mut().zip(lower.iter_mut()) {
+        core::mem::swap(&mut a.hi, &mut b.lo);
     }
-    elems.copy_from_slice(&out);
+    // (w, the positions of a word whose index has the bit of weight w clear)
+    const EXCHANGES: [(usize, u64); 6] = [
+        (32, 0x0000_0000_FFFF_FFFF),
+        (16, 0x0000_FFFF_0000_FFFF),
+        (8, 0x00FF_00FF_00FF_00FF),
+        (4, 0x0F0F_0F0F_0F0F_0F0F),
+        (2, 0x3333_3333_3333_3333),
+        (1, 0x5555_5555_5555_5555),
+    ];
+    for (w, clear) in EXCHANGES {
+        for rows in elems.chunks_exact_mut(2 * w) {
+            let (upper, lower) = rows.split_at_mut(w);
+            for (a, b) in upper.iter_mut().zip(lower.iter_mut()) {
+                let lo = ((a.lo >> w) ^ b.lo) & clear;
+                a.lo ^= lo << w;
+                b.lo ^= lo;
+                let hi = ((a.hi >> w) ^ b.hi) & clear;
+                a.hi ^= hi << w;
+                b.hi ^= hi;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -182,6 +194,58 @@ mod tests {
         for _ in 0..10 {
             let t = rng.ta();
             assert_eq!(t.clone().transpose().transpose(), t);
+        }
+    }
+
+    /// The bit-by-bit transpose `square_transpose` replaced: every output
+    /// bit read from its one input bit.
+    fn transpose_by_scan(elems: &[Gf128]) -> Vec<Gf128> {
+        let bit = |x: Gf128, b: usize| -> u64 {
+            if b < 64 {
+                (x.lo >> b) & 1
+            } else {
+                (x.hi >> (b - 64)) & 1
+            }
+        };
+        (0..DEGREE)
+            .map(|i| {
+                let mut out = Gf128::ZERO;
+                for j in 0..DEGREE {
+                    if j < 64 {
+                        out.lo |= bit(elems[j], i) << j;
+                    } else {
+                        out.hi |= bit(elems[j], i) << (j - 64);
+                    }
+                }
+                out
+            })
+            .collect()
+    }
+
+    #[test]
+    fn transpose_matches_the_bit_scan() {
+        let mut rng = Rng::new(0x7A25);
+        // Random matrices, and every single-bit matrix of one row and of one
+        // column (each exchange step moves some of them and leaves others).
+        let mut cases: Vec<TensorAlgebra> = (0..20).map(|_| rng.ta()).collect();
+        for k in 0..DEGREE {
+            let one_bit = |b: usize| {
+                if b < 64 {
+                    Gf128 { lo: 1 << b, hi: 0 }
+                } else {
+                    Gf128 { lo: 0, hi: 1 << (b - 64) }
+                }
+            };
+            let mut row = TensorAlgebra::zero();
+            row.elems[37] = one_bit(k);
+            cases.push(row);
+            let mut column = TensorAlgebra::zero();
+            column.elems[k] = one_bit(101);
+            cases.push(column);
+        }
+        for t in cases {
+            let expected = transpose_by_scan(&t.elems);
+            assert_eq!(t.transpose().elems, expected);
         }
     }
 

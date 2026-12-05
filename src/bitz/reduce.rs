@@ -75,6 +75,24 @@ pub(crate) fn gkr_exit_prove(
     exit_from_terminal(fold, point, claim)
 }
 
+/// [`gkr_exit_prove`] with the grid's nibble rows already built
+/// ([`super::forest::nibble_rows_for`]); `None` builds the forest without.
+pub(crate) fn gkr_exit_prove_with(
+    transcript: &mut ProverState,
+    fold: &Fold,
+    shape: &Shape,
+    packed_cols: &[Vec<u64>],
+    nibble: Option<NibbleRows>,
+) -> (Vec<Gf>, Vec<Gf>, Gf) {
+    let Some(nibble) = nibble else {
+        return gkr_exit_prove(transcript, fold, shape, packed_cols);
+    };
+    let forest = Forest::new(shape.log_rows(), shape.log_columns(), packed_cols, &fold.row_images)
+        .with_nibble_rows(nibble);
+    let (point, claim) = forest.prove(transcript, &fold.zeta);
+    exit_from_terminal(fold, point, claim)
+}
+
 /// [`gkr_exit_prove`]'s verifier.
 pub(crate) fn gkr_exit_verify(
     transcript: &mut VerifierState<'_>,
