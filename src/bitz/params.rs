@@ -4,6 +4,7 @@
 use spongefish::Encoding;
 
 use super::codec::{FqWire, gf_to_bytes};
+use super::transcript::PublicTranscript;
 use crate::pcs::is_generator;
 use field::Gf128 as Gf;
 
@@ -122,17 +123,36 @@ pub enum ParamsError {
 
 /// The shape, the modulus and the generator. Their `BitZParams<Q>` carries
 /// `Q` in the type; here it is a value, encoded identically.
+///
+/// `row_bound` bounds the row weights the folds exponentiate: `q` itself
+/// (their scheme), or less when the row weights are halves of residues
+/// ([`super::split`]) — then the fold bound is `k_1 (row_bound − 1)` and
+/// `q` may exceed what one fold can carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitZParams {
     shape: Shape,
     q: u128,
     generator: Gf,
+    row_bound: u128,
 }
 
 impl BitZParams {
     /// Runs the parameter gates, including the field crate's probable-prime
     /// check. `q` must be an odd prime below `2^126`.
     pub fn new(shape: Shape, q: u128, generator: Gf) -> Result<Self, ParamsError> {
+        Self::with_row_bound(shape, q, generator, q)
+    }
+
+    /// [`Self::new`] with row weights below `row_bound` (`2 ≤ row_bound ≤
+    /// q`): the fold bound `(row_bound − 1)(2^t + 1) < 2^128 − 1` replaces
+    /// `q`'s, so a modulus wider than one fold carries takes its row
+    /// weights in halves ([`super::split`]).
+    pub fn with_row_bound(
+        shape: Shape,
+        q: u128,
+        generator: Gf,
+        row_bound: u128,
+    ) -> Result<Self, ParamsError> {
         if q < 3
             || q & 1 == 0
             || q >= (1u128 << 126)
@@ -140,7 +160,7 @@ impl BitZParams {
         {
             return Err(ParamsError::InvalidModulus);
         }
-        if !shape.supports_modulus_bound(q) {
+        if row_bound < 2 || row_bound > q || !shape.supports_modulus_bound(row_bound) {
             return Err(ParamsError::FoldBoundExceeded);
         }
         if !is_generator(generator) {
@@ -150,6 +170,7 @@ impl BitZParams {
             shape,
             q,
             generator,
+            row_bound,
         })
     }
 
@@ -165,21 +186,31 @@ impl BitZParams {
         self.generator
     }
 
-    /// The largest fold the verifier may accept, `k_1 (Q - 1)`.
+    /// The bound on the row weights: `q`, or the halves' bound.
+    pub fn row_bound(&self) -> u128 {
+        self.row_bound
+    }
+
+    /// The largest fold the verifier may accept, `k_1 (row_bound − 1)`
+    /// (their `k_1 (Q − 1)` when the row weights are residues).
     pub fn fold_bound(&self) -> u128 {
-        (self.shape.rows() as u128) * (self.q - 1)
+        (self.shape.rows() as u128) * (self.row_bound - 1)
     }
 }
 
 /// Their 48-byte frame: `log_rows`, `log_columns` (u64 LE), `Q` (u128 LE),
-/// the generator (16 bytes).
+/// the generator (16 bytes); then the row bound (u128 LE) when it is not
+/// `Q`.
 impl Encoding<[u8]> for BitZParams {
     fn encode(&self) -> impl AsRef<[u8]> {
-        let mut frame = [0u8; 48];
-        frame[..8].copy_from_slice(&(self.shape.log_rows() as u64).to_le_bytes());
-        frame[8..16].copy_from_slice(&(self.shape.log_columns() as u64).to_le_bytes());
-        frame[16..32].copy_from_slice(&self.q.to_le_bytes());
-        frame[32..].copy_from_slice(&gf_to_bytes(self.generator));
+        let mut frame = Vec::with_capacity(64);
+        frame.extend_from_slice(&(self.shape.log_rows() as u64).to_le_bytes());
+        frame.extend_from_slice(&(self.shape.log_columns() as u64).to_le_bytes());
+        frame.extend_from_slice(&self.q.to_le_bytes());
+        frame.extend_from_slice(&gf_to_bytes(self.generator));
+        if self.row_bound != self.q {
+            frame.extend_from_slice(&self.row_bound.to_le_bytes());
+        }
         frame
     }
 }
@@ -238,7 +269,7 @@ impl LinearClaim {
             return Err(ClaimError::ColumnWeightCountMismatch);
         }
         let q = params.q();
-        if self.row_weights.iter().any(|&weight| weight >= q) {
+        if self.row_weights.iter().any(|&weight| weight >= params.row_bound()) {
             return Err(ClaimError::RowWeightOutOfRange);
         }
         if self.column_weights.iter().any(|&weight| weight >= q) {
@@ -266,6 +297,39 @@ impl LinearClaim {
 
     pub fn target(&self) -> u128 {
         self.target
+    }
+}
+
+/// The 16-byte records one absorbed block of weights carries (4 KB of stack).
+const ABSORB_BLOCK: usize = 256;
+
+/// Absorbs the 16-byte record of every weight, in order, a block at a time.
+/// The sponge takes its input without framing, so the blocks leave the state
+/// that one message of all the records leaves.
+fn absorb_records<W: Copy>(
+    transcript: &mut impl PublicTranscript,
+    weights: &[W],
+    record: impl Fn(W) -> [u8; 16],
+) {
+    let mut block = [0u8; 16 * ABSORB_BLOCK];
+    for chunk in weights.chunks(ABSORB_BLOCK) {
+        for (bytes, &weight) in block.chunks_exact_mut(16).zip(chunk) {
+            bytes.copy_from_slice(&record(weight));
+        }
+        transcript.public_message(&block[..16 * chunk.len()]);
+    }
+}
+
+impl LinearClaim {
+    /// Absorbs the bytes of the claim's encoding as public input, without
+    /// building them: `public_message(self)` copies every weight into a
+    /// growing vector first (1.1 MB of them at 2^28 bits).
+    pub(crate) fn absorb_into(&self, transcript: &mut impl PublicTranscript) {
+        for weights in [&self.row_weights, &self.column_weights] {
+            transcript.public_message(&(weights.len() as u64));
+            absorb_records(transcript, weights, u128::to_le_bytes);
+        }
+        transcript.public_message(&FqWire(self.target));
     }
 }
 
@@ -394,6 +458,18 @@ impl Encoding<[u8]> for SumClaimGf {
     }
 }
 
+impl LinearClaimGf {
+    /// Absorbs the bytes of the claim's encoding as public input, without
+    /// building them (see [`LinearClaim::absorb_into`]).
+    pub(crate) fn absorb_into(&self, transcript: &mut impl PublicTranscript) {
+        for weights in [&self.row_weights, &self.column_weights] {
+            transcript.public_message(&(weights.len() as u64));
+            absorb_records(transcript, weights, gf_to_bytes);
+        }
+        transcript.public_message(&gf_to_bytes(self.target)[..]);
+    }
+}
+
 impl Encoding<[u8]> for LinearClaimGf {
     fn encode(&self) -> impl AsRef<[u8]> {
         let mut bytes = Vec::new();
@@ -481,6 +557,58 @@ mod tests {
                 Err(ClaimError::TargetOutOfRange)
             );
         }
+    }
+
+    /// A transcript that keeps what it is given.
+    struct Absorbed(Vec<u8>);
+
+    impl PublicTranscript for Absorbed {
+        fn public_message<T: Encoding<[u8]> + ?Sized>(&mut self, message: &T) {
+            self.0.extend_from_slice(message.encode().as_ref());
+        }
+    }
+
+    #[test]
+    fn absorbing_a_claim_in_blocks_gives_the_bytes_of_its_encoding() {
+        // Around the block size, and the sizes of a claim: 512 rows and 2 columns.
+        for len in [0usize, 1, 255, 256, 257, 600] {
+            let weights: Vec<u128> = (0..len as u128).map(|i| (i + 3) << 97 | i).collect();
+            let mut absorbed = Absorbed(Vec::new());
+            absorb_records(&mut absorbed, &weights, u128::to_le_bytes);
+            let expected: Vec<u8> = weights.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(absorbed.0, expected, "{len} records");
+        }
+
+        let params = BitZParams::new(
+            Shape::new(9, 1).unwrap(),
+            (1u128 << 61) - 1,
+            crate::pcs::smallest_generator().into(),
+        )
+        .unwrap();
+        let shape = *params.shape();
+        let residue = |i: usize| (i as u128 * 0x9E37_79B9_7F4A_7C15) % params.q();
+        let claim = LinearClaim::new(
+            &params,
+            (0..shape.rows()).map(residue).collect(),
+            (0..shape.columns()).map(|i| residue(i + 1000)).collect(),
+            residue(7),
+        )
+        .unwrap();
+        let mut absorbed = Absorbed(Vec::new());
+        claim.absorb_into(&mut absorbed);
+        assert_eq!(absorbed.0, claim.encode().as_ref());
+
+        let element = |i: usize| Gf::from_polynomial_words([i as u64 + 1, !(i as u64) << 3]);
+        let claim = LinearClaimGf::from_shape(
+            &shape,
+            (0..shape.rows()).map(element).collect(),
+            (0..shape.columns()).map(|i| element(i + 1000)).collect(),
+            element(7),
+        )
+        .unwrap();
+        let mut absorbed = Absorbed(Vec::new());
+        claim.absorb_into(&mut absorbed);
+        assert_eq!(absorbed.0, claim.encode().as_ref());
     }
 
     #[test]

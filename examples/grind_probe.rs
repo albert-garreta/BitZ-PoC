@@ -1,7 +1,7 @@
 //! Grinding-cost probe (paper `tab:grinding-cost`): the time to find the
 //! smallest `u64` nonce with `BLAKE3(seed ‖ nonce_le)` having at least `α`
 //! leading zero bits, for a 256-bit seed, through the crate's own grinder
-//! (`piop::spartan::grinding::find_grinding_nonce`: the eight-lane NEON
+//! (`piop::spartan::grinding::find_grinding_nonce`: the multi-lane NEON
 //! BLAKE3 kernel, chunked smallest-nonce parallel scan). One search per
 //! random seed; the same seeds are reused for every thread count, so the
 //! per-seed nonce (and attempt count) is identical across thread counts.

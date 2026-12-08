@@ -112,6 +112,58 @@ fn span_get(basis: &[Gf128], idx: usize) -> Gf128 {
     acc
 }
 
+/// Prefix sums `P[k] = basis[0] + … + basis[k]`: the step between the span
+/// elements at `idx` and `idx + 1` is `P[ctz(idx + 1)]` (going from `idx` to
+/// `idx + 1` flips exactly bits `0..=ctz(idx + 1)`).
+fn span_steps(basis: &[Gf128]) -> Vec<Gf128> {
+    let mut acc = Gf128::ZERO;
+    basis
+        .iter()
+        .map(|&b| {
+            acc += b;
+            acc
+        })
+        .collect()
+}
+
+/// The twiddles of one layer at consecutive blocks `first, first + 1, …`.
+/// Walking, each block costs one XOR ([`span_steps`]); otherwise each is the
+/// span sum [`AdditiveNttF128::twiddle`] computes.
+pub(crate) struct LayerTwiddles<'a> {
+    span: &'a [Gf128],
+    steps: &'a [Gf128],
+    block: usize,
+    current: Gf128,
+    walk: bool,
+}
+
+impl LayerTwiddles<'_> {
+    /// The twiddle of the next block.
+    #[inline]
+    pub(crate) fn take(&mut self) -> Gf128 {
+        // The layer has `2^span.len()` blocks. Past the last one neither the
+        // walk nor the span sum gives a twiddle of the layer.
+        debug_assert!(
+            self.span.len() >= usize::BITS as usize || self.block >> self.span.len() == 0,
+            "twiddle of block {} past the last block of a layer of 2^{} blocks",
+            self.block,
+            self.span.len()
+        );
+        if !self.walk {
+            let twiddle = span_get(self.span, self.block);
+            self.block += 1;
+            return twiddle;
+        }
+        let twiddle = self.current;
+        self.block += 1;
+        // Past the layer's last block there is no step (and no next block).
+        if let Some(&step) = self.steps.get(self.block.trailing_zeros() as usize) {
+            self.current += step;
+        }
+        twiddle
+    }
+}
+
 /// Additive NTT over F_{2^128} with the standard polynomial-basis subspace.
 ///
 /// The basis is `{1, x, x², …, x^(ℓ-1)}` in F_{2^128} = F_2[x]/(GHASH-poly).
@@ -121,14 +173,19 @@ fn span_get(basis: &[Gf128], idx: usize) -> Gf128 {
 pub struct AdditiveNttF128 {
     /// `evals[i]` of length `ℓ − i`, the normalized subspace polynomial values.
     evals: Vec<Vec<Gf128>>,
+    /// `steps[l]`: the [`span_steps`] of layer `l`'s twiddle span
+    /// (`evals[ℓ − l − 1][1..]`), for walking its blocks in order.
+    steps: Vec<Vec<Gf128>>,
 }
 
 impl AdditiveNttF128 {
     /// Construct an NTT from an explicit F_2-basis.
     pub fn new(basis: &[Gf128]) -> Self {
-        Self {
-            evals: generate_evals_from_subspace(basis),
-        }
+        let evals = generate_evals_from_subspace(basis);
+        let steps = (0..evals.len())
+            .map(|layer| span_steps(&evals[evals.len() - layer - 1][1..]))
+            .collect();
+        Self { evals, steps }
     }
 
     /// Standard NTT with basis `{1, x, x², …, x^(dim-1)}`. Requires `dim ≤ 64`
@@ -153,6 +210,31 @@ impl AdditiveNttF128 {
     pub fn twiddle(&self, layer: usize, block: usize) -> Gf128 {
         let v = &self.evals[self.log_domain_size() - layer - 1];
         span_get(&v[1..], block)
+    }
+
+    /// The twiddles of `layer` at blocks `first, first + 1, …`: walked
+    /// incrementally when `walk`, `twiddle(l, b + 1) = twiddle(l, b) +
+    /// P_l[ctz(b + 1)]` (one XOR per block instead of a span sum over up to
+    /// `l` basis elements, which in the deepest layers costs about as much as
+    /// the butterflies the twiddle serves); span sums otherwise.
+    pub(crate) fn layer_twiddles(
+        &self,
+        layer: usize,
+        first: usize,
+        walk: bool,
+    ) -> LayerTwiddles<'_> {
+        let span = &self.evals[self.log_domain_size() - layer - 1][1..];
+        LayerTwiddles {
+            span,
+            steps: &self.steps[layer],
+            block: first,
+            current: if walk {
+                span_get(span, first)
+            } else {
+                Gf128::ZERO
+            },
+            walk,
+        }
     }
 
     /// Forward additive NTT in place. `data.len()` must be `2^log_d` for some
@@ -229,7 +311,12 @@ impl AdditiveNttF128 {
             all(target_arch = "x86_64", target_feature = "pclmulqdq"),
         )))]
         {
-            self.forward_transform_interleaved_scalar_from_layer(data, num_ntts, start_layer);
+            self.forward_transform_interleaved_scalar_from_layer_with(
+                data,
+                num_ntts,
+                start_layer,
+                true,
+            );
         }
     }
 
@@ -239,12 +326,30 @@ impl AdditiveNttF128 {
     }
 
     /// Scalar interleaved forward NTT from `start_layer` (see
-    /// [`Self::forward_transform_interleaved_from_layer`]).
+    /// [`Self::forward_transform_interleaved_from_layer`]). Every twiddle is
+    /// its own span sum, so this stays the reference the tests compare to.
     pub fn forward_transform_interleaved_scalar_from_layer(
         &self,
         data: &mut [Gf128],
         num_ntts: usize,
         start_layer: usize,
+    ) {
+        self.forward_transform_interleaved_scalar_from_layer_with(
+            data,
+            num_ntts,
+            start_layer,
+            false,
+        );
+    }
+
+    /// [`Self::forward_transform_interleaved_scalar_from_layer`], walking each
+    /// layer's twiddles incrementally when `walk`.
+    fn forward_transform_interleaved_scalar_from_layer_with(
+        &self,
+        data: &mut [Gf128],
+        num_ntts: usize,
+        start_layer: usize,
+        walk: bool,
     ) {
         let n_total = data.len();
         let log_d = log2_pow2(n_total / num_ntts);
@@ -254,8 +359,9 @@ impl AdditiveNttF128 {
             let block_size = 1usize << (log_d - layer);
             let block_size_half = block_size >> 1;
             let block_size_bytes = block_size * num_ntts;
+            let mut twiddles = self.layer_twiddles(layer, 0, walk);
             for block in 0..num_blocks {
-                let twiddle = self.twiddle(layer, block);
+                let twiddle = twiddles.take();
                 let block_start = block * block_size_bytes;
                 // Butterfly pairs (top, bot) at positions (row, row + block_size_half)
                 // within the block. Each "position" holds num_ntts lanes side-by-side.
@@ -339,7 +445,12 @@ impl AdditiveNttF128 {
             cache_n_top
         };
         if n_top == 0 || log_d < 8 {
-            self.forward_transform_interleaved_scalar_from_layer(data, num_ntts, start_layer);
+            self.forward_transform_interleaved_scalar_from_layer_with(
+                data,
+                num_ntts,
+                start_layer,
+                true,
+            );
             return;
         }
 
@@ -366,9 +477,12 @@ impl AdditiveNttF128 {
     target_feature = "sse4.1",
             target_feature = "vpclmulqdq"
         ));
+        // With more than one thread the blocks of a top pass run as one
+        // parallel region ([`for_each_top_block`]), each block still splitting
+        // its rows, instead of one region and one join per block.
+        let flat = rayon::current_num_threads() > 1;
         let mut layer = start_layer.min(n_top);
         while layer < n_top {
-            let num_blocks = 1usize << layer;
             let block_size = 1usize << (log_d - layer);
             let block_bytes = block_size * num_ntts;
 
@@ -376,7 +490,7 @@ impl AdditiveNttF128 {
                 // Fuse four layers (layer..layer+4): one read+write per block
                 // instead of four. Each block contributes a 16-point butterfly.
                 let sixteenth = block_size >> 4;
-                for block in 0..num_blocks {
+                for_each_top_block(data, block_bytes, flat, |block, chunk| {
                     let mut tw = [Gf128 { lo: 0, hi: 0 }; 15];
                     tw[0] = self.twiddle(layer, block);
                     for s in 0..2 {
@@ -388,45 +502,27 @@ impl AdditiveNttF128 {
                     for s in 0..8 {
                         tw[7 + s] = self.twiddle(layer + 3, 8 * block + s);
                     }
-                    let start = block * block_bytes;
-                    butterfly_interleaved_fused_4layer_par_rows(
-                        &mut data[start..start + block_bytes],
-                        &tw,
-                        sixteenth,
-                        num_ntts,
-                    );
-                }
+                    butterfly_interleaved_fused_4layer_par_rows(chunk, &tw, sixteenth, num_ntts);
+                });
                 layer += 4;
             } else if layer + 1 < n_top && block_size >= 4 {
                 // Fuse layers (layer, layer+1).
                 let quarter = block_size >> 2;
-                for block in 0..num_blocks {
+                for_each_top_block(data, block_bytes, flat, |block, chunk| {
                     let t_outer = self.twiddle(layer, block);
                     let t_inner_a = self.twiddle(layer + 1, 2 * block);
                     let t_inner_b = self.twiddle(layer + 1, 2 * block + 1);
-                    let start = block * block_bytes;
                     butterfly_interleaved_fused_2layer_par_rows(
-                        &mut data[start..start + block_bytes],
-                        t_outer,
-                        t_inner_a,
-                        t_inner_b,
-                        quarter,
-                        num_ntts,
+                        chunk, t_outer, t_inner_a, t_inner_b, quarter, num_ntts,
                     );
-                }
+                });
                 layer += 2;
             } else {
                 let block_size_half = block_size >> 1;
-                for block in 0..num_blocks {
+                for_each_top_block(data, block_bytes, flat, |block, chunk| {
                     let t = self.twiddle(layer, block);
-                    let start = block * block_bytes;
-                    butterfly_interleaved_block_par_rows(
-                        &mut data[start..start + block_bytes],
-                        t,
-                        block_size_half,
-                        num_ntts,
-                    );
-                }
+                    butterfly_interleaved_block_par_rows(chunk, t, block_size_half, num_ntts);
+                });
                 layer += 1;
             }
         }
@@ -440,60 +536,89 @@ impl AdditiveNttF128 {
         // load/store count for those layers — the deep pass is compute-bound,
         // not DRAM-bound, so in-cache traffic and instruction count are what
         // matter). The three deepest layers stay single-layer: their twiddles
-        // are all half-width (see `mul_polynomial_u64`) and the fast path in
-        // `butterfly_interleaved_block` beats fusion's general muls.
+        // are all half-width (see `kernels::butterfly_rows_half_width`) and the
+        // fast path in `butterfly_interleaved_block` beats fusion's general muls.
         // `NTT_DEEP_NOFUSE` restores per-layer sweeps (A/B).
         let fuse = !NTT_DEEP_NOFUSE.load(std::sync::atomic::Ordering::Relaxed)
             && std::env::var("NTT_DEEP_NOFUSE").is_err();
         let halfwidth_start = log_d.saturating_sub(3);
+        // Layers `from..to` of `run`, the consecutive blocks of layer `from`
+        // from global block `first_block` on (block `b` of a layer is blocks
+        // `2b` and `2b + 1` of the next).
+        let layers = |run: &mut [Gf128], from: usize, to: usize, first_block: usize| {
+            let mut layer = from;
+            while layer < to {
+                // The run's blocks at this layer are consecutive global
+                // blocks, and their twiddles are walked in that order.
+                let first_block = first_block << (layer - from);
+                let block_size = 1usize << (log_d - layer);
+                let block_bytes = block_size * num_ntts;
+
+                if fuse && layer + 2 <= to.min(halfwidth_start) && block_size >= 4 {
+                    let quarter = block_size >> 2;
+                    let mut outer = self.layer_twiddles(layer, first_block, true);
+                    let mut inner = self.layer_twiddles(layer + 1, 2 * first_block, true);
+                    for block in run.chunks_exact_mut(block_bytes) {
+                        let t_outer = outer.take();
+                        let t_inner_a = inner.take();
+                        let t_inner_b = inner.take();
+                        butterfly_interleaved_fused_2layer_serial(
+                            block, t_outer, t_inner_a, t_inner_b, quarter, num_ntts,
+                        );
+                    }
+                    layer += 2;
+                } else {
+                    let block_size_half = block_size >> 1;
+                    let mut twiddles = self.layer_twiddles(layer, first_block, true);
+                    for block in run.chunks_exact_mut(block_bytes) {
+                        butterfly_interleaved_block(
+                            block,
+                            twiddles.take(),
+                            block_size_half,
+                            num_ntts,
+                        );
+                    }
+                    layer += 1;
+                }
+            }
+        };
         let deep = |data: &mut [Gf128]| {
+            let layer = n_top.max(start_layer);
+            // After a sub-group's first fused pair, the rest of its layers
+            // transform each of its blocks of layer `layer + 2` on its own.
+            // Above one thread, when those blocks are at least
+            // `DEEP_SPLIT_MIN_BYTES`, they go on as tasks of their own, so the
+            // pass does not end on a few whole sub-groups left to slow cores:
+            // idle workers steal the larger tasks first, and the owner runs
+            // the rest in order, as without the split.
+            let task_len = if fuse && layer + 2 <= halfwidth_start {
+                num_ntts << (log_d - layer - 2)
+            } else {
+                0
+            };
+            let split = rayon::current_num_threads() > 1
+                && task_len * std::mem::size_of::<Gf128>() >= DEEP_SPLIT_MIN_BYTES;
             data.par_chunks_mut(sub_bytes)
                 .enumerate()
                 .for_each(|(sub_idx, sub_data)| {
-                    let mut layer = n_top.max(start_layer);
-                    while layer < log_d {
-                        let layer_in_sub = layer - n_top;
-                        let num_blocks_in_sub = 1usize << layer_in_sub;
-                        let block_size = 1usize << (log_d - layer);
-                        let block_bytes = block_size * num_ntts;
-
-                        if fuse && layer + 2 <= halfwidth_start && block_size >= 4 {
-                            let quarter = block_size >> 2;
-                            for block_in_sub in 0..num_blocks_in_sub {
-                                let global_block = sub_idx * num_blocks_in_sub + block_in_sub;
-                                let t_outer = self.twiddle(layer, global_block);
-                                let t_inner_a = self.twiddle(layer + 1, 2 * global_block);
-                                let t_inner_b = self.twiddle(layer + 1, 2 * global_block + 1);
-                                let block_start = block_in_sub * block_bytes;
-                                let block = &mut sub_data[block_start..block_start + block_bytes];
-                                butterfly_interleaved_fused_2layer_serial(
-                                    block, t_outer, t_inner_a, t_inner_b, quarter, num_ntts,
-                                );
-                            }
-                            layer += 2;
-                        } else {
-                            let block_size_half = block_size >> 1;
-                            for block_in_sub in 0..num_blocks_in_sub {
-                                let global_block = sub_idx * num_blocks_in_sub + block_in_sub;
-                                let twiddle = self.twiddle(layer, global_block);
-                                let block_start = block_in_sub * block_bytes;
-                                let block = &mut sub_data[block_start..block_start + block_bytes];
-                                butterfly_interleaved_block(
-                                    block,
-                                    twiddle,
-                                    block_size_half,
-                                    num_ntts,
-                                );
-                            }
-                            layer += 1;
-                        }
+                    let first_block = sub_idx << (layer - n_top);
+                    if split {
+                        layers(sub_data, layer, layer + 2, first_block);
+                        sub_data
+                            .par_chunks_mut(task_len)
+                            .enumerate()
+                            .for_each(|(j, run)| {
+                                layers(run, layer + 2, log_d, (first_block << 2) + j)
+                            });
+                    } else {
+                        layers(sub_data, layer, log_d, first_block);
                     }
                 });
         };
-        // The deep pass is a flat parallel-for over independent ~2 MB
-        // sub-groups with a single join — measured ~80% PMULL-compute-bound at
+        // The deep pass is a parallel-for over independent ~2 MB sub-groups
+        // with no barrier between layers — measured ~80% PMULL-compute-bound at
         // m=30 (one streaming pass of traffic, 11 in-cache layers). Unlike the
-        // barrier-per-block top passes, it drains cleanly around slow cores,
+        // top passes, each ending on a barrier, it drains cleanly around slow cores,
         // and the E-cores have PMULL too — so large transforms hop to the
         // all-core (P+E) pool. Pool choice cannot change output bits (each
         // sub-group is written deterministically). Gate: enough sub-groups to
@@ -820,11 +945,13 @@ fn butterfly_interleaved_block_par_rows(
         });
 }
 
-/// One quarter-row of the fused 2-layer butterfly, with the zero-twiddle
-/// short-circuit for outer block 0 (`t_outer = t_inner_a = 0` — only the
-/// (c,d) inner butterfly multiplies; the branch is per-row, not per-lane).
-/// The general case delegates to the arch-dispatched
-/// [`kernels::butterfly_fused_2layer`].
+/// The fused 2-layer butterfly on the first `len` lanes of rows `a, b, c, d`
+/// (one quarter-row each, or whole quarters: consecutive rows of a quarter
+/// are contiguous, so its lanes pair up with the other quarters' one to one),
+/// with the zero-twiddle short-circuit for outer block 0 (`t_outer =
+/// t_inner_a = 0` — only the (c,d) inner butterfly multiplies; the branch is
+/// per call, not per lane). The general case delegates to the
+/// arch-dispatched [`kernels::butterfly_fused_2layer`].
 #[inline(always)]
 fn fused_2layer_row_op(
     row_a: &mut [Gf128],
@@ -835,10 +962,10 @@ fn fused_2layer_row_op(
     t_inner_a: Gf128,
     t_inner_b: Gf128,
     zero_block: bool,
-    num_ntts: usize,
+    len: usize,
 ) {
     if zero_block {
-        for lane in 0..num_ntts {
+        for lane in 0..len {
             let a = row_a[lane];
             let b = row_b[lane];
             // Layer L with t_outer=0: a,b unchanged; c += a; d += b.
@@ -874,16 +1001,11 @@ fn butterfly_interleaved_fused_2layer_serial(
     let (top_half, bot_half) = block.split_at_mut(2 * stride);
     let (q1, q2) = top_half.split_at_mut(stride);
     let (q3, q4) = bot_half.split_at_mut(stride);
-    for r in 0..quarter {
-        let off = r * num_ntts;
-        let (q1r, _) = q1[off..].split_at_mut(num_ntts);
-        let (q2r, _) = q2[off..].split_at_mut(num_ntts);
-        let (q3r, _) = q3[off..].split_at_mut(num_ntts);
-        let (q4r, _) = q4[off..].split_at_mut(num_ntts);
-        fused_2layer_row_op(
-            q1r, q2r, q3r, q4r, t_outer, t_inner_a, t_inner_b, zero_block, num_ntts,
-        );
-    }
+    // The rows of each quarter are contiguous, so the quarters pair up lane
+    // by lane as four flat slices: one call per block.
+    fused_2layer_row_op(
+        q1, q2, q3, q4, t_outer, t_inner_a, t_inner_b, zero_block, stride,
+    );
 }
 
 /// Fused 2-layer butterfly: combines layer L (twiddle `t_outer`, shared by
@@ -949,13 +1071,53 @@ fn butterfly_interleaved_fused_2layer_par_rows(
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-use field::gf128::kernels::aarch64::mul_polynomial_u64;
+/// Run `op(block, chunk)` on every `block_bytes` chunk of a top pass: in
+/// order on the caller when not `flat`; otherwise as one parallel region,
+/// so the pass pays one join instead of one per block (each `op` still
+/// parallelizes over its rows; nested regions are stolen into, not joined
+/// separately). Blocks are disjoint, so the output cannot depend on this.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "aes"),
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+))]
+fn for_each_top_block<F>(data: &mut [Gf128], block_bytes: usize, flat: bool, op: F)
+where
+    F: Fn(usize, &mut [Gf128]) + Sync + Send,
+{
+    use rayon::prelude::*;
+    if flat && data.len() > block_bytes {
+        data.par_chunks_mut(block_bytes)
+            .enumerate()
+            .for_each(|(block, chunk)| op(block, chunk));
+    } else {
+        for (block, chunk) in data.chunks_mut(block_bytes).enumerate() {
+            op(block, chunk);
+        }
+    }
+}
+
+/// Smallest block, in bytes, that the deep pass of the interleaved transform
+/// hands out as a task of its own after a sub-group's first fused pair: with
+/// the 2 MB sub-groups of the large commits, 4 tasks of 512 KB per sub-group;
+/// with the 1 MB ones of the second level's commit at n = 28, 4 of 256 KB.
+/// On Apple M5 Pro (6 performance + 12 slower cores), 6 threads, the split
+/// takes the transform of 2^16 positions × 16 lanes (the commit at n = 26)
+/// from 1.59 to 1.17 ms and that of 2^16 × 8 (the second level's commit at
+/// n = 28) from 0.80 to 0.61 ms; 128 KB, which also splits the commits at
+/// n = 24 (6 threads) and n = 26 (18 threads), made no clear difference. A
+/// wrong value costs speed only.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "aes"),
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+))]
+const DEEP_SPLIT_MIN_BYTES: usize = 256 << 10;
 
 /// Butterfly one interleaved block with a shared twiddle. Rows contain
 /// `num_ntts` independent lanes. Keep scalar lane dispatch: the historical
 /// explicit two-lane NEON experiment regressed by 10–30% by limiting ILP and
 /// adding load/store work. That observation is not a new performance result.
+/// The aarch64 kernels called here still take one lane at a time; they only
+/// prepare the twiddle once per call and keep the values in vector registers.
 fn butterfly_interleaved_block(
     block: &mut [Gf128],
     twiddle: Gf128,
@@ -978,31 +1140,18 @@ fn butterfly_interleaved_block(
         }
         return;
     }
-    // Half-width-twiddle fast path (see `mul_polynomial_u64`): the deep layers
-    // this kernel serves are exactly where all twiddles are half-width.
+    // Half-width-twiddle fast path (see `kernels::butterfly_rows_half_width`):
+    // the deep layers this kernel serves are exactly where all twiddles are
+    // half-width. The rows of each half are contiguous, so the halves pair up
+    // lane by lane as two flat slices.
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     if twiddle.hi == 0 {
-        for r in 0..block_size_half {
-            let off_top = r * num_ntts;
-            let off_bot_r = off_top + off_bot;
-            for lane in 0..num_ntts {
-                let v = block[off_bot_r + lane];
-                let new_u = block[off_top + lane] + mul_polynomial_u64(v, twiddle.lo);
-                block[off_top + lane] = new_u;
-                block[off_bot_r + lane] = v + new_u;
-            }
-        }
+        let (top, bot) = block.split_at_mut(off_bot);
+        kernels::butterfly_rows_half_width(top, bot, twiddle.lo);
         return;
     }
     let (top, bot) = block.split_at_mut(off_bot);
-    for r in 0..block_size_half {
-        let o = r * num_ntts;
-        kernels::butterfly_row_pair(
-            &mut top[o..o + num_ntts],
-            &mut bot[o..o + num_ntts],
-            twiddle,
-        );
-    }
+    kernels::butterfly_row_pair(top, bot, twiddle);
 }
 
 /// Butterfly one top-layer block, fusing four layers `(L..L+4)`. `block` holds
@@ -1246,6 +1395,79 @@ mod tests {
                 assert_eq!(
                     v_par, v_scalar,
                     "interleaved parallel mismatch at log_d={log_d}, num_ntts={num_ntts}"
+                );
+            }
+        }
+    }
+
+    /// Walking a layer's blocks gives the same twiddles as the span sums,
+    /// from any first block, across power-of-two boundaries, to the layer's
+    /// last block.
+    #[test]
+    fn twiddle_walk_matches_span_sums() {
+        let ntt = AdditiveNttF128::standard(12);
+        for layer in 0..12 {
+            let blocks = 1usize << layer;
+            let last = blocks - 1;
+            for first in [0, 1, 3, blocks / 2, last.saturating_sub(4), last] {
+                let first = first.min(last);
+                let mut walk = ntt.layer_twiddles(layer, first, true);
+                let mut span = ntt.layer_twiddles(layer, first, false);
+                for block in first..blocks {
+                    let expected = ntt.twiddle(layer, block);
+                    assert_eq!(walk.take(), expected, "walk layer={layer} block={block}");
+                    assert_eq!(span.take(), expected, "span layer={layer} block={block}");
+                }
+            }
+        }
+    }
+
+    /// The interleaved transform from a start layer, whose deep pass and
+    /// small-transform path walk the twiddles, is byte-identical to the
+    /// scalar reference (span sums): shapes with fused and single top
+    /// layers, a fused deep pass ending on single layers, sub-groups whose
+    /// first deep layer is already a half-width one, and start layers 0..=2
+    /// and 4, at 1, 4 and 7 threads (the thread count, rounded up to a power
+    /// of two, moves the top/deep split and which deep passes hand out their
+    /// blocks as tasks, and above one thread the blocks of a top pass run as
+    /// one region).
+    #[test]
+    fn interleaved_from_layer_matches_scalar() {
+        let mut rng = Rng::new(0x5CED);
+        for threads in [1usize, 4, 7] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            for (log_d, num_ntts, start_layer) in [
+                (8usize, 2usize, 0usize),
+                (10, 4, 1),
+                (12, 1, 1),
+                (13, 2, 2),
+                (14, 16, 1),
+                (15, 8, 1),
+                (16, 16, 1),
+                // At 4 threads the deep pass of the last four shapes hands out
+                // its sub-groups' blocks as tasks of their own (see
+                // `DEEP_SPLIT_MIN_BYTES`), at 7 threads that of the last two;
+                // this one starts below the top layers.
+                (16, 16, 4),
+            ] {
+                let ntt = AdditiveNttF128::standard(log_d);
+                let original = rand_vec(&mut rng, (1 << log_d) * num_ntts);
+                let mut expect = original.clone();
+                ntt.forward_transform_interleaved_scalar_from_layer(
+                    &mut expect,
+                    num_ntts,
+                    start_layer,
+                );
+                let mut got = original.clone();
+                pool.install(|| {
+                    ntt.forward_transform_interleaved_from_layer(&mut got, num_ntts, start_layer)
+                });
+                assert!(
+                    got == expect,
+                    "log_d={log_d} num_ntts={num_ntts} start={start_layer} threads={threads}"
                 );
             }
         }

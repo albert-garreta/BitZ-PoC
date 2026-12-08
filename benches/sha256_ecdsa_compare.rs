@@ -279,6 +279,18 @@ struct BitzDetails {
     ligerito_profile: String,
     phases_seconds: Vec<(String, f64)>,
     verify_phases_seconds: Vec<(String, f64)>,
+    /// The warm-up proof's encoded length by part (`Sha256EcdsaProof::size_breakdown`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size_parts: Option<Vec<(String, usize)>>,
+    /// Round 1's grinding nonce under a reduced modulus (Strategy 2): the
+    /// smallest valid nonce, so the search hashed `nonce + 1` candidates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    round1_nonce: Option<u64>,
+    /// The opening's proof-of-work searches while proving
+    /// (`bitz::take_grind_clock`): milliseconds, candidates hashed and
+    /// searches, for the native schedule and the Ligerito challenges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grind_clock: Option<Value>,
     security: Value,
     circuit: Value,
 }
@@ -327,6 +339,13 @@ struct ResultRecord<'a, D> {
     method: &'a str,
     /// Concrete opening provenance for benchmark artifacts.
     opener: &'a str,
+    /// The projection modulus is split ([`bitz::piop::spartan::ecdsa_sha256`]'s
+    /// `with_split_modulus`): `q ∈ [2^125, 2^126)`, row weights in halves.
+    split_modulus: bool,
+    /// Strategy 2 (`with_reduced_modulus`): `q_1 ∈ [2^125, 2^126)` for the
+    /// PIOP, Round 1 re-projects the claim to `q_2` below the opening's
+    /// no-wrap bound, one batch of grand products.
+    reduce_modulus: bool,
     /// The statement's curve and the exact verifier circuit this row ran,
     /// so no two rows are compared without the runner checking both.
     curve: &'a str,
@@ -366,7 +385,9 @@ fn result_record<'a, D>(
         schema: "bitz/sha256-ecdsa-compare/v1",
         timing: args.timing,
         method: &args.method,
-        opener: "bitz",
+        opener: OPENER.get().copied().unwrap_or("bitz"),
+        split_modulus: SPLIT_MODULUS.get().copied().unwrap_or(false),
+        reduce_modulus: REDUCE_MODULUS.get().copied().unwrap_or(false),
         curve: &args.curve,
         circuit_profile,
         zk: false,
@@ -410,6 +431,48 @@ fn emit<D: Serialize>(
 /// The Spartan2 adapter's native P-256 circuit (Bellpepper SHA chunks and a
 /// T256 R1CS verifier); it exists for P-256 only.
 const SPARTAN_CIRCUIT_PROFILE: &str = "sha256-chain-p256/spartan2-t256/v1";
+/// The opener recorded on result rows: `bitz-log` once a dense claim was
+/// opened with BitZ logarithmic.
+static OPENER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+/// Whether the run's relation drew a split modulus (`BITZ_ECDSA_MODULUS=split`).
+static SPLIT_MODULUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// Whether the run's relation reduced its modulus in Round 1
+/// (`BITZ_ECDSA_MODULUS=reduce`).
+static REDUCE_MODULUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// The logarithmic opening's knobs: fold-bit ladder, recursive split, claim
+/// rows, fold commitment floor.
+type LogKnobs = (bitz::bitz::logarithmic::MuLadder, Option<usize>, Option<usize>, Option<usize>);
+
+/// `BITZ_ECDSA_OPENER=log` opens the dense claim (2^8 compressions and up)
+/// with BitZ logarithmic in one merged Ligerito run; `BITZ_ECDSA_LOG_MU`
+/// sets the fold bits' ladder (default `lad:5:3:3:7`), `BITZ_ECDSA_LOG_A`
+/// the recursive split, `BITZ_ECDSA_LOG_T` the claim grid's rows and
+/// `BITZ_ECDSA_LOG_MIN` the fold commitment's floor. Unset or `bitz`: the
+/// folds.
+fn log_opening(target: usize) -> Result<Option<LogKnobs>> {
+    match std::env::var("BITZ_ECDSA_OPENER").as_deref() {
+        Err(_) | Ok("bitz") | Ok("structured") => Ok(None),
+        Ok("log") | Ok("structured-log") => {
+            let request =
+                std::env::var("BITZ_ECDSA_LOG_MU").unwrap_or_else(|_| "lad:5:3:3:7".into());
+            let ladder = bitz::bitz::logarithmic::MuLadder::parse(&request, target)
+                .map_err(|e| format!("BITZ_ECDSA_LOG_MU={request}: {e}"))?;
+            let knob = |name: &str| -> Result<Option<usize>> {
+                match std::env::var(name) {
+                    Ok(value) => Ok(Some(value.parse::<usize>().map_err(|e| format!("{name}={value}: {e}"))?)),
+                    Err(_) => Ok(None),
+                }
+            };
+            Ok(Some((ladder, knob("BITZ_ECDSA_LOG_A")?, knob("BITZ_ECDSA_LOG_T")?, knob("BITZ_ECDSA_LOG_MIN")?)))
+        }
+        Ok(other) => Err(format!(
+            "BITZ_ECDSA_OPENER={other}: expected bitz, log, structured or structured-log"
+        )
+        .into()),
+    }
+}
+
 fn bitz(args: &Args, fixture: &Fixture, mode: OuterMode) -> Result<()> {
     let statement = statement(fixture);
     // The campaign runner selects the opener rate per case through
@@ -417,10 +480,82 @@ fn bitz(args: &Args, fixture: &Fixture, mode: OuterMode) -> Result<()> {
     let ligerito_profile =
         std::env::var("BITZ_LIG_PROFILE").unwrap_or_else(|_| "default-by-target".into());
     let circuit = args.circuit();
+    let log = log_opening(args.target as usize)?;
+    // `BITZ_ECDSA_OPENER=structured` (or `structured-log`): the structured
+    // opening past 2^7 compressions (the relation's default there is the
+    // dense one), with BitZ logarithmic for `structured-log`.
+    let structured = matches!(
+        std::env::var("BITZ_ECDSA_OPENER").as_deref(),
+        Ok("structured") | Ok("structured-log")
+    );
     let (prepared, setup_ms) = setup(args.timing, || {
         prepare_sha256_ecdsa_on(circuit, args.exponent(), args.target, mode)
             .and_then(|p| p.with_ligerito(common::ligerito_selection(args.target as usize)))
+            .and_then(|p| {
+                // Every opening knob applies past 2^7 compressions only (the
+                // 2^7 row stays the paper's structured opening).
+                if !p.uses_dense_opening() {
+                    return Ok(p);
+                }
+                let mut label = "bitz";
+                let p = if structured {
+                    label = "bitz-structured";
+                    let p = p.with_structured_opening()?;
+                    // `BITZ_ECDSA_STRUCTURED_T`: the structured grids' rows.
+                    match std::env::var("BITZ_ECDSA_STRUCTURED_T") {
+                        Ok(rows) => p.with_structured_rows(rows.parse().map_err(|e| {
+                            Sha256EcdsaError(format!("BITZ_ECDSA_STRUCTURED_T={rows}: {e}"))
+                        })?)?,
+                        Err(_) => p,
+                    }
+                } else {
+                    p
+                };
+                // `BITZ_ECDSA_DENSE_T`: the dense opening's claim rows (plain folds).
+                let p = match std::env::var("BITZ_ECDSA_DENSE_T") {
+                    Ok(rows) if !structured && log.is_none() => {
+                        label = "bitz";
+                        p.with_dense_claim_rows(rows.parse().map_err(|e| Sha256EcdsaError(format!("BITZ_ECDSA_DENSE_T={rows}: {e}")))?)?
+                    }
+                    _ => p,
+                };
+                let p = match log {
+                    Some((ladder, a, rows, floor)) => {
+                        label = if structured { "bitz-structured-log" } else { "bitz-log" };
+                        let p = match rows {
+                            Some(rows) if !structured => p.with_dense_claim_rows(rows)?,
+                            _ => p,
+                        };
+                        let p = p.with_log_opening(ladder, a)?;
+                        match floor {
+                            Some(floor) => p.with_log_floor(floor)?,
+                            None => p,
+                        }
+                    }
+                    None => p,
+                };
+                let _ = OPENER.set(label);
+                Ok(p)
+            })
+            // `BITZ_ECDSA_MODULUS=split`: the projection modulus from
+            // `[2^125, 2^126)`, the opening's row weights in halves (every size).
+            .and_then(|p| {
+                let p = match std::env::var("BITZ_ECDSA_MODULUS").as_deref() {
+                    Ok("split") => p.with_split_modulus()?,
+                    Ok("reduce") => p.with_reduced_modulus()?,
+                    Ok("default") | Err(_) => p,
+                    Ok(other) => {
+                        return Err(Sha256EcdsaError(format!(
+                            "BITZ_ECDSA_MODULUS={other}: expected split, reduce or default"
+                        )));
+                    }
+                };
+                let _ = SPLIT_MODULUS.set(p.split_modulus());
+                let _ = REDUCE_MODULUS.set(p.reduce_modulus());
+                Ok(p)
+            })
     })?;
+
     let security = prepared.security()?;
     for trial in 0..=args.reps {
         let recording = TrialTiming::start(args.timing)?;
@@ -430,6 +565,10 @@ fn bitz(args: &Args, fixture: &Fixture, mode: OuterMode) -> Result<()> {
         let hint = timed!(recording, "benchmark:commit")
             .in_scope(|| commit_sha256_ecdsa(&prepared, &witness))?;
         let mut prover_transcript = Blake3Transcript::new();
+        // The warm-up proof records the prover's size marks (a few per
+        // proof) for its size breakdown; the timed samples record none.
+        bitz::bitz::record_size_marks(trial == 0);
+        let _ = bitz::bitz::take_grind_clock();
         let proof = timed!(recording, "benchmark:protocol").in_scope(|| {
             prove_sha256_ecdsa(
                 &mut prover_transcript,
@@ -440,6 +579,13 @@ fn bitz(args: &Args, fixture: &Fixture, mode: OuterMode) -> Result<()> {
                 4,
             )
         })?;
+        let size_marks = bitz::bitz::take_size_marks();
+        bitz::bitz::record_size_marks(false);
+        let [native_grind, flock_grind, _] = bitz::bitz::take_grind_clock();
+        let grind_clock = json!({
+            "native_ms": native_grind.nanos as f64 / 1e6, "native_hashes": native_grind.hashes, "native_searches": native_grind.searches,
+            "flock_ms": flock_grind.nanos as f64 / 1e6, "flock_hashes": flock_grind.hashes, "flock_searches": flock_grind.searches,
+        });
         drop(e2e);
         let codec = timed!(recording, "benchmark:codec");
         let proof_bytes = proof.to_bytes();
@@ -471,6 +617,18 @@ fn bitz(args: &Args, fixture: &Fixture, mode: OuterMode) -> Result<()> {
             .map_err(|e| -> Box<dyn Error> { e.into() })
         })?;
         let timings = recording.finish()?;
+        let size_parts = if trial == 0 {
+            let parts = proof
+                .size_breakdown(prepared.ligerito_configuration().extension(), &size_marks)
+                .ok_or("proof size breakdown: marks or Ligerito proof do not parse")?;
+            let accounted: usize = parts.iter().map(|(_, bytes)| bytes).sum();
+            if accounted != object_bytes {
+                return Err(format!("proof size breakdown: {accounted} of {object_bytes} bytes").into());
+            }
+            Some(parts)
+        } else {
+            None
+        };
         let witness_ms = timings.ms("benchmark:witness");
         let commit_ms = timings.ms("benchmark:commit");
         let protocol_ms = timings.ms("benchmark:protocol");
@@ -516,8 +674,16 @@ fn bitz(args: &Args, fixture: &Fixture, mode: OuterMode) -> Result<()> {
                     ligerito_profile: ligerito_profile.clone(),
                     phases_seconds: phases,
                     verify_phases_seconds: verify_phases,
+                    size_parts,
+                    round1_nonce: proof.round1_nonce(),
+                    grind_clock: Some(grind_clock),
                     security: json!({"model": "round-by-round-economic", "economic_bits": security.compute_economic_security_bits(),
-                    "statistical_bits_lower_bound": security.compute_statistical_security_bits(), "projection_bits": 113,
+                    "statistical_bits_lower_bound": security.compute_statistical_security_bits(), "projection_bits": prepared.projection_bits(),
+                    // Each challenge block: raw soundness bits, proof-of-work bits (rounded up to whole bits, then as
+                    // executed: Round 1's prime draw asks for a fraction), occurrences per proof.
+                    "blocks": security.blocks.iter().map(|b| json!({"label": b.label, "raw_bits": -b.failure_probability_bound.log2(),
+                        "grinding_bits": b.grinding_bits, "difficulty_bits": b.difficulty.bits(),
+                        "occurrences": b.max_occurrences})).collect::<Vec<_>>(),
                     "ligerito": common::ligerito_report(prepared.ligerito_configuration(), prepared.ligerito_configuration().round0(args.target)?) }),
                     circuit: json!({"profile": circuit.profile(), "curve": circuit.curve().name,
                     "verifier_witness_bits": circuit.witness_bits(), "verifier_rows": circuit.r1cs_rows(),
@@ -728,6 +894,9 @@ mod reporting_tests {
                 ligerito_profile: "custom:1:4".into(),
                 phases_seconds: vec![("commit".into(), 0.003)],
                 verify_phases_seconds: vec![],
+                size_parts: None,
+                round1_nonce: None,
+                grind_clock: None,
                 security: json!({"bits":100}),
                 circuit: json!({}),
             },

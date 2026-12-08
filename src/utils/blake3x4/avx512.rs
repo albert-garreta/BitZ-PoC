@@ -190,7 +190,7 @@ pub(super) unsafe fn first_pow_nonce(
     prefix: &[u8],
     start: u64,
     end: u64,
-    bits: u32,
+    target: super::PowTarget,
 ) -> Option<u64> {
     debug_assert!(prefix.len() <= super::MAX_PREFIX_LEN && prefix.len() % 4 == 0);
     let mut words = [0u32; super::MAX_PREFIX_LEN / 4];
@@ -204,17 +204,17 @@ pub(super) unsafe fn first_pow_nonce(
         match words.len() {
             4 => {
                 let prepared = Prepared::new::<4>(words);
-                scan(prefix, start, end, bits, |base| {
+                scan(prefix, start, end, target, |base| {
                     prepared.first_words::<4>(base)
                 })
             }
             8 => {
                 let prepared = Prepared::new::<8>(words);
-                scan(prefix, start, end, bits, |base| {
+                scan(prefix, start, end, target, |base| {
                     prepared.first_words::<8>(base)
                 })
             }
-            _ => scan(prefix, start, end, bits, |base| {
+            _ => scan(prefix, start, end, target, |base| {
                 compress_first_words(words, base)
             }),
         }
@@ -226,13 +226,17 @@ unsafe fn scan(
     prefix: &[u8],
     start: u64,
     end: u64,
-    bits: u32,
+    target: super::PowTarget,
     compress: impl Fn(u64) -> __m512i,
 ) -> Option<u64> {
-    // Hash bytes are tested most-significant-bit first, but compression words
-    // are little endian. Swap the zero-bit mask into compression word order.
+    let lanes = target.lanes();
+    // A first word that meets the target has at least the leading zero bits
+    // of the largest one it admits (`lanes.last`): one test keeps those
+    // lanes, and each kept lane is settled on its word. Hash bytes are tested
+    // most-significant-bit first, but compression words are little endian:
+    // swap the zero-bit mask into compression word order.
     let mask = u32::MAX
-        .checked_shl(32 - bits.min(32))
+        .checked_shl(32 - lanes.last.leading_zeros())
         .unwrap_or(0)
         .swap_bytes();
     let mask = _mm512_set1_epi32(mask as i32);
@@ -242,17 +246,24 @@ unsafe fn scan(
         // therefore every nonce addition is in range, including near u64::MAX.
         let hashes = compress(base);
         let mut candidates = _mm512_testn_epi32_mask(hashes, mask);
-        while candidates != 0 {
-            let nonce = base + u64::from(candidates.trailing_zeros());
-            if bits <= 32 || super::pow_ok(prefix, nonce, bits) {
-                return Some(nonce);
+        if candidates != 0 {
+            let mut words = [0u32; LANES];
+            // SAFETY: `words` has exactly 64 writable bytes and needs no
+            // alignment.
+            unsafe { _mm512_storeu_si512(words.as_mut_ptr().cast(), hashes) };
+            while candidates != 0 {
+                let lane = candidates.trailing_zeros() as usize;
+                let nonce = base + lane as u64;
+                if lanes.admits(words[lane], prefix, nonce, target) {
+                    return Some(nonce);
+                }
+                candidates &= candidates - 1;
             }
-            candidates &= candidates - 1;
         }
         base += LANES as u64;
     }
     // Includes empty/reversed ranges and the final zero to fifteen nonces.
-    (base..end).find(|&nonce| super::pow_ok(prefix, nonce, bits))
+    (base..end).find(|&nonce| super::pow_ok(prefix, nonce, target))
 }
 
 /// Benchmark oracle: the original complete seven-round compression.
@@ -262,7 +273,7 @@ pub(super) unsafe fn first_pow_nonce_generic(
     prefix: &[u8],
     start: u64,
     end: u64,
-    bits: u32,
+    target: super::PowTarget,
 ) -> Option<u64> {
     let mut words = [0u32; super::MAX_PREFIX_LEN / 4];
     for (word, bytes) in words.iter_mut().zip(prefix.chunks_exact(4)) {
@@ -270,7 +281,7 @@ pub(super) unsafe fn first_pow_nonce_generic(
     }
     let words = &words[..prefix.len() / 4];
     unsafe {
-        scan(prefix, start, end, bits, |base| {
+        scan(prefix, start, end, target, |base| {
             compress_first_words(words, base)
         })
     }
@@ -287,13 +298,13 @@ mod tests {
         }
         for len in [16, 32] {
             let prefix: Vec<_> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
-            for bits in [33, 64, 128, 256, 257] {
+            for bits in [33u32, 64, 128, 256, 257] {
                 for (start, end) in [(3, 52), (u64::MAX - 49, u64::MAX)] {
                     let expected = (start..end).find(|&n| super::super::pow_ok(&prefix, n, bits));
                     // Force every SIMD lane through the full-hash fallback.
                     // SAFETY: AVX512F was checked and scan bounds each batch.
                     let actual =
-                        unsafe { scan(&prefix, start, end, bits, |_| _mm512_setzero_si512()) };
+                        unsafe { scan(&prefix, start, end, bits.into(), |_| _mm512_setzero_si512()) };
                     assert_eq!(actual, expected, "len {len} bits {bits} start {start}");
                 }
             }

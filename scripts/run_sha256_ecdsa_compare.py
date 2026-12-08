@@ -29,7 +29,11 @@ DEFAULT_METHODS = ["bitz-split", "binius64", "binius64-ligerito"]
 METHODS = ["bitz-split", "bitz-all", "spartan-mc", "binius64", "binius64-ligerito"]
 # Ligerito profile per BitZ case: custom:1:4 = Johnson rate 1/2, custom:3:4 = rate 1/8.
 DEFAULT_BITZ_PROFILES = ["custom:1:4", "custom:3:4"]
-PROFILE_RATES = {"custom:1:4": 1, "custom:3:4": 3}
+PROFILE_RATES = {**{f"custom:{r}:4": r for r in range(1, 11)},
+                 # Unique decoding with fold grinding: the profile family that reaches 128 bits.
+                 **{f"udrg:{r}:4": r for r in (1, 3, 4, 5, 6, 7, 8, 9, 10)},
+                 # Johnson with the Ligerito challenges in GF(2^256): also reaches 128 bits.
+                 **{f"ext:{r}:4": r for r in range(1, 11)}}
 DEFAULT_BINIUS_RATES = [1, 3]
 CURVES = ["p256", "secp256k1"]
 FIXTURE_SCHEMAS = {"p256": "bitz/sha256-ecdsa-fixture/standard-p256/v1",
@@ -403,6 +407,13 @@ def run_case(binary, case, args, directory):
         env.pop("BITZ_LIG_PROFILE", None)
         if "ligerito_profile" in case:
             env["BITZ_LIG_PROFILE"] = case["ligerito_profile"]
+        # The dense opening's variant is a campaign choice (--bitz-opener).
+        env.pop("BITZ_ECDSA_OPENER", None)
+        if getattr(args, "bitz_opener", "bitz") != "bitz":
+            env["BITZ_ECDSA_OPENER"] = args.bitz_opener
+        env.pop("BITZ_ECDSA_MODULUS", None)
+        if getattr(args, "bitz_modulus", "default") != "default":
+            env["BITZ_ECDSA_MODULUS"] = args.bitz_modulus
         try:
             returncode, timed_out = run_process(command, stdout=stdout, stderr=stderr, cwd=ROOT,
                                                 preexec_fn=address_space_limit(args.memory_gib),
@@ -490,9 +501,11 @@ def prepare_binius(args, directory):
 
 
 def compatible_manifest(previous, current):
-    return all(previous.get(key) == current.get(key) for key in
+    # Directories from before --bitz-modulus ran the default modulus.
+    defaults = {"bitz_modulus": "default"}
+    return all(previous.get(key, defaults.get(key)) == current.get(key, defaults.get(key)) for key in
                ["binary_sha256", "runner_sha256", "fixtures", "binius64", "ligerito_profile", "binius_log_inv_rate",
-                "timing", "curve"])
+                "timing", "curve", "bitz_opener", "bitz_modulus"])
 
 
 def main():
@@ -515,6 +528,16 @@ def main():
                         help="security targets; the binius64-ligerito gate is fixed at 100, so its cases exist only there")
     parser.add_argument("--bitz-profiles", nargs="+", choices=sorted(PROFILE_RATES), default=DEFAULT_BITZ_PROFILES,
                         help="Ligerito profile per BitZ case: custom:1:4 = rate 1/2, custom:3:4 = rate 1/8")
+    parser.add_argument("--bitz-opener", choices=["bitz", "log", "structured", "structured-log"], default="bitz",
+                        help="BitZ's opening from 2^8 compressions: bitz = the dense opening's integer folds, "
+                             "log = BitZ logarithmic (fold bits committed, one merged Ligerito run), "
+                             "structured = the structured (chained) opening up to 2^7 extended to every size, "
+                             "structured-log = both")
+    parser.add_argument("--bitz-modulus", choices=["default", "split", "reduce"], default="default",
+                        help="BitZ's projection modulus: default = the widest one fold carries (113 bits at most), "
+                             "split = [2^125, 2^126) with the opening's row weights in halves, "
+                             "reduce = [2^125, 2^126) for the PIOP and Round 1 re-projecting the claim to a prime "
+                             "below the opening's no-wrap bound (Strategy 2)")
     parser.add_argument("--binius-rates", nargs="+", type=int, choices=[1, 2, 3], default=None,
                         help="log inverse rate per Binius-family case: 1 = rate 1/2, 3 = rate 1/8")
     parser.add_argument("--threads", nargs="+", type=int, default=[1, 10])
@@ -544,6 +567,10 @@ def main():
         return 0 if matched else 1
     if os.environ.get("BITZ_LIG_PROFILE"):
         parser.error("unset BITZ_LIG_PROFILE: the runner selects it per case (--bitz-profiles)")
+    if os.environ.get("BITZ_ECDSA_OPENER"):
+        parser.error("unset BITZ_ECDSA_OPENER: the runner sets it from --bitz-opener")
+    if os.environ.get("BITZ_ECDSA_MODULUS"):
+        parser.error("unset BITZ_ECDSA_MODULUS: the runner sets it from --bitz-modulus")
     if args.timing == "wall-clock" and args.with_binius64:
         parser.error("--timing wall-clock supports --methods bitz-split bitz-all spartan-mc")
     if args.exponents and any(i not in range(3, 17) for i in args.exponents):
@@ -568,6 +595,8 @@ def main():
     # Profiles are pinned per case (recorded in each case and row); the
     # manifest-level value only guards resumption against runner-policy drift.
     manifest["ligerito_profile"] = "per-case:" + ",".join(args.bitz_profiles)
+    manifest["bitz_opener"] = args.bitz_opener
+    manifest["bitz_modulus"] = args.bitz_modulus
     manifest["fixtures"] = prepare_fixtures(args, directory, binary, spartan_splits)
     if args.with_binius64:
         manifest["binius64"] = prepare_binius(args, directory)
@@ -600,8 +629,19 @@ def main():
     jobs = list(cases(args.curve, spartan_splits, args.methods, args.targets, sorted(set(args.threads)), sorted(set(args.seeds)),
                       bitz_profiles=args.bitz_profiles, binius_rates=sorted(set(args.binius_rates))))
     for case in jobs:
-        if not case["method"].startswith("binius64"):
-            case["timing"] = args.timing
+        # The isolated Binius64 worker always times its phases from in-process spans.
+        case["timing"] = "spans" if case["method"].startswith("binius64") else args.timing
+        # BitZ logarithmic replaces the dense opening only: from 2^8
+        # compressions (below, the structured opening runs and is labelled bitz).
+        if args.bitz_modulus == "split" and case["method"].startswith("bitz"):
+            # Every row of the run must report the split modulus.
+            case["split_modulus"] = True
+        if args.bitz_modulus == "reduce" and case["method"].startswith("bitz"):
+            # Strategy 2: every row must report Round 1's reduced modulus.
+            case["reduce_modulus"] = True
+        if args.bitz_opener != "bitz" and case["method"].startswith("bitz") and case["log_compressions"] >= 8:
+            case["opener"] = {"log": "bitz-log", "structured": "bitz-structured",
+                              "structured-log": "bitz-structured-log"}[args.bitz_opener]
     (directory / "requested_cases.json").write_text(json.dumps(jobs, indent=2)+"\n")
     complete = True
     for case in jobs:

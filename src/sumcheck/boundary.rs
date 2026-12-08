@@ -188,7 +188,7 @@ impl<D: GrindingDomain> RoundBoundaryPolicy for VerifierGrindingRoundBoundary<'_
 
 fn validate_grinding_configuration<D: GrindingDomain>(bits: u32) -> Result<(), SumcheckError> {
     if !(1..=MAX_GRINDING_BITS).contains(&bits) {
-        return Err(GrindingError::InvalidDifficulty { bits }.into());
+        return Err(GrindingError::InvalidDifficulty { bits: bits.into() }.into());
     }
     if D::DOMAIN.is_empty() {
         return Err(GrindingError::EmptyDomain.into());

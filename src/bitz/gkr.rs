@@ -32,9 +32,12 @@ pub(crate) type Point = VecDeque<Gf>;
 pub(crate) enum Weighing {
     /// Every slot multiplies by its column weight.
     Off,
-    /// The first fused in-tree round multiplies the left half by `eq_c`,
-    /// in place of its slots' own multiplies, and the in-tree rounds after
-    /// it skip them — on layers [`weighable`] by their point.
+    /// The first fused in-tree round for which weighing pays
+    /// ([`weighing_pays`]) multiplies the left half by `eq_c`, in place of
+    /// its slots' own multiplies (on few threads the layer's first round
+    /// already does, as it forms them, when weighing pays from it), and the
+    /// in-tree rounds after it skip them — on layers [`weighable`] by their
+    /// point.
     On,
     /// The left half arrives multiplied by `eq_c` already.
     Carried,
@@ -51,18 +54,6 @@ pub(crate) fn weighable(external: &[Gf], s: usize) -> bool {
         && external[..s]
             .iter()
             .all(|&z| z != Gf::zero() && z != Gf::one())
-}
-
-/// Cost gate for starting to carry column weights. Each subsequent tree
-/// round saves two multiplies per slot; removing the weights costs one
-/// multiply per column and a scalar inverse. Reserve 256 scalar operations
-/// for the inverse and bookkeeping (the inverse uses 127 squares and ten
-/// multiplies). This is a performance heuristic, independent of soundness.
-pub(crate) fn carrying_worthwhile(s: usize, subsequent_tree_rounds: usize) -> bool {
-    let columns = 1usize.checked_shl(s as u32).unwrap_or(usize::MAX);
-    let rows = 1usize.checked_shl(subsequent_tree_rounds as u32).unwrap_or(usize::MAX);
-    let saved = columns.saturating_mul(rows - 1).saturating_mul(2);
-    s > 0 && subsequent_tree_rounds > 0 && saved > columns.saturating_add(256)
 }
 
 /// The GKR prover's message interface. A composition may use its own
@@ -116,6 +107,62 @@ impl GkrVerifierTranscript for VerifierState<'_> {
     fn close_challenge(&mut self) -> Option<Gf> {
         self.native_scalar(super::grinding::Stage::GkrClose).ok()
     }
+}
+
+/// `1/x` for every entry (none zero): one inversion and `3(n − 1)`
+/// multiplies.
+fn batch_inverse(xs: &[Gf]) -> Vec<Gf> {
+    let mut prefix = Vec::with_capacity(xs.len());
+    let mut acc = Gf::one();
+    for &x in xs {
+        prefix.push(acc);
+        acc = acc * x;
+    }
+    let mut inv = acc.inverse_or_zero();
+    let mut out = vec![Gf::zero(); xs.len()];
+    for i in (0..xs.len()).rev() {
+        out[i] = inv * prefix[i];
+        inv = inv * xs[i];
+    }
+    out
+}
+
+/// The field inversion that taking the column weights out of a left half
+/// costs besides its multiply per column (127 squarings and ten multiplies
+/// in a chain), counted in multiplies of a pass.
+const UNWEIGH_INVERSION: usize = 256;
+
+/// Whether an in-tree round of `slots` slots should start to carry the
+/// `columns` column weights in its left half: the in-tree rounds after it
+/// have `slots − columns` slots between them, each two multiplies cheaper
+/// on a weighted half, and the weights come out again at the first column
+/// round for one multiply per column and an inversion. An operation count,
+/// not a measured threshold; either answer gives the same proof.
+pub(super) fn weighing_pays(slots: usize, columns: usize) -> bool {
+    2 * slots.saturating_sub(columns) > columns + UNWEIGH_INVERSION
+}
+
+/// The most threads at which a layer's first round, which has no fold
+/// pending, stores its left half weighted ([`kernels::round_sums_weigh`])
+/// instead of leaving that to the fused round after it: the stores write
+/// back the left half that the round only reads, and the round after it
+/// saves two multiplies per slot. The rounds of levels 4 and up at
+/// `n = 24..28` took 8-12 % less at 1 and 2 threads, 2-8 % less at 4 and,
+/// at 5, 2-8 % less at `n = 26` and 3 % less in level 4 at `n = 28` (the
+/// prove 0.1-1.3 % less); at 6 threads the large levels gained or lost
+/// from run to run, and on all 18 cores, where they are memory-bound, they
+/// lost 6 %. Measured on an Apple M5 Pro (6 performance and 12 slower
+/// cores); a wrong value costs speed only.
+pub(crate) const WEIGH_FIRST_ROUND_MAX_THREADS: usize = 5;
+
+/// Whether the first round of a layer should weigh its left half, by the
+/// width of the pool it runs in.
+fn weigh_first_round() -> bool {
+    #[cfg(feature = "parallel")]
+    let threads = rayon::current_num_threads();
+    #[cfg(not(feature = "parallel"))]
+    let threads = 1;
+    threads <= WEIGH_FIRST_ROUND_MAX_THREADS
 }
 
 /// The batched product tree: leaves at the bottom, `groups` roots at the
@@ -232,9 +279,7 @@ pub(crate) fn prove_layer_tensor(
 fn fold_halves(v: &mut [Gf], rho: Gf) {
     let half = v.len() / 2;
     let (lo, hi) = v.split_at_mut(half);
-    for (a, &b) in lo.iter_mut().zip(hi.iter()) {
-        *a = *a + rho * (b - *a);
-    }
+    kernels::fold_into(lo, hi, &rho);
 }
 
 /// The dense rounds from round `first` on, each round's fold deferred into
@@ -245,8 +290,9 @@ fn fold_halves(v: &mut [Gf], rho: Gf) {
 /// hold `2^{total − first + 1}` entries each (the unfolded table), else
 /// `2^{total − first}`. The folded tables occupy the prefixes. With
 /// `weighing`, the in-tree rounds keep the column weights in the left half
-/// (it arrives so when `Carried`), and the first column round divides them
-/// back out of its `2^s` entries.
+/// (it arrives so when `Carried`), and the first column round takes them
+/// back out of its `2^s` entries, up to one scalar that the messages and
+/// the final left value absorb.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_dense_rounds(
     ps: &mut impl GkrProverTranscript,
@@ -276,10 +322,24 @@ pub(crate) fn prove_dense_rounds(
     let one = [Gf::one()];
     let may_weigh = weighing != Weighing::Off && weighable(&external, s);
     let mut weighted = weighing == Weighing::Carried;
-    let mut left_normalization = None;
-    assert!(!weighted || may_weigh, "a weighted left half on a layer that cannot carry weights");
+    assert!(
+        !weighted || may_weigh,
+        "a weighted left half on a layer that cannot carry weights"
+    );
+    // Once the weights are out, the left half holds its values times a
+    // scalar; this is the inverse of that scalar.
+    let mut left_scale: Option<Gf> = None;
+    // Two rounds per pass ([`kernels::double`]): the challenge drawn before
+    // `pending` while both wait to be folded, whether the round at hand was
+    // sent by the window before it, and the windows of this layer so far.
+    let mut older: Option<Gf> = None;
+    let mut sent = false;
+    let mut windows = 0usize;
 
     for (round, z) in point.into_iter().enumerate().skip(first) {
+        if std::mem::take(&mut sent) {
+            continue;
+        }
         let remaining = total - 1 - round;
         let h = 1usize << remaining;
         let in_tree = s > 0 && remaining >= s;
@@ -294,17 +354,72 @@ pub(crate) fn prove_dense_rounds(
                 mle_r = &mut mle_r[..2 * h];
             }
             assert_eq!(mle_l.len(), eq_c.len());
-            // Complementary equality weights have a common product:
-            // eq_c[i] * eq_c[n-1-i] = product_j z_j(1-z_j) = c.
-            // Multiplying by the reversed table leaves c times the plain
-            // left half. Keep 1/c in the message factor, then normalize
-            // only the terminal left value. This replaces the serial batch
-            // inversion with one independent multiply per column.
-            let inverse = (eq_c[0] * eq_c[eq_c.len() - 1]).inverse_or_zero();
-            kernels::multiply_reversed_in_place(mle_l, &eq_c);
-            factor = factor * inverse;
-            left_normalization = Some(inverse);
+            // A column and its complement take `z_j` in one weight and
+            // `1 − z_j` in the other for every coordinate `j`, so
+            // `eq_c[c]·eq_c[!c]` is the same `p = Π z_j(1 − z_j)` for every
+            // column `c`. Multiplying by the reversed table leaves `p` times
+            // the plain left half: independent multiplies and one inversion,
+            // where inverting the weights themselves is a serial chain. The
+            // round sums are linear in the left half, so `1/p` goes into
+            // `factor` and, at the end, into the left value. (`weighable`
+            // keeps `p` nonzero.)
+            let scale = (eq_c[0] * eq_c[eq_c.len() - 1]).inverse_or_zero();
+            kernels::multiply_reversed(mle_l, &eq_c);
+            factor = factor * scale;
+            left_scale = Some(scale);
             weighted = false;
+        }
+
+        // This round and the next in one pass over a large table: both
+        // in-tree with an in-tree round after them (whose pass folds the two
+        // challenges), neither sending its value at one (that needs a ninth
+        // node sum), a fold pending, and the left half carrying the column
+        // weights or taking them in this pass (by the fused round's rule,
+        // [`weighing_pays`]).
+        if let Some(rho) = pending
+            && s > 0
+            && remaining >= s + 2
+            && z != Gf::zero()
+            && external[remaining - 1] != Gf::zero()
+            && (weighted || may_weigh && weighing_pays(h, eq_c.len()))
+            && kernels::double::opens(mle_l.len(), windows)
+        {
+            let z_next = external[remaining - 1];
+            // Both rounds' eq weight without its two top factors.
+            let eq_y = eq_table(&external[s..remaining - 1]);
+            let weights = kernels::Weights {
+                eq_c: &eq_c,
+                eq_y: &eq_y,
+            };
+            let left = if weighted {
+                kernels::Left::Weighted
+            } else {
+                kernels::Left::Weigh
+            };
+            weighted = true;
+            let folds = match older.take() {
+                Some(ra) => kernels::double::Pending::Two(ra, rho),
+                None => kernels::double::Pending::One(rho),
+            };
+            let grid = kernels::double::window_pass(mle_l, mle_r, folds, weights, left);
+            // Both challenges stay pending over the `2h` folded entries.
+            mle_l = &mut mle_l[..2 * h];
+            mle_r = &mut mle_r[..2 * h];
+            let (sum_endpoint, sum_inf) = grid.this_round(z_next);
+            ps.write_pair([factor * sum_endpoint, factor * sum_inf]);
+            let r = ps.challenge();
+            next_point.push_back(r);
+            factor = factor * eq_factor(r, z);
+            let (sum_endpoint, sum_inf) = grid.next_round(r);
+            ps.write_pair([factor * sum_endpoint, factor * sum_inf]);
+            let r_next = ps.challenge();
+            next_point.push_back(r_next);
+            factor = factor * eq_factor(r_next, z_next);
+            older = Some(r);
+            pending = Some(r_next);
+            sent = true;
+            windows += 1;
+            continue;
         }
 
         // At z = 0 the incoming claim determines the value at zero, so send
@@ -326,6 +441,13 @@ pub(crate) fn prove_dense_rounds(
         };
 
         let (sum_endpoint, sum_inf) = match pending.take() {
+            // The two challenges of the window before: both folds in this
+            // pass, in-tree, on the window's weighted left half.
+            Some(rb) if older.is_some() => {
+                debug_assert!(weighted && in_tree && mle_l.len() == 8 * h);
+                let ra = older.take().expect("a window's first challenge");
+                kernels::double::fold2_round(mle_l, mle_r, ra, rb, weights, send_one)
+            }
             Some(rho) => {
                 debug_assert_eq!(mle_l.len(), 4 * h);
                 let (q01_l, q23_l) = mle_l.split_at_mut(2 * h);
@@ -336,7 +458,7 @@ pub(crate) fn prove_dense_rounds(
                 let (q2_r, q3_r) = q23_r.split_at(h);
                 let left = if weighted {
                     kernels::Left::Weighted
-                } else if in_tree && may_weigh && carrying_worthwhile(s, remaining - s) {
+                } else if in_tree && may_weigh && weighing_pays(h, eq_c.len()) {
                     weighted = true;
                     kernels::Left::Weigh
                 } else {
@@ -349,9 +471,14 @@ pub(crate) fn prove_dense_rounds(
             None => {
                 debug_assert!(!weighted, "a weighted left half always has a fold pending");
                 debug_assert_eq!(mle_l.len(), 2 * h);
-                let (lo_l, hi_l) = mle_l.split_at(h);
+                let (lo_l, hi_l) = mle_l.split_at_mut(h);
                 let (lo_r, hi_r) = mle_r.split_at(h);
-                kernels::round_sums(lo_l, hi_l, lo_r, hi_r, weights, send_one)
+                if in_tree && may_weigh && weighing_pays(h, eq_c.len()) && weigh_first_round() {
+                    weighted = true;
+                    kernels::round_sums_weigh(lo_l, hi_l, lo_r, hi_r, weights, send_one)
+                } else {
+                    kernels::round_sums(lo_l, hi_l, lo_r, hi_r, weights, send_one)
+                }
             }
         };
         ps.write_pair([factor * sum_endpoint, factor * sum_inf]);
@@ -366,13 +493,14 @@ pub(crate) fn prove_dense_rounds(
         factor = factor * eq_factor(r, z);
     }
     debug_assert!(!weighted, "the column rounds take the weights out");
+    debug_assert!(older.is_none(), "the pass after a window folds both of its challenges");
 
     if let Some(rho) = pending {
         mle_l[0] = mle_l[0] + rho * (mle_l[1] - mle_l[0]);
         mle_r[0] = mle_r[0] + rho * (mle_r[1] - mle_r[0]);
     }
-    if let Some(inverse) = left_normalization {
-        mle_l[0] = mle_l[0] * inverse;
+    if let Some(scale) = left_scale {
+        mle_l[0] = mle_l[0] * scale;
     }
     ps.write_pair([mle_l[0], mle_r[0]]);
     let r = ps.close_challenge();
@@ -410,18 +538,32 @@ pub fn gpgkr_verify(
     Some((point, claim))
 }
 
-fn verify_layer(vs: &mut impl GkrVerifierTranscript, mut claim: Gf, point: Point) -> Option<(Point, Gf)> {
+fn verify_layer(
+    vs: &mut impl GkrVerifierTranscript,
+    mut claim: Gf,
+    point: Point,
+) -> Option<(Point, Gf)> {
     let one = Gf::one();
     let mut prefix = one;
     let mut next_point: Point = VecDeque::new();
 
-    for z in point {
+    // Every round divides by its coordinate, and the whole point is known
+    // before the first round: one inversion for the layer instead of one per
+    // round. A zero coordinate stands as one here; its round takes the other
+    // branch and does not read its inverse.
+    let divisors: Vec<Gf> = point
+        .iter()
+        .map(|&z| if z == Gf::zero() { one } else { z })
+        .collect();
+    let inverses = batch_inverse(&divisors);
+
+    for (z, z_inverse) in point.into_iter().zip(inverses) {
         let [sum_endpoint, suminf] = vs.read_pair()?;
         let (sum0, sum1) = if z == Gf::zero() {
             (claim, sum_endpoint)
         } else {
             let eqjsum0 = (one - z) * sum_endpoint;
-            (sum_endpoint, (claim - eqjsum0) / z)
+            (sum_endpoint, (claim - eqjsum0) * z_inverse)
         };
         let r = vs.challenge()?;
         next_point.push_back(r);
@@ -570,43 +712,86 @@ mod tests {
         }
     }
 
+    /// The reversed weight table takes the column weights out of a row up
+    /// to the scalar `Π z_j(1 − z_j)`.
     #[test]
-    fn complementary_equality_weights_remove_column_weights() {
+    fn reversed_weights_take_the_column_weights_out() {
         let mut state = 0xCA77_1ED0;
         for s in 1..=10 {
-            let coordinates: Vec<_> = (0..s).map(|_| field(&mut state)).collect();
+            let coordinates: Vec<Gf> = (0..s).map(|_| field(&mut state)).collect();
             let weights = eq_table(&coordinates);
-            let constant = coordinates.iter().fold(Gf::one(), |a, &z| a * z * (Gf::one() - z));
-            let inverse = constant.inverse_or_zero();
-            assert_eq!(constant * inverse, Gf::one());
-            let plain: Vec<_> = (0..weights.len()).map(|_| field(&mut state)).collect();
-            let mut carried: Vec<_> = plain.iter().zip(&weights).map(|(&x, &w)| x * w).collect();
-            kernels::multiply_reversed_in_place(&mut carried, &weights);
-            for (i, (&actual, &expected)) in carried.iter().zip(&plain).enumerate() {
-                assert_eq!(weights[i] * weights[weights.len() - 1 - i], constant);
-                assert_eq!(actual * inverse, expected);
+            let product = coordinates
+                .iter()
+                .fold(Gf::one(), |acc, &z| acc * z * (Gf::one() - z));
+            assert_eq!(weights[0] * weights[weights.len() - 1], product, "s={s}");
+            let scale = product.inverse_or_zero();
+            assert_eq!(product * scale, Gf::one());
+            let plain: Vec<Gf> = (0..weights.len()).map(|_| field(&mut state)).collect();
+            let mut row: Vec<Gf> = plain.iter().zip(&weights).map(|(&x, &w)| x * w).collect();
+            kernels::multiply_reversed(&mut row, &weights);
+            for (&got, &want) in row.iter().zip(&plain) {
+                assert_eq!(got * scale, want, "s={s}");
             }
         }
     }
 
+    /// Weighing starts only where the in-tree rounds after it save more
+    /// multiplies than taking the weights out costs.
+    #[test]
+    fn weighing_needs_rounds_that_repay_it() {
+        // No in-tree round follows: nothing to save.
+        assert!(!weighing_pays(1 << 12, 1 << 12));
+        // One follows: `2·2^s` multiplies saved for `2^s` and the inversion.
+        assert!(weighing_pays(1 << 13, 1 << 12));
+        assert!(weighing_pays(1 << 10, 1 << 9));
+        assert!(!weighing_pays(1 << 9, 1 << 8));
+        // Narrow rows need more rounds to repay the inversion.
+        assert!(!weighing_pays(1 << 5, 1 << 2));
+        assert!(weighing_pays(1 << 8, 1 << 2));
+    }
+
+    /// The forest's JIT levels carry the column weights when the layer is
+    /// [`weighable`] and `weighing_pays(2^(s+r), 2^s)`, with `r` in-tree
+    /// rounds after the fold: the gate the Falcon branch called
+    /// `carrying_worthwhile(s, r)`, checked here on its cases.
     #[test]
     fn carrying_gate_requires_amortized_savings() {
-        assert!(!carrying_worthwhile(14, 0));
-        assert!(carrying_worthwhile(14, 1));
-        assert!(!carrying_worthwhile(8, 1));
-        assert!(carrying_worthwhile(9, 1));
-        assert!(!carrying_worthwhile(1, 1));
-        assert!(carrying_worthwhile(1, 7));
-        assert!(!carrying_worthwhile(0, 12));
+        let mut state = 0xC4_7700;
+        let mut gate = |s: usize, r: usize| {
+            let external: Vec<Gf> = (0..s + r + 2).map(|_| field(&mut state)).collect();
+            weighable(&external, s) && weighing_pays(1 << (s + r), 1 << s)
+        };
+        assert!(!gate(14, 0));
+        assert!(gate(14, 1));
+        assert!(!gate(8, 1));
+        assert!(gate(9, 1));
+        assert!(!gate(1, 1));
+        assert!(gate(1, 7));
+        assert!(!gate(0, 12));
     }
 
     /// The dense rounds send the same bytes and reach the same point and
     /// claim whether the column weights ride in the left half or in every
     /// slot: from a plain start, from a half that arrives weighted with a
-    /// fold pending, and when a column coordinate is 0 or 1 (no weighing).
+    /// fold pending at every depth (down to the round before the first
+    /// column round), and when a column coordinate is 0 or 1 (no weighing).
+    /// The larger shapes are the ones where a plain start weighs
+    /// ([`weighing_pays`]).
     #[test]
     fn dense_rounds_weigh_identically() {
-        for (tree, s) in [(1usize, 3usize), (2, 1), (3, 4), (4, 6), (5, 2), (6, 7), (3, 0), (0, 4), (2, 8), (3, 9)] {
+        for (tree, s) in [
+            (1usize, 3usize),
+            (2, 1),
+            (3, 4),
+            (4, 6),
+            (5, 2),
+            (6, 7),
+            (3, 0),
+            (0, 4),
+            (2, 8),
+            (3, 9),
+            (7, 4),
+        ] {
             let total = tree + s;
             for special in [None, Some(Gf::zero()), Some(Gf::one())] {
                 let mut state = 0x9E37_79B9 ^ (tree * 97 + s) as u64;
@@ -615,15 +800,26 @@ mod tests {
                     external[s / 2] = value;
                 }
                 let point: Point = external.iter().rev().copied().collect();
-                let incoming_factor = field(&mut state);
-                let run = |l: &[Gf], r: &[Gf], first: usize, pending: Option<Gf>, weighing: Weighing| {
-                    let (mut l, mut r) = (l.to_vec(), r.to_vec());
-                    let mut ps = build_kernel_prover(b"dense-weigh/v1", b"instance");
-                    let next_point: VecDeque<Gf> = point.iter().take(first).copied().collect();
-                    let (p, claim) =
-                        prove_dense_rounds(&mut ps, point.clone(), &mut l, &mut r, first, pending, incoming_factor, next_point, s, weighing);
-                    (p, claim, ps.finish().narg_string)
-                };
+                let factor = field(&mut state);
+                let run =
+                    |l: &[Gf], r: &[Gf], first: usize, pending: Option<Gf>, weighing: Weighing| {
+                        let (mut l, mut r) = (l.to_vec(), r.to_vec());
+                        let mut ps = build_kernel_prover(b"dense-weigh/v1", b"instance");
+                        let next_point: VecDeque<Gf> = point.iter().take(first).copied().collect();
+                        let (p, claim) = prove_dense_rounds(
+                            &mut ps,
+                            point.clone(),
+                            &mut l,
+                            &mut r,
+                            first,
+                            pending,
+                            factor,
+                            next_point,
+                            s,
+                            weighing,
+                        );
+                        (p, claim, ps.finish().narg_string)
+                    };
                 let label = format!("tree={tree} s={s} special={special:?}");
                 let l: Vec<Gf> = (0..1usize << total).map(|_| field(&mut state)).collect();
                 let r: Vec<Gf> = (0..1usize << total).map(|_| field(&mut state)).collect();
@@ -632,23 +828,208 @@ mod tests {
                     run(&l, &r, 0, None, Weighing::On) == want,
                     "plain start {label}"
                 );
-                if tree == 0 {
-                    continue;
+                // On one thread the first round weighs the left half.
+                #[cfg(feature = "parallel")]
+                {
+                    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+                    assert!(
+                        pool.install(|| run(&l, &r, 0, None, Weighing::On)) == want,
+                        "plain start, one thread {label}"
+                    );
                 }
-                // Exercise every entry depth, including a carried half
-                // arriving immediately before the first column round.
+                // `first` rounds in, the last one's challenge pending:
+                // `2^{total − first + 1}` entries per half, the low `s` index
+                // bits the column. At `first = tree` the first column round
+                // is the next one.
                 for first in 1..=tree {
                     let len = 1usize << (total - first + 1);
                     let (l, r) = (&l[..len], &r[..len]);
                     let rho = field(&mut state);
                     let want = run(l, r, first, Some(rho), Weighing::Off);
-                    assert!(run(l, r, first, Some(rho), Weighing::On) == want, "pending start {first} {label}");
+                    assert!(
+                        run(l, r, first, Some(rho), Weighing::On) == want,
+                        "pending start {first} {label}"
+                    );
                     if weighable(&external, s) {
                         let eq_c = eq_table(&external[..s]);
                         let mask = (1usize << s) - 1;
-                        let weighted: Vec<Gf> = l.iter().enumerate().map(|(i, &x)| eq_c[i & mask] * x).collect();
-                        assert!(run(&weighted, r, first, Some(rho), Weighing::Carried) == want, "carried {first} {label}");
+                        let weighted: Vec<Gf> = l
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &x)| eq_c[i & mask] * x)
+                            .collect();
+                        assert!(
+                            run(&weighted, r, first, Some(rho), Weighing::Carried) == want,
+                            "carried {first} {label}"
+                        );
                     }
+                }
+            }
+        }
+    }
+
+    /// [`prove_dense_rounds`] written with the field's operators only: each
+    /// round folds both halves in full and sums over the flat eq table.
+    #[allow(clippy::too_many_arguments)]
+    fn plain_dense_rounds(
+        ps: &mut ProverState,
+        point: &Point,
+        l: &[Gf],
+        r: &[Gf],
+        first: usize,
+        mut pending: Option<Gf>,
+        mut factor: Gf,
+        mut next_point: VecDeque<Gf>,
+    ) -> (Point, Gf) {
+        let external: Vec<Gf> = point.iter().rev().copied().collect();
+        let total = point.len();
+        let (mut l, mut r) = (l.to_vec(), r.to_vec());
+        let fold = |v: &mut Vec<Gf>, rho: Gf| {
+            let half = v.len() / 2;
+            *v = (0..half).map(|i| v[i] + rho * (v[half + i] - v[i])).collect();
+        };
+        for (round, &z) in point.iter().enumerate().skip(first) {
+            if let Some(rho) = pending.take() {
+                fold(&mut l, rho);
+                fold(&mut r, rho);
+            }
+            let h = 1usize << (total - 1 - round);
+            assert_eq!(l.len(), 2 * h);
+            let eq = eq_table(&external[..total - 1 - round]);
+            let (mut end, mut inf) = (Gf::zero(), Gf::zero());
+            for i in 0..h {
+                let (le, re) = if z == Gf::zero() {
+                    (l[h + i], r[h + i])
+                } else {
+                    (l[i], r[i])
+                };
+                end = end + eq[i] * le * re;
+                inf = inf + eq[i] * (l[h + i] - l[i]) * (r[h + i] - r[i]);
+            }
+            ps.prover_message(&[factor * end, factor * inf]);
+            let c: Gf = ps.native_scalar(crate::bitz::grinding::Stage::GkrRound);
+            next_point.push_back(c);
+            pending = Some(c);
+            factor = factor * eq_factor(c, z);
+        }
+        if let Some(rho) = pending {
+            fold(&mut l, rho);
+            fold(&mut r, rho);
+        }
+        ps.prover_message(&[l[0], r[0]]);
+        let c: Gf = ps.native_scalar(crate::bitz::grinding::Stage::GkrClose);
+        next_point.push_front(c);
+        (next_point, l[0] + c * (r[0] - l[0]))
+    }
+
+    /// The dense rounds send what the plain reference sends, with every
+    /// weighing, from a plain start and with a fold pending, with a zero
+    /// among the in-tree coordinates (rounds that send the value at one,
+    /// also while the left half is weighted), and in pools on both sides
+    /// of [`WEIGH_FIRST_ROUND_MAX_THREADS`]. `(2, 9)` and `(2, 13)` are the
+    /// two-in-tree-round layers that weigh from their first round; at
+    /// `s = 13` the last in-tree round runs in tasks of half a row.
+    #[test]
+    fn dense_rounds_match_a_plain_reference() {
+        for (tree, s) in [
+            (2usize, 9usize),
+            (2, 8),
+            (2, 13),
+            (3, 5),
+            (4, 6),
+            (6, 3),
+            (1, 4),
+            (5, 0),
+            (0, 3),
+        ] {
+            let total = tree + s;
+            // The coordinate set to zero: the first round's, the last
+            // in-tree round's.
+            let zeros = if tree > 0 {
+                vec![None, Some(total - 1), Some(s)]
+            } else {
+                vec![None]
+            };
+            for zero in zeros {
+                let mut state = 0x51_7CC1_B727 ^ (tree * 131 + s) as u64;
+                let mut external: Vec<Gf> = (0..total).map(|_| field(&mut state)).collect();
+                if let Some(j) = zero {
+                    external[j] = Gf::zero();
+                }
+                let point: Point = external.iter().rev().copied().collect();
+                let factor = field(&mut state);
+                let l: Vec<Gf> = (0..1usize << total).map(|_| field(&mut state)).collect();
+                let r: Vec<Gf> = (0..1usize << total).map(|_| field(&mut state)).collect();
+                // The dense rounds with `weighing`, or the reference.
+                let prove = |l: &[Gf],
+                             r: &[Gf],
+                             first: usize,
+                             pending: Option<Gf>,
+                             weighing: Option<Weighing>| {
+                    let mut ps = build_kernel_prover(b"dense-reference/v1", b"instance");
+                    let next_point: VecDeque<Gf> = point.iter().take(first).copied().collect();
+                    let (p, claim) = match weighing {
+                        Some(weighing) => {
+                            let (mut l, mut r) = (l.to_vec(), r.to_vec());
+                            prove_dense_rounds(
+                                &mut ps,
+                                point.clone(),
+                                &mut l,
+                                &mut r,
+                                first,
+                                pending,
+                                factor,
+                                next_point,
+                                s,
+                                weighing,
+                            )
+                        }
+                        None => plain_dense_rounds(
+                            &mut ps, &point, l, r, first, pending, factor, next_point,
+                        ),
+                    };
+                    (p, claim, ps.finish().narg_string)
+                };
+                let mut starts: Vec<(usize, Option<Gf>)> = vec![(0, None)];
+                for first in 1..=tree {
+                    starts.push((first, Some(field(&mut state))));
+                }
+                for (first, pending) in starts {
+                    let len = 1usize << (total - first + usize::from(pending.is_some()));
+                    let (l, r) = (&l[..len], &r[..len]);
+                    let want = prove(l, r, first, pending, None);
+                    let carried = pending.is_some() && weighable(&external, s);
+                    let weighted: Option<Vec<Gf>> = carried.then(|| {
+                        let eq_c = eq_table(&external[..s]);
+                        let mask = (1usize << s) - 1;
+                        l.iter().enumerate().map(|(i, &x)| eq_c[i & mask] * x).collect()
+                    });
+                    let check = |threads: usize| {
+                        let label =
+                            format!("({tree}, {s}) zero={zero:?} first={first} threads={threads}");
+                        for weighing in [Weighing::Off, Weighing::On] {
+                            assert!(
+                                prove(l, r, first, pending, Some(weighing)) == want,
+                                "{weighing:?} {label}"
+                            );
+                        }
+                        if let Some(weighted) = &weighted {
+                            assert!(
+                                prove(weighted, r, first, pending, Some(Weighing::Carried)) == want,
+                                "carried {label}"
+                            );
+                        }
+                    };
+                    #[cfg(feature = "parallel")]
+                    for threads in [1, 2, WEIGH_FIRST_ROUND_MAX_THREADS + 1] {
+                        let pool = rayon::ThreadPoolBuilder::new()
+                            .num_threads(threads)
+                            .build()
+                            .unwrap();
+                        pool.install(|| check(threads));
+                    }
+                    #[cfg(not(feature = "parallel"))]
+                    check(1);
                 }
             }
         }

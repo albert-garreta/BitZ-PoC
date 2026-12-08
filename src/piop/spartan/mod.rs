@@ -56,6 +56,7 @@ pub mod u32_mul;
 pub use mul::{MulError, MulLayout, MulRow, MulWitness, MulWord};
 pub mod u64_bitz;
 pub mod u64_mul;
+pub mod xor_mul_lookup;
 #[cfg(test)]
 #[cfg(test)]
 pub(crate) use crate::sumcheck::outer::native_skip as univariate_skip_native;
@@ -99,7 +100,8 @@ pub use piop::{
     verify_spartan_proof, verify_spartan_univariate_skip_proof, verify_spartan_with_mle_claim,
 };
 pub use profile::{
-    IopInstanceFacts, IopSecurityParams, IopSecurityProfile, Lambda100, Lambda128, Limber112,
+    IopInstanceFacts, IopSecurityParams, IopSecurityProfile, Lambda100, Lambda128,
+    Lambda128TwoPrime, Limber112,
     Limber114, PrimePolicy, ProfileError, ReductionPrimeParams, Sha128ReferenceSchedule,
     SoundnessAccounting, SoundnessTerm,
 };

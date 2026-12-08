@@ -25,6 +25,44 @@ thread_local! {
     static BUFFERS: RefCell<HashMap<u64, Weak<ThreadBuffer>>> = RefCell::new(HashMap::new());
 }
 
+/// A thread's place in the span records: the open spans it has entered and
+/// the track its intervals go to, under every collector it has recorded for.
+///
+/// Spans are recorded per thread: a span's parent is the innermost span open
+/// on the same thread. A task that continues one thread's work on another
+/// while the first waits for it (a prover moved onto a pool thread) takes
+/// the first thread's track with it, so the spans it enters stay children of
+/// the caller's open span, on the caller's track.
+pub struct Track(HashMap<u64, Weak<ThreadBuffer>>);
+
+impl Track {
+    /// The calling thread's track. It must not record spans until the
+    /// adopter has finished.
+    pub fn current() -> Self {
+        // The active collector's buffer for this thread, created now, so
+        // that the adopter shares it instead of opening a track of its own.
+        tracing::dispatcher::get_default(|dispatch| {
+            if let Some(layer) = dispatch.downcast_ref::<SpanMetricsLayer>() {
+                drop(layer.collector.buffer());
+            }
+        });
+        Self(BUFFERS.with(|buffers| buffers.borrow().clone()))
+    }
+
+    /// Runs `task` on the current thread with this track in place of the
+    /// thread's own, which is restored afterwards.
+    pub fn adopt<R>(self, task: impl FnOnce() -> R) -> R {
+        struct Restore(HashMap<u64, Weak<ThreadBuffer>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                BUFFERS.with(|buffers| buffers.replace(std::mem::take(&mut self.0)));
+            }
+        }
+        let _restore = Restore(BUFFERS.with(|buffers| buffers.replace(self.0)));
+        task()
+    }
+}
+
 /// Collect elapsed entry/exit intervals without an external processor.
 pub struct SpanMetricsLayer {
     collector: Arc<Collector>,

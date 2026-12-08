@@ -19,6 +19,7 @@ pub mod binary_pcs;
 #[cfg(feature = "binius64-bench")]
 pub mod binius_ligerito;
 pub mod f2map;
+pub(crate) mod joint;
 #[cfg(feature = "hybrid")]
 pub mod hybrid;
 pub mod ligerito;

@@ -110,8 +110,10 @@ impl Gf128 {
 
     /// Polynomial-basis words in little-endian order.
     pub const fn as_words(&self) -> &[u64; 2] {
-        // SAFETY: repr(C) contains exactly two u64s with no padding.
-        unsafe { &*(core::ptr::addr_of!(self.lo).cast::<[u64; 2]>()) }
+        // SAFETY: the pointer is the whole element's, and the element is
+        // `repr(C)` with exactly two `u64`s and no padding: the `[u64; 2]`
+        // covers it, at an alignment of 16 (at least the array's 8).
+        unsafe { &*(self as *const Self).cast::<[u64; 2]>() }
     }
 
     pub const ZERO: Self = Self::new(0, 0);

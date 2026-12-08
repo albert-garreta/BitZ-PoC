@@ -50,6 +50,9 @@ pub struct Sha256EcdsaProof {
     pub(crate) inner: SumcheckProof<F, 3>,
     pub(crate) inner_nonces: Vec<u64>,
     pub(crate) opening: crate::piop::spartan::protocol::bitz_opener::BitZOpeningProof,
+    /// Round 1 of the opening under a reduced modulus (Strategy 2); `None`
+    /// otherwise.
+    pub(crate) round1: Option<super::bitz::Round1Proof>,
 }
 
 pub fn commit_sha256_ecdsa(
@@ -63,14 +66,7 @@ pub fn commit_sha256_ecdsa(
     if let Some(chained) = &prepared.bitz {
         // The structured bitz opening commits the sources in its block layout.
         let rows = witness
-            .bitz_rows
-            .get_or_init(|| {
-                std::sync::Arc::new(
-                    chained
-                        .geometry
-                        .committed_rows(&prepared.f_layout, &witness.f_rows),
-                )
-            })
+            .bitz_block_rows(&chained.geometry, &prepared.f_layout)
             .clone();
         return Ok(commit_rs_ligerito_shared_rows(
             &chained.layout,
@@ -141,7 +137,9 @@ fn derive_initial_challenges<T: Transcript>(
     nonce: Option<u64>,
 ) -> Result<InitialSpartanChallenges> {
     let grinding_nonce = boundary(t, INITIAL_GRINDING_DOMAIN, security.initial, nonce)?;
-    let modulus = sample_prime_in_interval(t, 1u128 << 112, (1u128 << 113) - 1).map_err(error)?;
+    let bits = prepared.modulus_bits();
+    let modulus =
+        sample_prime_in_interval(t, 1u128 << (bits - 1), (1u128 << bits) - 1).map_err(error)?;
     absorb_spartan_message(t, b"q", &modulus.to_le_bytes());
     let field_config =
         F::make_cfg(&Uint::from(modulus)).map_err(|_| error("invalid sampled modulus"))?;
@@ -201,13 +199,7 @@ pub fn prove_sha256_ecdsa<T: Transcript + Send>(
     let (pc, hint_matches) = match &prepared.bitz {
         Some(chained) => (
             chained.ligerito.prover(),
-            hint.matches_rows(witness.bitz_rows.get_or_init(|| {
-                std::sync::Arc::new(
-                    chained
-                        .geometry
-                        .committed_rows(&prepared.f_layout, &witness.f_rows),
-                )
-            })),
+            hint.matches_rows(witness.bitz_block_rows(&chained.geometry, &prepared.f_layout)),
         ),
         None => (
             prepared.ligerito.prover(),
@@ -313,7 +305,7 @@ pub fn prove_sha256_ecdsa<T: Transcript + Send>(
         &cfg,
     );
     let target = u128::from(cfg.to_integer(&inner.final_claim));
-    let opening = super::bitz::prove_opening(
+    let (opening, round1) = super::bitz::prove_opening(
         t,
         prepared,
         hint,
@@ -335,6 +327,7 @@ pub fn prove_sha256_ecdsa<T: Transcript + Send>(
         inner: inner.proof,
         inner_nonces,
         opening,
+        round1,
     })
 }
 
@@ -351,6 +344,9 @@ pub fn verify_sha256_ecdsa<T: Transcript + Send>(
     };
     validate_ligerito_commitment(commitment, vc).map_err(|e| error(format!("{e:?}")))?;
     let security = prepared.security()?;
+    if prepared.reduce_modulus != proof.round1.is_some() {
+        return Err(error("Round 1 data does not match the relation's modulus mode"));
+    }
     bind_statement(transcript, prepared, statement, commitment, &security)?;
     let ood = crate::ligerito_flock::bind_verifier_ood(
         transcript,
@@ -438,6 +434,7 @@ pub fn verify_sha256_ecdsa<T: Transcript + Send>(
         modulus,
         ood,
         &security,
+        proof.round1.as_ref(),
     )
 }
 

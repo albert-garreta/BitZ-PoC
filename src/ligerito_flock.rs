@@ -8,6 +8,7 @@ use crate::piop::spartan::grinding::{
 };
 use crate::poly::univariate::binary_gf128::Gf128 as Gf;
 use crate::transcript::traits::Transcript;
+use crate::utils::parallel::{wide_from, wide_if};
 use crate::utils::{cfg_chunks_mut, cfg_into_iter};
 use anyhow::Context;
 use flock_core::challenger::Challenger;
@@ -84,7 +85,7 @@ impl<T: Transcript + Send> Challenger for ZincChallenger<'_, T> {
         // the nonce space in order and the running minimum hit ends the
         // scan — exactly the serial scan's nonce, so the transcript stays
         // byte-identical. The expected serial cost is 2^bits compressions
-        // (four-lane NEON kernel). Below ~2^12 expected attempts the
+        // (multi-lane NEON kernel). Below ~2^12 expected attempts the
         // thread broadcast outweighs the win — stay serial there.
         #[cfg(feature = "parallel")]
         let nonce = if bits == 0 {
@@ -137,7 +138,7 @@ impl<T: Transcript + Send> ZincChallenger<'_, T> {
 }
 
 /// `blake3(seed || nonce)` has at least `bits` leading zero bits; the
-/// prover scans nonces four at a time ([`first_pow_nonce`]), the verifier
+/// prover scans nonces in vector lanes ([`first_pow_nonce`]), the verifier
 /// checks the one it receives.
 use crate::utils::blake3x4::{first_pow_nonce, pow_ok};
 
@@ -173,9 +174,22 @@ impl FlockCommitHint {
 
     /// The 64-column-lane packing of the same bits (`packed_cols[g][b]` =
     /// bit `b` of columns `64g..64g+63`), built on first use.
+    ///
+    /// Built outside the cell: the packing runs on the pool, and a worker
+    /// that waits there for a stolen part may run another prover of this
+    /// hint, which would block on the cell that worker is still filling.
+    /// Callers that race each build it once; the cell keeps the first.
     pub fn packed_cols(&self) -> &[Vec<u64>] {
-        self.packed_cols
-            .get_or_init(|| crate::ligerito::pack_columns_from_rows(&self.row_layout, &self.rows))
+        if let Some(packed) = self.packed_cols.get() {
+            return packed;
+        }
+        let packed = crate::ligerito::pack_columns_from_rows(&self.row_layout, &self.rows);
+        self.packed_cols.get_or_init(|| packed)
+    }
+
+    /// That packing, when a consumer has built it already.
+    pub(crate) fn packed_cols_if_built(&self) -> Option<&[Vec<u64>]> {
+        self.packed_cols.get().map(Vec::as_slice)
     }
 
     /// The flock prover data (codeword + Merkle tree) behind the commitment.
@@ -186,6 +200,12 @@ impl FlockCommitHint {
     /// The packed message in flock representation, `2^{m_p}` elements.
     pub fn packed_message(&self) -> &[Gf128] {
         &self.p_msg
+    }
+
+    /// The grid the committed bits are laid out in: element `c·2^{t−7} + i`
+    /// of the packed message holds rows `128i..128i+127` of column `c`.
+    pub(crate) fn row_layout(&self) -> &IntegerMatrixLayout {
+        &self.row_layout
     }
 
     pub(crate) fn matches_rows(&self, rows: &std::sync::Arc<Vec<Vec<u64>>>) -> bool {
@@ -207,7 +227,95 @@ impl core::fmt::Debug for FlockCommitHint {
 /// bits above) and run flock's PCS commit (NEON interleaved NTT + SHA-256
 /// Merkle).
 #[allow(clippy::arithmetic_side_effects)]
-fn commit_rs_flock_from_rows(
+pub(crate) fn commit_rs_flock_from_rows(
+    p: &IntegerMatrixLayout,
+    rows: std::sync::Arc<Vec<Vec<u64>>>,
+    packed_cols: Option<Vec<Vec<u64>>>,
+    log_inv_rate: usize,
+    log_batch: usize,
+    merkle_hash: HashKind,
+) -> FlockCommitHint {
+    let bits = p.row_vars + p.col_vars;
+    if bits < wide_from::COMMIT_POOL_BITS {
+        return commit_rs_flock_from_rows_in_pool(
+            p,
+            rows,
+            packed_cols,
+            log_inv_rate,
+            log_batch,
+            merkle_hash,
+        );
+    }
+    let commit_wide = bits >= wide_from::COMMIT_BITS && bits < wide_from::COMMIT_NARROW_BITS;
+    crate::utils::parallel::in_pool(|| {
+        wide_if(commit_wide, || {
+            commit_rs_flock_from_rows_in_pool(
+                p,
+                rows,
+                packed_cols,
+                log_inv_rate,
+                log_batch,
+                merkle_hash,
+            )
+        })
+    })
+}
+
+/// The least packed message, in elements, that [`pack_message`] copies with
+/// one column per task. Measured on an Apple M5 Pro (6 performance and 12
+/// slower cores): the copy on the calling thread takes 0.14 ms at 2^17
+/// elements, 0.15 ms at 2^19 and 0.65 ms at 2^21. One column per task
+/// saves 0.04 to 0.08 ms of that on six threads below 2^20 elements, but
+/// costs 0.13 to 0.18 ms on 18 threads at 2^18 and 2^19, where waking the
+/// pool outweighs the copy; at 2^21 it saves 0.07 to 0.24 ms on both. A
+/// wrong value costs speed only.
+#[cfg(feature = "parallel")]
+const PARALLEL_MESSAGE_MIN: usize = 1 << 20;
+
+/// The packed message of per-column bit rows: column `c` contributes
+/// `hi_count` elements, the first `2·hi_count` words of its row in pairs
+/// (`lo = row[2i]`, `hi = row[2i + 1]`), so the message is those words
+/// concatenated. Each column's block is written straight into the new
+/// buffer, one column per task for a large message, so that the copy and
+/// the first touch of the buffer's pages are spread over the pool.
+#[allow(clippy::arithmetic_side_effects)]
+fn pack_message(columns: &[Vec<u64>], hi_count: usize) -> Vec<Gf128> {
+    assert!(
+        columns.iter().all(|row| row.len() >= 2 * hi_count),
+        "a row holds fewer than 2·hi_count words"
+    );
+    let len = columns.len() * hi_count;
+    let mut p_msg: Vec<Gf128> = Vec::with_capacity(len);
+    let spare = &mut p_msg.spare_capacity_mut()[..len];
+    let fill = |(block, row): (&mut [core::mem::MaybeUninit<Gf128>], &Vec<u64>)| {
+        for (slot, pair) in block.iter_mut().zip(row.chunks_exact(2)) {
+            slot.write(Gf128 {
+                lo: pair[0],
+                hi: pair[1],
+            });
+        }
+    };
+    #[cfg(feature = "parallel")]
+    if len >= PARALLEL_MESSAGE_MIN {
+        spare
+            .par_chunks_mut(hi_count)
+            .zip(columns.par_iter())
+            .for_each(fill);
+    } else {
+        spare.chunks_mut(hi_count).zip(columns).for_each(fill);
+    }
+    #[cfg(not(feature = "parallel"))]
+    spare.chunks_mut(hi_count).zip(columns).for_each(fill);
+    // SAFETY: all `len` slots were written above: `spare` is cut into
+    // `columns.len()` blocks of `hi_count` slots, one per row, and each
+    // block is filled from the row's first `2·hi_count` words, which the
+    // assertion at the top guarantees are there. `Gf128` is plain data.
+    unsafe { p_msg.set_len(len) };
+    p_msg
+}
+
+#[allow(clippy::arithmetic_side_effects)]
+fn commit_rs_flock_from_rows_in_pool(
     p: &IntegerMatrixLayout,
     rows: std::sync::Arc<Vec<Vec<u64>>>,
     packed_cols: Option<Vec<Vec<u64>>>,
@@ -218,15 +326,7 @@ fn commit_rs_flock_from_rows(
     let t_w = row_bit_vars(p);
     assert!(t_w >= LOG_PACKING, "packing needs t + log2(W) >= 7");
     let hi_count = 1usize << (t_w - LOG_PACKING);
-    let mut p_msg = Vec::with_capacity(hi_count << p.col_vars);
-    for row in rows.iter().take(p.cols()) {
-        for i_hi in 0..hi_count {
-            p_msg.push(Gf128 {
-                lo: row[2 * i_hi],
-                hi: row[2 * i_hi + 1],
-            });
-        }
-    }
+    let p_msg = pack_message(&rows[..rows.len().min(p.cols())], hi_count);
 
     let m_p = packed_vars(p);
     assert!(
@@ -1403,23 +1503,78 @@ pub fn sample_standalone_instance(
 /// `eq(b, r) mod q` over `b ∈ {0,1}^{r.len()}`; each coordinate is appended
 /// as the new lowest index bit, so `r[k]` ↔ index bit `r.len() − 1 − k`
 /// (both roles build the same table, so only consistency matters).
+///
+/// One buffer, doubled in place (`expand_eq_mod_q`), with each coordinate
+/// brought into Montgomery form once. A table of `2^EQ_MOD_Q_PARALLEL_VARS`
+/// entries or more is built in two steps: the leading coordinates give the
+/// roots of the subtrees of the remaining ones, and every subtree then fills
+/// its own block of the table from its root, the blocks in parallel. A
+/// subtree's block holds exactly the entries the one-pass doubling derives
+/// from that root, by the same multiplications, so the table is the same.
 pub fn eq_table_mod_q(arith: &field::FpCtx<2>, r: &[u128]) -> Vec<u128> {
     let q = arith.modulus_u128();
-    let mut table = vec![1u128 % q];
-    for &coord in r {
-        // One prepared factor per coordinate: the entries stay canonical, so
-        // each costs a single modular multiplication.
-        let factor = arith.prepare_multiplier_u128(coord);
-        let mut next = Vec::with_capacity(table.len() * 2);
-        for &v in &table {
-            let v1 = arith.mul_canonical_u128(v, &factor);
-            let v0 = if v >= v1 { v - v1 } else { v + q - v1 };
-            next.push(v0);
-            next.push(v1);
-        }
-        table = next;
+    let factors: Vec<field::Fp<2>> = r
+        .iter()
+        .map(|&coord| arith.prepare_multiplier_u128(coord))
+        .collect();
+    let mut table = vec![0u128; 1usize << r.len()];
+    #[cfg(feature = "parallel")]
+    if r.len() >= EQ_MOD_Q_PARALLEL_VARS && rayon::current_num_threads() > 1 {
+        let top = r.len() - EQ_MOD_Q_SUBTREE_VARS;
+        let mut roots = vec![0u128; 1usize << top];
+        roots[0] = 1u128 % q;
+        expand_eq_mod_q(arith, &mut roots, &factors[..top]);
+        table
+            .par_chunks_mut(1usize << EQ_MOD_Q_SUBTREE_VARS)
+            .zip(roots.par_iter())
+            .for_each(|(subtree, &root)| {
+                subtree[0] = root;
+                expand_eq_mod_q(arith, subtree, &factors[top..]);
+            });
+        return table;
     }
+    table[0] = 1u128 % q;
+    expand_eq_mod_q(arith, &mut table, &factors);
     table
+}
+
+/// The variables from which [`eq_table_mod_q`] expands its subtrees in
+/// parallel. Measured on an Apple M5 Pro (6 performance + 12 slower cores):
+/// a table of `2^14` entries takes 59 µs on one thread and 15 µs over the
+/// six performance cores when the caller is a pool worker (20 to 34 µs from
+/// a thread outside the pools); a table of `2^13` entries takes 30 µs on one
+/// thread and 17 to 34 µs in parallel from outside the pools, no clear gain.
+/// A wrong value costs speed only.
+#[cfg(feature = "parallel")]
+const EQ_MOD_Q_PARALLEL_VARS: usize = 14;
+
+/// The variables of one subtree of the parallel [`eq_table_mod_q`]: `2^10`
+/// entries, 3.5 µs of work. Subtrees of `2^9` to `2^12` entries measured
+/// alike on the same machine; a wrong value costs speed only.
+#[cfg(feature = "parallel")]
+const EQ_MOD_Q_SUBTREE_VARS: usize = 10;
+
+/// Doubles `table[0]` into `table[0]·eq(·, r)` over the `factors.len()`
+/// coordinates `r` whose Montgomery forms are `factors`, in place: a level
+/// turns parent `i` into the children `2i` and `2i + 1`, from the last parent
+/// down so that every parent is read before a child overwrites it.
+/// `table[0]` is a canonical residue (the seed `1 mod q`, or the root of a
+/// subtree, an entry of the smaller table), and the entries stay canonical
+/// (a product is reduced, and so is the difference), so each parent costs
+/// one Montgomery multiplication with no reduction of its operands.
+fn expand_eq_mod_q(arith: &field::FpCtx<2>, table: &mut [u128], factors: &[field::Fp<2>]) {
+    debug_assert_eq!(table.len(), 1usize << factors.len());
+    let q = arith.modulus_u128();
+    debug_assert!(table[0] < q, "a canonical seed");
+    for (level, factor) in factors.iter().enumerate() {
+        for parent in (0..1usize << level).rev() {
+            let v = table[parent];
+            let v1 = arith.mul_canonical_u128(v, factor);
+            let v0 = if v >= v1 { v - v1 } else { v + q - v1 };
+            table[2 * parent] = v0;
+            table[2 * parent + 1] = v1;
+        }
+    }
 }
 
 /// Round-0 (OOD sample) parameters: `Some` executes the round with
@@ -1543,6 +1698,16 @@ fn build_eq_scaled(point: &[Gf], scalar: Gf) -> Vec<Gf> {
         table = next;
     }
     table
+}
+
+/// `η·eq(·, point)` as two factors split after `n_lo` variables, the term
+/// [`add_ood_basis`] adds to the basis: entry `c·2^{n_lo} + i` of the table
+/// is `lo[i]·hi[c]`, with `η` in `hi`.
+pub(crate) fn ood_basis_factors(point: &[Gf], n_lo: usize, eta: Gf) -> (Vec<Gf>, Vec<Gf>) {
+    (
+        build_eq_scaled(&point[..n_lo], Gf::one()),
+        build_eq_scaled(&point[n_lo..], eta),
+    )
 }
 
 /// `MLE[P](point)` for the packed message — block-parallel, deferred
@@ -2002,6 +2167,40 @@ mod support_tests {
         }
         assert_eq!(LOG_PACKING, flock_core::pcs::pack::LOG_PACKING);
     }
+    /// The packed message is each row's first `2·hi_count` words in pairs,
+    /// column after column, whether the columns are copied on the calling
+    /// thread or one per task (the last shape, 2^20 elements).
+    #[test]
+    fn packed_message_is_the_rows_in_pairs() {
+        let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15);
+        let shapes = [
+            (1, 1, 0),
+            (3, 4, 2),
+            (64, 16, 0),
+            (512, 128, 3),
+            (1024, 256, 0),
+            (1024, 1024, 1),
+        ];
+        for (cols, hi_count, extra) in shapes {
+            let rows: Vec<Vec<u64>> = (0..cols)
+                .map(|_| (0..2 * hi_count + extra).map(|_| rng.next_u64()).collect())
+                .collect();
+            let mut expected = Vec::new();
+            for row in &rows {
+                for i in 0..hi_count {
+                    expected.push(Gf128 {
+                        lo: row[2 * i],
+                        hi: row[2 * i + 1],
+                    });
+                }
+            }
+            assert_eq!(
+                pack_message(&rows, hi_count),
+                expected,
+                "cols {cols} hi_count {hi_count}"
+            );
+        }
+    }
     #[test]
     fn zinc_zero_bit_pow_nonce_is_canonical() {
         let mut prover_transcript = Blake3Transcript::new();
@@ -2056,6 +2255,72 @@ mod support_tests {
             let point: Vec<Gf> = (0..vars).map(|_| rng.gf()).collect();
             let expected = crate::poly::utils::build_eq_x_r_vec(&point, &()).expect("eq");
             assert_eq!(build_eq_scaled(&point, Gf::one()), expected, "vars={vars}");
+        }
+    }
+    /// The in-place table equals the level-by-level definition (each
+    /// coordinate appended as the new lowest index bit, with general
+    /// multiplications), for one- and two-limb primes, for coordinates that
+    /// are not reduced, down to the empty point and on both sides of the
+    /// size from which the subtrees are expanded in parallel.
+    #[test]
+    fn eq_table_mod_q_matches_the_level_by_level_definition() {
+        fn by_levels(arith: &field::FpCtx<2>, r: &[u128]) -> Vec<u128> {
+            let q = arith.modulus_u128();
+            let mut table = vec![1u128 % q];
+            for &coord in r {
+                let mut next = Vec::with_capacity(table.len() * 2);
+                for &v in &table {
+                    let v1 = arith.mul_u128(v, coord);
+                    let v0 = if v >= v1 { v - v1 } else { v + q - v1 };
+                    next.push(v0);
+                    next.push(v1);
+                }
+                table = next;
+            }
+            table
+        }
+        let mut rng = Xorshift(0x5eed_0003);
+        let mut transcript = Blake3Transcript::new();
+        let sampled = crate::prime_sampling::sample_prime_with_bits(&mut transcript, 113)
+            .expect("a 113-bit prime");
+        for q in [3u128, 17, (1 << 61) - 1, (1 << 100) - 15, sampled] {
+            let arith = field::FpCtx::from_prime_u128(q);
+            for vars in 0..=16usize {
+                let r: Vec<u128> = (0..vars)
+                    .map(|k| {
+                        let draw = u128::from(rng.next_u64()) | (u128::from(rng.next_u64()) << 64);
+                        // Every third coordinate is left unreduced.
+                        if k % 3 == 2 { draw } else { draw % q }
+                    })
+                    .collect();
+                assert_eq!(
+                    eq_table_mod_q(&arith, &r),
+                    by_levels(&arith, &r),
+                    "q={q} vars={vars}"
+                );
+            }
+        }
+        // The subtrees in parallel on a pool of two threads whatever the
+        // machine, up to the 2^17-entry row table of n = 30.
+        #[cfg(feature = "parallel")]
+        {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .expect("two threads");
+            let arith = field::FpCtx::from_prime_u128(sampled);
+            for vars in [14usize, 17] {
+                let r: Vec<u128> = (0..vars)
+                    .map(|_| {
+                        (u128::from(rng.next_u64()) | (u128::from(rng.next_u64()) << 64)) % sampled
+                    })
+                    .collect();
+                assert_eq!(
+                    pool.install(|| eq_table_mod_q(&arith, &r)),
+                    by_levels(&arith, &r),
+                    "vars={vars}, two threads"
+                );
+            }
         }
     }
     #[test]

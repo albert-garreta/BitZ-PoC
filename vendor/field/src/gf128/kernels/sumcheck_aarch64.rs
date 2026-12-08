@@ -12,8 +12,10 @@ use crate::Gf128;
 /// Load one field element as a vector.
 #[inline(always)]
 pub unsafe fn ld(x: &Gf128) -> uint64x2_t {
-    // SAFETY: `uint.as_words()` is a valid 16-byte word pair.
-    unsafe { vld1q_u64(core::ptr::addr_of!(x.lo)) }
+    // SAFETY: the pointer is the whole element's, and the element is a
+    // `repr(C)` pair of `u64` words without padding: the 16 bytes the load
+    // reads are its two words.
+    unsafe { vld1q_u64((x as *const Gf128).cast::<u64>()) }
 }
 
 /// Reduce a 256-bit vector accumulator and build the field element.

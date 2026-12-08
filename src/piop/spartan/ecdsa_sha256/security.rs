@@ -1,7 +1,7 @@
 use super::{PreparedSha256Ecdsa, Result, error};
 use crate::{
     ligerito_flock::{OodRoundParams, grinding_plan::GrindingPlan},
-    piop::spartan::profile::log2_prime_count_lower_bound,
+    piop::spartan::{grinding::Difficulty, profile::log2_prime_count_lower_bound},
 };
 
 /// Soundness bound and grinding difficulty for a Fiat–Shamir challenge block.
@@ -15,9 +15,14 @@ pub struct ChallengeSecurity {
     /// Probability bound `e` for any soundness error in one occurrence,
     /// summing the block's bad events before grinding.
     pub failure_probability_bound: f64,
-    /// Proof-of-work difficulty `g` per occurrence: about `2^g` nonce trials.
-    /// The modeled economic security is `-log2(e) + g` bits; zero disables grinding.
+    /// Proof-of-work difficulty `g` per occurrence, rounded up to whole bits:
+    /// about `2^g` nonce trials; zero disables grinding.
     pub grinding_bits: u32,
+    /// The difficulty as executed and bound into the transcript:
+    /// `grinding_bits` whole bits for every block but `round1-prime`, which
+    /// asks for exactly the bits it lacks in steps of 1/64 bit. The modeled
+    /// economic security is `-log2(e)` plus this difficulty.
+    pub difficulty: Difficulty,
     /// Occurrence bound `n` per proof, e.g. the number of outer sumcheck rounds.
     /// This entry contributes `n * e` to the statistical failure bound.
     pub max_occurrences: usize,
@@ -58,6 +63,23 @@ pub struct Sha256EcdsaSecurity {
     /// Its claim is bound just after the commitment and checked at the final opening.
     /// `None` in unique-decoding mode; corresponds to `step0:ood-draw` in `blocks`.
     pub(crate) ood: Option<OodRoundParams>,
+    /// Proof of work before Round 1's prime `q_2` under a reduced modulus
+    /// (Strategy 2), after the prover's integer claim value: the one large
+    /// search of such a proof, so its difficulty is the bits the draw lacks
+    /// rather than the next whole number. Corresponds to `round1-prime` in
+    /// `blocks`; zero otherwise.
+    pub(crate) round1: Difficulty,
+}
+
+/// Rigorous lower bound on `log2` of the number of primes in `[min, max]`
+/// (`17 <= min < max`): `π(max) − π(min) >= max/ln max − 1.25506·min/ln min`
+/// (Rosser–Schoenfeld: `π(x) > x/ln x` for `x >= 17`, `π(x) < 1.25506·x/ln x`
+/// for `x > 1`).
+pub(crate) fn log2_prime_count_between(min: u128, max: u128) -> f64 {
+    let (lo, hi) = (min as f64, max as f64);
+    let count = hi / hi.ln() - 1.25506 * lo / lo.ln();
+    assert!(count > 1.0, "prime-count bound needs a wide interval");
+    count.log2()
 }
 
 impl Sha256EcdsaSecurity {
@@ -69,17 +91,17 @@ impl Sha256EcdsaSecurity {
         for block in &self.blocks {
             if unchanged && block.label.starts_with("bitz/") {
                 if !envelope { emit("forest-and-bridge", 0, 4096); envelope = true; }
-            } else { emit(&block.label, block.grinding_bits, block.max_occurrences); }
+            } else { emit(&block.label, block.difficulty.wire(), block.max_occurrences); }
         }
     }
 
     /// Computes modeled attack work in bits: `min(128, min_i(-log2(e_i) + g_i))`.
-    /// Here `e_i = blocks[i].failure_probability_bound` and `g_i = blocks[i].grinding_bits`.
+    /// Here `e_i = blocks[i].failure_probability_bound` and `g_i = blocks[i].difficulty`.
     /// Repetition counts do not enter this per-block economic model.
     pub fn compute_economic_security_bits(&self) -> f64 {
         self.blocks
             .iter()
-            .map(|b| -b.failure_probability_bound.log2() + f64::from(b.grinding_bits))
+            .map(|b| -b.failure_probability_bound.log2() + b.difficulty.bits())
             .fold(128., f64::min)
     }
     /// Computes statistical security in bits: `-log2(sum_i n_i * e_i)`.
@@ -99,6 +121,7 @@ impl Sha256EcdsaSecurity {
     /// `g_i = max(native_i, 0, ceil(T + log2(e_i)))` grinding bits, giving
     /// `-log2(e_i) + g_i >= T` in the per-block economic model.
     /// `native_i` is the configured Ligerito grinding, or zero for other blocks.
+    /// Round 1's prime draw rounds `T + log2(e_i)` up to 1/64 bit instead.
     /// Rejects requirements above 32 bits, or 24 bits for the initial OOD round.
     /// Repetition bounds are recorded for the separate statistical union bound.
     pub(crate) fn allocate_grinding_budget(prepared: &PreparedSha256Ecdsa) -> Result<Self> {
@@ -112,13 +135,15 @@ impl Sha256EcdsaSecurity {
                 label: label.into(),
                 failure_probability_bound: error,
                 grinding_bits: bits,
+                difficulty: Difficulty::from_bits(bits),
                 max_occurrences: count,
             });
             Ok(bits)
         };
-        let q_inv = 2f64.powi(-112);
-        let divisors = prepared.local.defect_bits / 112;
-        let bad_prime = f64::from(divisors) * 2f64.powf(-log2_prime_count_lower_bound(113));
+        let bits = prepared.modulus_bits();
+        let q_inv = 2f64.powi(1 - bits as i32);
+        let divisors = prepared.local.defect_bits / (bits - 1);
+        let bad_prime = f64::from(divisors) * 2f64.powf(-log2_prime_count_lower_bound(bits));
         // The maximum all-row arity keeps the two benchmark modes on one schedule.
         let max_outer = (256 * prepared.compressions() + prepared.local.rows())
             .next_power_of_two()
@@ -139,6 +164,30 @@ impl Sha256EcdsaSecurity {
             2. * q_inv,
             prepared.h_layout.row_vars + prepared.h_layout.col_vars,
         )?;
+        // Round 1 (Strategy 2): a wrong integer value `T` passes only if `q_2`
+        // divides `T − T*`, with `|T − T*| <= cells·(q_1 − 1)^2 <
+        // 2^{claim bits + 2·bits}`; at most `⌊that / log2 min⌋` primes of the
+        // interval divide it.
+        let round1 = if prepared.reduce_modulus {
+            let (min, max) = prepared.round1_interval();
+            let defect = prepared.opening_claim_bits() as u32 + 2 * bits;
+            let divisors = defect / (127 - min.leading_zeros());
+            let error = f64::from(divisors) * 2f64.powf(-log2_prime_count_between(min, max));
+            let difficulty = Difficulty::at_least(f64::from(prepared.lambda) + error.log2());
+            if difficulty.ceil_bits() > 32 {
+                return Err(super::error("round1-prime exceeds 32-bit grinding cap"));
+            }
+            blocks.push(ChallengeSecurity {
+                label: "round1-prime".into(),
+                failure_probability_bound: error,
+                grinding_bits: difficulty.ceil_bits(),
+                difficulty,
+                max_occurrences: 1,
+            });
+            difficulty
+        } else {
+            Difficulty::ZERO
+        };
         let ligerito = prepared.ligerito_configuration();
         let mut geometry = if let Some(chained) = &prepared.bitz {
             let shape = chained.geometry.shape().map_err(|e| error(format!("native geometry: {e:?}")))?;
@@ -149,6 +198,11 @@ impl Sha256EcdsaSecurity {
         } else {
             crate::bitz::grinding::Geometry::opening(&prepared.h_layout, &prepared.f_layout, false)
         };
+        // A split modulus folds the claim on the block-diagonal doubling of
+        // its grid ([`crate::bitz::split`]): one more row and column variable.
+        if prepared.split_modulus {
+            geometry.integer = geometry.integer.map(|(rows, columns)| (rows + 1, columns + 1));
+        }
         geometry.ood = ligerito.ood_bits().is_some();
         let policy = crate::bitz::grinding::Policy::new(Some(prepared.lambda), 0, 0).map_err(error)?;
         let native = crate::bitz::grinding::Schedule::new(policy, geometry).map_err(error)?;
@@ -156,6 +210,7 @@ impl Sha256EcdsaSecurity {
             label: term.stage.name().into(),
             failure_probability_bound: 2f64.powf(-term.raw_bits()),
             grinding_bits: term.grinding_bits,
+            difficulty: Difficulty::from_bits(term.grinding_bits),
             max_occurrences: term.occurrences,
         }));
         let ood = ligerito
@@ -169,10 +224,12 @@ impl Sha256EcdsaSecurity {
                     label: "step0:ood-draw".into(),
                     failure_probability_bound: 2f64.powf(-bits),
                     grinding_bits: work,
+                    difficulty: Difficulty::from_bits(work),
                     max_occurrences: 1,
                 });
                 Ok(OodRoundParams {
                     grinding_bits: work,
+                    extension: ligerito.extension(),
                 })
             })
             .transpose()?;
@@ -182,6 +239,7 @@ impl Sha256EcdsaSecurity {
                 label: format!("flock/{}", b.label),
                 failure_probability_bound: b.raw_error,
                 grinding_bits: b.bits,
+                difficulty: Difficulty::from_bits(b.bits),
                 max_occurrences: 1,
             });
         }
@@ -195,6 +253,7 @@ impl Sha256EcdsaSecurity {
             native,
             flock,
             ood,
+            round1,
         })
     }
 }

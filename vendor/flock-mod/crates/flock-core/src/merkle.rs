@@ -28,11 +28,14 @@
 //!
 //! BLAKE3 uses the [`blake3`] crate and BLAKE3's own tree semantics: a leaf is
 //! a non-root chaining value, an internal node is a PARENT-flagged compression
-//! of its two children. Both go through the crate's SIMD compression entry
-//! point in [`BLAKE3_BATCH`]-wide calls, so the batch always fills the widest
-//! vector the machine has (4 under NEON, 8 under AVX2, 16 under AVX-512) —
-//! see the note above [`blake3_hash_many`] for why that API and how it is
-//! kept honest.
+//! of its two children. Both are hashed in runs of equal-size messages. On
+//! aarch64 a run goes through the interleaved NEON kernel of
+//! `merkle/blake3_neon.rs`, sixteen and then eight messages at a time; its
+//! last few messages (fewer than eight), and every run on other targets, go
+//! through the crate's SIMD compression entry point in `BLAKE3_BATCH`-wide
+//! calls, so the batch always fills the widest vector the machine has (4
+//! under NEON, 8 under AVX2, 16 under AVX-512) — see the note above
+//! `blake3_hash_many` for why that API and how both paths are kept honest.
 //!
 //! Which hash is faster is size- and target-dependent. On a target with the
 //! ARM SHA-2 or x86 SHA-NI extensions, SHA-256 wins: its two compressions per
@@ -98,6 +101,14 @@ mod sha256x4;
 #[cfg(all(target_arch = "x86_64", target_feature = "sha"))]
 #[path = "merkle/x86_64.rs"]
 mod sha256x4;
+
+/// Multi-message interleaved NEON BLAKE3 compression (`G` transposed 4-wide
+/// states in flight), from the two-state kernel of f61284432.
+/// It fills the pipes the crate's latency-bound 4-wide backend leaves idle;
+/// see the module docs.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[path = "merkle/blake3_neon.rs"]
+mod blake3_neon;
 
 /// Global Merkle hash call/compression counters, enabled with
 /// `--features hash-count` (e.g. by `benches/verifier_hash_count.rs`).
@@ -261,12 +272,15 @@ fn sha256_hash4(inputs: [&[u8]; 4], outs: &mut [Hash]) {
 // `blake3::platform` is `#[doc(hidden)]` and labelled "undocumented and
 // unstable". We depend on it deliberately: it is the only way to reach the
 // crate's SIMD-batched compression (4-way under NEON, 8/16-way under
-// AVX2/AVX-512), worth ~2× over the scalar API on our node shapes, and the
-// alternative — hand-writing a 4-way NEON BLAKE3 alongside `merkle/aarch64.rs`
-// — is a great deal more code to own and audit.
+// AVX2/AVX-512), worth ~2× over the scalar API on our node shapes. On aarch64
+// most nodes go through a hand-written NEON kernel instead
+// (`merkle/blake3_neon.rs`), which keeps several independent 4-wide states in
+// flight where the crate keeps one; the crate hashes the runs' tails and every
+// run on other targets.
 //
 // The exposure is bounded: every batched result is checked against the stable
-// `hazmat` spec above in this module's tests, so a semantic change in a
+// `hazmat` spec above in this module's tests, and the NEON kernel against the
+// crate's `hash_many` (`blake3_neon8_matches_crate`), so a semantic change in a
 // `blake3` update fails the suite rather than silently altering commitments,
 // and an API removal fails the build. Nothing here is reachable if the
 // equality does not hold.
@@ -300,6 +314,79 @@ fn blake3_platform() -> blake3::platform::Platform {
 /// vector; that has not been measured here.
 const BLAKE3_BATCH: usize = 16;
 
+/// 4-wide states the NEON kernel keeps in flight for a run of messages
+/// ([`blake3_neon::hash_groups`]), so `4 * BLAKE3_NEON_STATES` messages per
+/// call. Measured on an Apple M5 Pro (6 performance and 12 slower cores),
+/// one core, ns per 64-byte block for 64- to 1024-byte messages: 15.5 to
+/// 16.0 with four states, 15.6 to 16.0 with three, 16.4 to 16.6 with two,
+/// 21.5 to 23.8 for the crate's one; four also divides every Merkle level
+/// of 16 or more nodes. A wrong value costs speed only.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const BLAKE3_NEON_STATES: usize = 4;
+
+/// Hash `data`, a run of `out.len()` contiguous `N`-byte messages, exactly as
+/// [`blake3_hash_many_crate`] does. On aarch64 the messages go through the
+/// interleaved NEON kernel ([`blake3_neon::hash_groups`]),
+/// `4 * BLAKE3_NEON_STATES` at a time while they last and then eight at a
+/// time: the crate's NEON `hash_many` runs one 4-wide state, whose G chain
+/// leaves the vector pipes half idle, and more independent states fill
+/// them. The tail (fewer than eight messages) and every other target take
+/// the crate's path. The kernel computes the same chaining values
+/// (`blake3_neon8_matches_crate`).
+#[inline]
+fn blake3_hash_many<const N: usize>(
+    data: &[u8],
+    out: &mut [Hash],
+    flags: u8,
+    flags_start: u8,
+    flags_end: u8,
+) {
+    assert_eq!(data.len(), out.len() * N, "one N-byte message per output");
+    // The kernel compresses whole 64-byte blocks of one chunk.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let (data, out) = if N % 64 == 0 && (64..=1024).contains(&N) {
+        // Messages per kernel call, four per state (the state count is the
+        // measured one of `BLAKE3_NEON_STATES`).
+        const WIDE: usize = 4 * BLAKE3_NEON_STATES;
+        let wide = out.len() / WIDE * WIDE;
+        let full = wide + (out.len() - wide) / 8 * 8;
+        let (src, dst) = (data.as_ptr(), out.as_mut_ptr() as *mut u8);
+        // SAFETY: each call hashes messages `i..i + 4·G` (`G` states), in
+        // bounds: `i + 4·G <= full <= out.len()` and `data` holds
+        // `out.len()` `N`-byte messages (asserted above), each `N / 64`
+        // whole blocks. It writes their chaining values to
+        // `out[i..i + 4·G]`, `Hash` being `[u8; 32]` with no padding.
+        unsafe {
+            for i in (0..wide).step_by(WIDE) {
+                blake3_neon::hash_groups::<BLAKE3_NEON_STATES>(
+                    src.add(i * N),
+                    N,
+                    N / 64,
+                    flags,
+                    flags_start,
+                    flags_end,
+                    dst.add(i * 32),
+                );
+            }
+            for i in (wide..full).step_by(8) {
+                blake3_neon::hash_groups::<2>(
+                    src.add(i * N),
+                    N,
+                    N / 64,
+                    flags,
+                    flags_start,
+                    flags_end,
+                    dst.add(i * 32),
+                );
+            }
+        }
+        (&data[full * N..], &mut out[full..])
+    } else {
+        (data, out)
+    };
+    blake3_hash_many_crate::<N>(data, out, flags, flags_start, flags_end);
+}
+
 /// Drive `hash_many` over `data`, a run of `out.len()` contiguous `N`-byte
 /// messages, in [`BLAKE3_BATCH`]-wide calls. `flags`/`start`/`end` select the
 /// node type (chunk vs parent).
@@ -307,7 +394,7 @@ const BLAKE3_BATCH: usize = 16;
 /// Allocation-free: the pointer array lives on the stack, so unlike a
 /// `Vec`-per-call formulation this costs nothing per batch.
 #[inline]
-fn blake3_hash_many<const N: usize>(
+fn blake3_hash_many_crate<const N: usize>(
     data: &[u8],
     out: &mut [Hash],
     flags: u8,
@@ -440,6 +527,40 @@ fn hash_leaves(data: &[u8], leaf_size: usize, out: &mut [Hash], kind: HashKind) 
     }
 }
 
+/// [`hash_leaf`] of each of `leaves`, which lie apart in memory (the opened
+/// rows of a multi-proof). BLAKE3 leaves of one batchable size are copied
+/// side by side and hashed through the batched kernel; anything else is
+/// hashed one leaf at a time.
+pub fn hash_leaves_apart(leaves: &[&[u8]], kind: HashKind) -> Vec<Hash> {
+    let mut out = vec![[0u8; 32]; leaves.len()];
+    let leaf_size = leaves.first().map_or(0, |leaf| leaf.len());
+    if kind == HashKind::Blake3
+        && blake3_leaf_size_is_batchable(leaf_size)
+        && leaves.iter().all(|leaf| leaf.len() == leaf_size)
+    {
+        #[cfg(feature = "hash-count")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            hash_count::LEAF_CALLS.fetch_add(out.len() as u64, Relaxed);
+            hash_count::LEAF_COMPRESSIONS.fetch_add(
+                out.len() as u64 * hash_count::blocks(kind, leaf_size),
+                Relaxed,
+            );
+        }
+        let mut data = Vec::with_capacity(leaf_size * leaves.len());
+        for leaf in leaves {
+            data.extend_from_slice(leaf);
+        }
+        let batched = blake3_hash_many_leaves(&data, leaf_size, &mut out);
+        debug_assert!(batched);
+    } else {
+        for (hash, leaf) in out.iter_mut().zip(leaves) {
+            *hash = hash_leaf(leaf, kind);
+        }
+    }
+    out
+}
+
 /// Nodes per rayon task in the batched BLAKE3 paths: enough to amortize task
 /// dispatch over many `hash_many` calls, small enough to stay cache-resident.
 const BLAKE3_GROUP: usize = 1024;
@@ -507,6 +628,81 @@ fn hash_pairs_level(read: &[Hash], write: &mut [Hash], kind: HashKind) {
             }
         }
     }
+}
+
+/// Least leaf bytes in a task of [`hash_subtrees`]: about a thousand
+/// compressions, some 15 µs, so that a small tree is not spread over more
+/// threads than it can keep busy. Measured on an Apple M5 Pro (6
+/// performance and 12 slower cores), commit at `n = 20..22` on 18 threads:
+/// 32 and 128 KiB took the same time as 64 KiB, within the noise. A wrong
+/// value costs speed only.
+const SUBTREE_MIN_BYTES: usize = 64 << 10;
+
+/// Tasks of [`hash_subtrees`] wanted per pool thread, so that the slower
+/// cores and the threads that start late even out.
+///
+/// Both measured on an Apple M5 Pro (6 performance and 12 slower cores) at
+/// n = 24 and 28 on 6 and 18 threads: halving or doubling either moved the
+/// Merkle times by less than the run-to-run noise. A wrong value costs
+/// speed only.
+const SUBTREE_TASKS_PER_THREAD: usize = 4;
+
+/// The most leaves of a tree that [`hash_subtrees`] hashes in one task, on
+/// the calling thread, as the level-by-level build did with a tree of one
+/// leaf group. Measured on an Apple M5 Pro (6 performance and 12 slower
+/// cores): spreading the 1024-leaf commit tree of n = 20 over the pool made
+/// the commit 0.025 ms slower on 18 threads and 0.01 ms slower on one (and
+/// 0.03 ms faster on six). A wrong value costs speed only.
+const SUBTREE_SERIAL_LEAVES: usize = BLAKE3_GROUP;
+
+/// Leaves per task of [`hash_subtrees`]: the whole tree up to
+/// [`SUBTREE_SERIAL_LEAVES`]; above, [`BLAKE3_GROUP`], halved while the tree
+/// gives fewer than [`SUBTREE_TASKS_PER_THREAD`] tasks per pool thread and a
+/// task keeps at least [`SUBTREE_MIN_BYTES`] of leaves.
+fn subtree_leaves(num_leaves: usize, leaf_size: usize) -> usize {
+    if num_leaves <= SUBTREE_SERIAL_LEAVES {
+        return num_leaves;
+    }
+    let wanted = SUBTREE_TASKS_PER_THREAD * rayon::current_num_threads();
+    let mut group = BLAKE3_GROUP.min(num_leaves);
+    while num_leaves / group < wanted && group / 2 * leaf_size >= SUBTREE_MIN_BYTES {
+        group /= 2;
+    }
+    group
+}
+
+/// Hash the leaves and the lower levels of the tree in one parallel pass:
+/// each task hashes `group` consecutive leaves and then the parents above
+/// them, level by level up to their subtree's root, while the children are
+/// still in cache, so the levels below the subtree roots need no parallel
+/// pass of their own. Each node is the same hash of the same children as in
+/// the level-by-level build, written to the same place.
+fn hash_subtrees(data: &[u8], leaf_size: usize, group: usize, tree: &mut [Hash], kind: HashKind) {
+    let num_leaves = data.len() / leaf_size;
+    let depth = group.trailing_zeros() as usize;
+    // Each task's part of the levels it hashes: level `l` (the leaves are
+    // level 0) is cut into parts of `group >> l` nodes, in task order.
+    let mut tasks: Vec<Vec<&mut [Hash]>> = (0..num_leaves / group)
+        .map(|_| Vec::with_capacity(depth + 1))
+        .collect();
+    let mut rest = tree;
+    for l in 0..=depth {
+        let (level, above) = rest.split_at_mut(num_leaves >> l);
+        for (parts, part) in tasks.iter_mut().zip(level.chunks_mut(group >> l)) {
+            parts.push(part);
+        }
+        rest = above;
+    }
+    tasks
+        .into_par_iter()
+        .zip(data.par_chunks(group * leaf_size))
+        .for_each(|(mut parts, leaves)| {
+            hash_leaves(leaves, leaf_size, &mut *parts[0], kind);
+            for l in 1..parts.len() {
+                let (below, above) = parts.split_at_mut(l);
+                hash_pairs_level(&*below[l - 1], &mut *above[0], kind);
+            }
+        });
 }
 
 /// Compute the Merkle root of `data` split into `num_leaves` equal-sized leaves.
@@ -612,16 +808,33 @@ fn merkle_tree_impl(data: &[u8], num_leaves: usize, kind: HashKind) -> Vec<Hash>
     let mut tree: Vec<Hash> = crate::alloc_uninit_vec(total_nodes);
 
     // 1. Leaves — fully parallel, SIMD-batched across leaves where possible.
-    hash_leaves(data, leaf_size, &mut tree[..num_leaves], kind);
+    //    Batched BLAKE3 leaves also take the levels above them, up to the
+    //    roots of `group`-leaf subtrees, in the same tasks.
+    let mut read_start = 0usize;
+    let mut read_len = num_leaves;
+    if kind == HashKind::Blake3 && blake3_leaf_size_is_batchable(leaf_size) {
+        let group = subtree_leaves(num_leaves, leaf_size);
+        hash_subtrees(data, leaf_size, group, &mut tree, kind);
+        while read_len > num_leaves / group {
+            read_start += read_len;
+            read_len >>= 1;
+        }
+    } else {
+        hash_leaves(data, leaf_size, &mut tree[..num_leaves], kind);
+    }
 
-    fill_internal_levels(&mut tree, num_leaves, kind);
+    // 2. Internal levels — parallel within a level, sequential across levels.
+    hash_levels_from(&mut tree, read_start, read_len, kind);
     tree
 }
 
 fn fill_internal_levels(tree: &mut [Hash], num_leaves: usize, kind: HashKind) {
     // Internal levels are parallel within a level, sequential across levels.
-    let mut read_start = 0usize;
-    let mut read_len = num_leaves;
+    hash_levels_from(tree, 0, num_leaves, kind);
+}
+
+/// Hashes every level above the one of `read_len` nodes at `read_start`.
+fn hash_levels_from(tree: &mut [Hash], mut read_start: usize, mut read_len: usize, kind: HashKind) {
     while read_len > 1 {
         let next_len = read_len >> 1;
         // Split the buffer at the end of the current level so we get two
@@ -827,8 +1040,17 @@ pub fn verify_merkle_multi_proof(
     let mut proof_iter = proof.iter().copied();
     let mut level_len = num_leaves;
 
+    // A level's parents are hashed together: first the children of every
+    // parent, left then right, then [`hash_pairs_level`] over them. That is
+    // `hash_pair` of each pair, through the batched kernels the tree build
+    // uses; one pair at a time, BLAKE3 has no SIMD compression on aarch64.
+    let mut children: Vec<Hash> = Vec::with_capacity(2 * active.len());
+    let mut parents: Vec<Hash> = Vec::with_capacity(active.len());
+    let mut next: Vec<usize> = Vec::with_capacity(active.len());
+
     while level_len > 1 {
-        let mut next = Vec::with_capacity(active.len());
+        children.clear();
+        next.clear();
         let mut i = 0;
         while i < active.len() {
             let (p, h) = active[i];
@@ -848,9 +1070,15 @@ pub fn verify_merkle_multi_proof(
                 i += 1;
                 if p & 1 == 0 { (h, sib) } else { (sib, h) }
             };
-            next.push((p >> 1, hash_pair(&left, &right, kind)));
+            children.push(left);
+            children.push(right);
+            next.push(p >> 1);
         }
-        active = next;
+        parents.clear();
+        parents.resize(next.len(), [0u8; 32]);
+        hash_pairs_level(&children, &mut parents, kind);
+        active.clear();
+        active.extend(next.iter().copied().zip(parents.iter().copied()));
         level_len >>= 1;
     }
 
@@ -1004,6 +1232,206 @@ mod tests {
                         batched[i],
                         blake3_leaf_cv(&data[i * leaf_size..(i + 1) * leaf_size]),
                         "leaf {i} of {n} at size {leaf_size}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The NEON kernel at four and two states (and the crate-path tail) must
+    /// be byte-identical to the blake3 crate's `hash_many` for every message
+    /// size the batched paths dispatch on, at counts covering groups of
+    /// sixteen, of eight, tails, and all at once — for leaves, parents, and
+    /// flag combinations. The dispatching path and the crate's path alone
+    /// are both checked.
+    #[test]
+    fn blake3_neon8_matches_crate() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as u8
+        };
+        fn run<const N: usize>(
+            neon8: bool,
+            data: &[u8],
+            count: usize,
+            f: u8,
+            fs: u8,
+            fe: u8,
+        ) -> Vec<Hash> {
+            let mut out = vec![[0u8; 32]; count];
+            let data = &data[..count * N];
+            if neon8 {
+                blake3_hash_many::<N>(data, &mut out, f, fs, fe);
+            } else {
+                blake3_hash_many_crate::<N>(data, &mut out, f, fs, fe);
+            }
+            out
+        }
+        fn reference<const N: usize>(
+            data: &[u8],
+            count: usize,
+            f: u8,
+            fs: u8,
+            fe: u8,
+        ) -> Vec<Hash> {
+            let mut out = vec![[0u8; 32]; count];
+            for (o, msg) in out.iter_mut().zip(data.chunks(N)) {
+                let input: &[u8; N] = msg.try_into().unwrap();
+                let mut bytes = [0u8; 32];
+                blake3_platform().hash_many(
+                    &[input],
+                    &BLAKE3_IV,
+                    0,
+                    blake3::IncrementCounter::No,
+                    f,
+                    fs,
+                    fe,
+                    &mut bytes,
+                );
+                *o = bytes;
+            }
+            out
+        }
+        macro_rules! check {
+            ($n:literal, $data:expr, $count:expr) => {
+                for (f, fs, fe) in [
+                    (0, BLAKE3_CHUNK_START, BLAKE3_CHUNK_END), // leaves
+                    (BLAKE3_PARENT, 0, 0),                     // parents
+                ] {
+                    let want = reference::<$n>($data, $count, f, fs, fe);
+                    for neon8 in [true, false] {
+                        assert_eq!(
+                            run::<$n>(neon8, $data, $count, f, fs, fe),
+                            want,
+                            "N={} count={} flags=({},{},{}) neon8={}",
+                            $n,
+                            $count,
+                            f,
+                            fs,
+                            fe,
+                            neon8,
+                        );
+                    }
+                }
+            };
+        }
+        let data: Vec<u8> = (0..48 * 1024).map(|_| next()).collect();
+        for count in [1usize, 3, 7, 8, 9, 15, 16, 17, 24, 25, 31, 32, 40, 47] {
+            check!(64, &data, count);
+            check!(128, &data, count);
+            check!(256, &data, count);
+            check!(512, &data, count);
+            check!(1024, &data, count);
+        }
+    }
+
+    /// `hash_subtrees` writes the leaves and every level up to the subtree
+    /// roots exactly as the sequential build does, for every group size
+    /// from single leaves to the whole tree, at several leaf sizes; and so
+    /// does `merkle_tree`, in one task or (the last tree) several.
+    #[test]
+    fn blake3_subtrees_match_sequential() {
+        for (leaf_size, n_leaves) in [(64, 256), (128, 512), (256, 64), (1024, 32), (256, 2048)] {
+            let data: Vec<u8> = (0..leaf_size * n_leaves)
+                .map(|i: usize| (i.wrapping_mul(0x9E3779B9) >> 7) as u8)
+                .collect();
+            let want = merkle_tree_sequential(&data, n_leaves, HashKind::Blake3);
+            let mut group = 1;
+            while group <= n_leaves {
+                let mut tree = vec![[0u8; 32]; 2 * n_leaves - 1];
+                hash_subtrees(&data, leaf_size, group, &mut tree, HashKind::Blake3);
+                let written: usize = (0..=group.trailing_zeros()).map(|l| n_leaves >> l).sum();
+                assert_eq!(
+                    tree[..written],
+                    want[..written],
+                    "leaf_size={leaf_size} n_leaves={n_leaves} group={group}"
+                );
+                group *= 2;
+            }
+            let tree = merkle_tree(&data, n_leaves, HashKind::Blake3);
+            assert_eq!(tree, want, "leaf_size={leaf_size} n_leaves={n_leaves}");
+        }
+    }
+
+    /// The NEON kernel reads its messages and writes its chaining values at
+    /// any byte address: runs that start at odd offsets, into an output that
+    /// starts at an odd offset, hash as the crate's path does, for leaves and
+    /// parents, at counts that use the four-state groups, the two-state group
+    /// and the crate's tail.
+    #[test]
+    fn blake3_unaligned_runs_match_crate() {
+        let mut state = 0x0123_4567_89ab_cdefu64;
+        let raw: Vec<u8> = (0..48 * 1024 + 8)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state >> 32) as u8
+            })
+            .collect();
+        macro_rules! check {
+            ($n:literal, $offset:expr, $count:expr) => {
+                for (f, fs, fe) in [
+                    (0, BLAKE3_CHUNK_START, BLAKE3_CHUNK_END),
+                    (BLAKE3_PARENT, 0, 0),
+                ] {
+                    let data = &raw[$offset..$offset + $count * $n];
+                    let mut want = vec![[0u8; 32]; $count];
+                    blake3_hash_many_crate::<$n>(data, &mut want, f, fs, fe);
+                    let mut bytes = vec![0u8; $count * 32 + $offset];
+                    let (out, _) = bytes[$offset..].as_chunks_mut::<32>();
+                    blake3_hash_many::<$n>(data, out, f, fs, fe);
+                    assert_eq!(out, &want[..], "N={} offset={} count={}", $n, $offset, $count);
+                }
+            };
+        }
+        for offset in [1usize, 2, 3, 7] {
+            for count in [16usize, 24, 33, 47] {
+                check!(64, offset, count);
+                check!(128, offset, count);
+                check!(256, offset, count);
+                check!(512, offset, count);
+                check!(1024, offset, count);
+            }
+        }
+    }
+
+    /// `merkle_tree` equals the sequential build in pools of 1, 2, 7 and 18
+    /// threads (the subtree grouping depends on the pool's size), for leaf
+    /// sizes inside and outside the batched range and trees of one leaf up
+    /// to several leaf groups.
+    #[test]
+    fn blake3_trees_match_sequential_in_every_pool() {
+        let mut state = 0xdead_beef_f00d_cafeu64;
+        let raw: Vec<u8> = (0..1usize << 21)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state >> 32) as u8
+            })
+            .collect();
+        let pools: Vec<_> = [1usize, 2, 7, 18]
+            .into_iter()
+            .map(|threads| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        for leaf_size in [16usize, 64, 256, 1024, 2048] {
+            for log_leaves in [0usize, 1, 10, 11, 12, 13] {
+                let n_leaves = 1usize << log_leaves;
+                if n_leaves * leaf_size > raw.len() {
+                    continue;
+                }
+                let data = &raw[..n_leaves * leaf_size];
+                let want = merkle_tree_sequential(data, n_leaves, HashKind::Blake3);
+                for pool in &pools {
+                    let tree = pool.install(|| merkle_tree(data, n_leaves, HashKind::Blake3));
+                    assert_eq!(
+                        tree,
+                        want,
+                        "threads={} leaf_size={leaf_size} n_leaves={n_leaves}",
+                        pool.current_num_threads()
                     );
                 }
             }
@@ -1366,6 +1794,95 @@ mod tests {
                     "multi-proof can't exceed sum of independent paths"
                 );
             }
+        }
+    }
+
+    /// Levels wider than one batch of the hash kernels, with the lone and
+    /// the paired positions mixed at every level.
+    #[test]
+    fn multi_proof_wide_levels_roundtrip() {
+        let n_leaves = 1024;
+        let leaf_size = 64;
+        let data = random_data(n_leaves, leaf_size, 77);
+        for kind in KINDS {
+            let tree = merkle_tree(&data, n_leaves, kind);
+            let root = *tree.last().unwrap();
+            for count in [1usize, 5, 37, 150, 600] {
+                let mut positions: Vec<usize> =
+                    (0..count).map(|i| (i * i * 31 + i * 7 + 3) % n_leaves).collect();
+                positions.sort_unstable();
+                positions.dedup();
+                let multi = merkle_multi_proof(&tree, n_leaves, &positions);
+                let leaves: Vec<&[u8]> = positions
+                    .iter()
+                    .map(|&p| &data[p * leaf_size..(p + 1) * leaf_size])
+                    .collect();
+                let mut leaf_hashes = hash_leaves_apart(&leaves, kind);
+                assert!(
+                    verify_merkle_multi_proof(
+                        &root,
+                        n_leaves,
+                        &positions,
+                        &leaf_hashes,
+                        &multi,
+                        kind
+                    ),
+                    "{kind}: {count} positions"
+                );
+                // One changed sibling anywhere in the proof, one changed leaf.
+                for at in [0, multi.len() / 2, multi.len() - 1] {
+                    let mut tampered = multi.clone();
+                    tampered[at][31] ^= 0x80;
+                    assert!(
+                        !verify_merkle_multi_proof(
+                            &root,
+                            n_leaves,
+                            &positions,
+                            &leaf_hashes,
+                            &tampered,
+                            kind
+                        ),
+                        "{kind}: {count} positions, sibling {at}"
+                    );
+                }
+                let last = leaf_hashes.len() - 1;
+                leaf_hashes[last][0] ^= 1;
+                assert!(
+                    !verify_merkle_multi_proof(
+                        &root,
+                        n_leaves,
+                        &positions,
+                        &leaf_hashes,
+                        &multi,
+                        kind
+                    ),
+                    "{kind}: {count} positions, leaf"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leaves_apart_hash_as_single_leaves() {
+        for kind in KINDS {
+            for leaf_size in [16usize, 64, 128, 256, 1024, 100] {
+                for count in [0usize, 1, 3, 4, 5, 17, 33] {
+                    let data = random_data(count, leaf_size, (leaf_size + count) as u64);
+                    let leaves: Vec<&[u8]> = data.chunks(leaf_size).collect();
+                    let expected: Vec<Hash> =
+                        leaves.iter().map(|leaf| hash_leaf(leaf, kind)).collect();
+                    assert_eq!(
+                        hash_leaves_apart(&leaves, kind),
+                        expected,
+                        "{kind} {leaf_size} {count}"
+                    );
+                }
+            }
+            // Leaves of different lengths take the single-leaf path.
+            let data = random_data(1, 448, 5);
+            let leaves: Vec<&[u8]> = vec![&data[..64], &data[64..192], &data[192..448]];
+            let expected: Vec<Hash> = leaves.iter().map(|leaf| hash_leaf(leaf, kind)).collect();
+            assert_eq!(hash_leaves_apart(&leaves, kind), expected, "{kind} mixed");
         }
     }
 

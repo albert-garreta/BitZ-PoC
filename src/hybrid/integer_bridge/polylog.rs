@@ -97,7 +97,7 @@ impl Prepared {
         if layout.row_vars < 8 || s < 7 {
             return Err(err("polylog bridge needs t >= 8 and s >= 7"));
         }
-        let geometry = Geometry::with_allocation_logs([s], [s.max(12)]).map_err(hybrid)?;
+        let geometry = Geometry::with_allocation_logs([s], [s.max(12)]).map_err(|e| hybrid(e.into()))?;
         let ligerito = selection
             .resolve(geometry.packed_log(), target_bits)
             .map_err(FalconError::Piop)?;

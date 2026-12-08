@@ -32,6 +32,11 @@ pub struct ProverState {
     inner: spongefish::ProverState,
     hints: Vec<u8>,
     native: Option<Cursor>,
+    /// Native draws without a prepared schedule are allowed (and never
+    /// ground): a composed protocol's sub-step that no schedule describes
+    /// (the logarithmic scheme's second product tree), under a zero-work
+    /// policy only.
+    unscheduled: bool,
     #[cfg(test)]
     unscheduled_kernel: bool,
 }
@@ -41,6 +46,8 @@ pub struct VerifierState<'a> {
     inner: spongefish::VerifierState<'a>,
     hints: &'a [u8],
     native: Option<Cursor>,
+    /// As [`ProverState`]'s.
+    unscheduled: bool,
     #[cfg(test)]
     unscheduled_kernel: bool,
 }
@@ -65,6 +72,7 @@ where
         inner,
         hints: Vec::new(),
         native: None,
+        unscheduled: false,
         #[cfg(test)]
         unscheduled_kernel: false,
     }
@@ -84,6 +92,7 @@ where
         inner,
         hints: &proof.hints,
         native: None,
+        unscheduled: false,
         #[cfg(test)]
         unscheduled_kernel: false,
     }
@@ -127,6 +136,27 @@ impl<const MAX_LEN: usize> NargDeserialize for ProverMessageBytes<MAX_LEN> {
     }
 }
 
+/// `N` bytes of the narg string as one prover message. `[u8; N]` is the
+/// same message on the wire and in the sponge, but spongefish encodes an
+/// array one element at a time into a growing vector; this lends its bytes.
+struct ByteBlock<const N: usize>([u8; N]);
+
+impl<const N: usize> Encoding<[u8]> for ByteBlock<N> {
+    fn encode(&self) -> impl AsRef<[u8]> {
+        &self.0
+    }
+}
+
+impl<const N: usize> NargDeserialize for ByteBlock<N> {
+    fn deserialize_from_narg(buf: &mut &[u8]) -> VerificationResult<Self> {
+        <[u8; N]>::deserialize_from_narg(buf).map(Self)
+    }
+}
+
+/// The 16-byte records one [`ByteBlock`] of [`VerifierState::prover_u128s`]
+/// carries.
+const U128_BLOCK: usize = 64;
+
 impl PublicTranscript for ProverState {
     fn public_message<T: Encoding<[u8]> + ?Sized>(&mut self, message: &T) {
         self.inner.public_message(message);
@@ -168,6 +198,12 @@ impl ProverState {
         self.hints.extend_from_slice(bytes);
     }
 
+    /// Bytes written so far: the narg string and the hint stream (proof-size
+    /// accounting of a composed protocol's parts).
+    pub fn written(&self) -> (usize, usize) {
+        (self.inner.narg_string().len(), self.hints.len())
+    }
+
     pub fn finish(self) -> Proof {
         if let Some(cursor) = self.native {
             cursor.finish().expect("incomplete native challenge schedule");
@@ -185,6 +221,21 @@ impl PublicTranscript for VerifierState<'_> {
     }
 }
 
+impl<'a> VerifierState<'a> {
+    /// [`Self::hint_bytes`] without the copy: the byte string where it lies
+    /// in the proof.
+    pub(crate) fn hint_slice(&mut self, max_len: usize) -> VerificationResult<&'a [u8]> {
+        let mut rest = self.hints;
+        let len = u32::deserialize_from_narg(&mut rest)? as usize;
+        if len > max_len || rest.len() < len {
+            return Err(VerificationError);
+        }
+        let (bytes, rest) = rest.split_at(len);
+        self.hints = rest;
+        Ok(bytes)
+    }
+}
+
 impl VerifierState<'_> {
     /// Absorbs a message both parties already know; nothing is read.
     pub fn public_message<T: Encoding<[u8]> + ?Sized>(&mut self, message: &T) {
@@ -194,6 +245,26 @@ impl VerifierState<'_> {
     /// Reads the next prover message and absorbs its canonical re-encoding.
     pub fn prover_message<T: Encoding<[u8]> + NargDeserialize>(&mut self) -> VerificationResult<T> {
         self.inner.prover_message()
+    }
+
+    /// Reads `count` prover messages of 16 bytes each as little-endian
+    /// integers, [`U128_BLOCK`] of them per read while that many remain.
+    /// The sponge absorbs the bytes of a message with no framing, so it ends
+    /// in the state `count` reads of `[u8; 16]` leave, and a narg string that
+    /// is too short fails here as it fails there; what is saved is the
+    /// encoding and the sponge call of every single record.
+    pub(crate) fn prover_u128s(&mut self, count: usize) -> VerificationResult<Vec<u128>> {
+        let mut values = Vec::with_capacity(count);
+        while count - values.len() >= U128_BLOCK {
+            let block = self.inner.prover_message::<ByteBlock<{ 16 * U128_BLOCK }>>()?;
+            values.extend(block.0.chunks_exact(16).map(|bytes| {
+                u128::from_le_bytes(bytes.try_into().expect("a 16-byte chunk"))
+            }));
+        }
+        while values.len() < count {
+            values.push(u128::from_le_bytes(self.inner.prover_message::<[u8; 16]>()?));
+        }
+        Ok(values)
     }
 
     /// Reads and absorbs one bounded, length-prefixed byte string.
@@ -215,14 +286,7 @@ impl VerifierState<'_> {
 
     /// Reads one bounded, length-prefixed byte string from the hint stream.
     pub fn hint_bytes(&mut self, max_len: usize) -> VerificationResult<Vec<u8>> {
-        let mut rest = self.hints;
-        let len = u32::deserialize_from_narg(&mut rest)? as usize;
-        if len > max_len || rest.len() < len {
-            return Err(VerificationError);
-        }
-        let bytes = rest[..len].to_vec();
-        self.hints = &rest[len..];
-        Ok(bytes)
+        self.hint_slice(max_len).map(<[u8]>::to_vec)
     }
 
     /// Fails unless both the narg string and the hint stream were consumed
@@ -266,6 +330,22 @@ macro_rules! native_schedule {
         pub(crate) fn finish_native(&self) -> Result<(), grinding::Error> {
             self.native.ok_or(grinding::Error::Incomplete)?.finish()
         }
+
+        /// Closes a completely executed schedule, so a composed protocol
+        /// can start the next sub-protocol's own (`start_native`).
+        pub(crate) fn end_native(&mut self) -> Result<(), grinding::Error> {
+            if let Some(cursor) = self.native.take() {
+                cursor.finish()?;
+            }
+            Ok(())
+        }
+
+        /// Allows (`true`) or forbids native draws outside any schedule;
+        /// they are never ground, so callers use it under a zero-work
+        /// policy only.
+        pub(crate) fn set_unscheduled(&mut self, on: bool) {
+            self.unscheduled = on;
+        }
     };
 }
 
@@ -275,6 +355,7 @@ impl ProverState {
     fn protect(&mut self, stage: Stage, count: usize) {
         if count == 0 { return; }
         let Some(cursor) = self.native.as_mut() else {
+            if self.unscheduled { return; }
             #[cfg(test)]
             if self.unscheduled_kernel { return; }
             panic!("native challenge without a prepared schedule");
@@ -284,7 +365,7 @@ impl ProverState {
             self.public_message(NATIVE_BLOCK);
             self.public_message(&block.frame());
             let seed = super::codec::gf_to_bytes(self.verifier_message::<Gf>());
-            let nonce = grinding::grind(&seed, block.bits);
+            let nonce = super::clock_grind(super::GRIND_NATIVE, f64::from(block.bits).exp2(), || grinding::grind(&seed, block.bits));
             self.prover_message(&nonce.to_le_bytes());
         }
     }
@@ -311,6 +392,7 @@ impl VerifierState<'_> {
     fn protect(&mut self, stage: Stage, count: usize) -> VerificationResult<()> {
         if count == 0 { return Ok(()); }
         let Some(cursor) = self.native.as_mut() else {
+            if self.unscheduled { return Ok(()); }
             #[cfg(test)]
             if self.unscheduled_kernel { return Ok(()); }
             return Err(VerificationError);
@@ -409,6 +491,39 @@ mod native_tests {
             let mut verifier = build_verifier(b"positive-work", b"fixture", &truncated);
             verifier.start_native(schedule).unwrap();
             assert!(verifier.native_array::<7>(Stage::RingBatch).is_err());
+        }
+    }
+
+    #[test]
+    fn block_reads_of_u128s_match_single_reads() {
+        for count in [0usize, 1, 63, 64, 65, 128, 200] {
+            let values: Vec<u128> = (0..count as u128)
+                .map(|i| (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835))
+                .collect();
+            let mut prover = build_prover(b"u128-blocks", b"fixture");
+            for value in &values {
+                prover.prover_message(&value.to_le_bytes());
+            }
+            let challenge: Gf = prover.verifier_message();
+            prover.prover_message(&[7u8; 4]);
+            let proof = prover.finish();
+
+            // The same values, the same sponge state and the same cursor.
+            let mut verifier = build_verifier(b"u128-blocks", b"fixture", &proof);
+            assert_eq!(verifier.prover_u128s(count).unwrap(), values);
+            assert_eq!(verifier.verifier_message::<Gf>(), challenge);
+            assert_eq!(verifier.prover_message::<[u8; 4]>().unwrap(), [7u8; 4]);
+            verifier.check_eof().unwrap();
+
+            // One byte short of the records is rejected, in a block or in the tail.
+            if count > 0 {
+                let short = Proof {
+                    narg_string: proof.narg_string[..16 * count - 1].to_vec(),
+                    hints: Vec::new(),
+                };
+                let mut verifier = build_verifier(b"u128-blocks", b"fixture", &short);
+                assert!(verifier.prover_u128s(count).is_err());
+            }
         }
     }
 

@@ -9,7 +9,7 @@ pub mod memory;
 #[path = "observability/perfetto.rs"]
 pub mod perfetto;
 
-pub use collector::{Recording, SpanMetricsLayer};
+pub use collector::{Recording, SpanMetricsLayer, Track};
 use std::{
     collections::HashMap,
     io::{self, Write},

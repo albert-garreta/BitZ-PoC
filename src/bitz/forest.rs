@@ -43,11 +43,12 @@ pub(crate) use self::nibble::NibbleRows;
 use self::nibble::{BitSelectors, Selector};
 use super::eq_factor;
 use super::gkr::{
-    GkrProverTranscript, Point, Weighing, carrying_worthwhile, eq_table, prove_dense_rounds,
-    prove_layer_tensor, weighable,
+    GkrProverTranscript, Point, Weighing, eq_table, prove_dense_rounds, prove_layer_tensor,
+    weighable, weighing_pays,
 };
 use super::kernels;
-use crate::cfg_chunks_mut;
+use crate::utils::parallel::{wide_from, wide_if};
+use crate::{cfg_chunks_mut, cfg_into_iter};
 use field::Gf128 as Gf;
 
 mod nibble;
@@ -62,12 +63,14 @@ const MATERIALISED_LEVEL: usize = 3;
 const FUSED_UPPER_LEVELS: usize = 3;
 const PARALLEL_MIN_LANES: usize = 1 << 12;
 /// `log2` of the smallest grid (`t + s`) that reads its indices off the
-/// nibble rows. At `n = 22` (`t = 13`, `s = 9`) they measured 0.92× the
-/// gathers at one thread but 1.08× at ten, the excess also landing in
-/// phases outside the forest (column folds, Ligerito, ring switch) with
-/// the page faults unchanged; from `n = 23` on they win at every thread
-/// count.
-const NIBBLE_FROM: usize = 23;
+/// nibble rows. From `n = 20` (`t = 11`, `s = 9`), the smallest size
+/// measured, they win at every thread count: at `n = 20, 21, 22` the prove
+/// took 5.4, 7.0 and 10.4 % less than with the gathers on one thread and
+/// 2.4 to 6.2 % less on 6, 8, 10, 12 and 18, in the column folds and
+/// levels 0 to 3; from `n = 23` on they won already. Measured on an Apple
+/// M5 Pro (6 performance and 12 slower cores); a wrong value costs speed
+/// only.
+const NIBBLE_FROM: usize = 20;
 
 #[cfg(feature = "bench-internals")]
 fn retain_l4_selected() -> bool {
@@ -124,8 +127,16 @@ fn factored_tables_default() -> bool {
 pub(crate) struct Tables {
     data: Vec<Gf>,
     len: usize,
-    /// The 32 stored entries are two additive nibble tables, representing
-    /// all 256 values. This form occurs only after k=3-ell folds at ell<3.
+    /// Every table is 256 entries, the outer sum of a table on the index's
+    /// low nibble and one on its high nibble, so `T[x | y << 4] = T[x] +
+    /// T[y << 4] + T[0]` (the folded tables of levels below
+    /// [`MATERIALISED_LEVEL`]; level 3's own tables are products).
+    nibble_sums: bool,
+    /// The 32 stored entries are the two additive nibble tables themselves,
+    /// representing all 256 values (`T[x | y << 4] = data[x] + data[16 + y]`).
+    /// This compact form occurs only after `k = 3 − ell` folds at `ell < 3`,
+    /// where the factored-table experiment is on
+    /// ([`Forest::fold_nibble_table_in`]).
     factored: bool,
 }
 
@@ -154,11 +165,17 @@ impl Tables {
         let side_len = (1usize << (low_bits - 1)) * self.len;
         let chunk_len = PARALLEL_MIN_LANES.min(side_len);
         let weights = [Gf::one() - rho, rho];
+        // A chunk is whole tables (`chunk_len` is a multiple of `len`).
+        let nibble_sums = self.nibble_sums;
         cfg_chunks_mut!(self.data, chunk_len)
             .enumerate()
             .for_each(|(i, values)| {
                 let side = (i * chunk_len / side_len) & 1;
-                kernels::scale_in_place(values, &weights[side]);
+                if nibble_sums {
+                    kernels::scale_nibble_tables(values, &weights[side]);
+                } else {
+                    kernels::scale_in_place(values, &weights[side]);
+                }
             });
     }
 }
@@ -311,7 +328,7 @@ impl<'a> Forest<'a> {
     ) -> [[u8; 64]; 2] {
         let mut out = [[0u8; 64]; 2];
         match nib {
-            Some((rows, sel)) => nibble::select(rows.block(y, g), sel, &mut out),
+            Some((rows, sel)) => nibble::select_jit(ell, rows.block(y, g), sel, &mut out),
             None => {
                 let mut words = [0u64; 8];
                 for (p, block) in out.iter_mut().enumerate() {
@@ -331,7 +348,11 @@ impl<'a> Forest<'a> {
 
     /// Their `gpgkr_prove` over this tree: from the claim at `zeta` on the
     /// roots down to the leaf point and the claimed leaf value.
-    pub(crate) fn prove(&self, ps: &mut impl GkrProverTranscript, zeta: &[Gf]) -> (Vec<Gf>, Gf) {
+    pub(crate) fn prove(
+        &self,
+        ps: &mut (impl GkrProverTranscript + Send),
+        zeta: &[Gf],
+    ) -> (Vec<Gf>, Gf) {
         self.prove_depth(ps, zeta, self.t)
     }
 
@@ -339,10 +360,12 @@ impl<'a> Forest<'a> {
     /// unmultiplied. The root point is `[column | unmultiplied row]`; the
     /// returned leaf point is `[column | all row]`, both little-endian.
     /// For example, interleaving distinct row images in the low row bit
-    /// batches two forests without multiplying their roots together.
+    /// batches two forests without multiplying their roots together. Each
+    /// level may move to the wide pool ([`wide_if`]), so the transcript is
+    /// `Send`.
     pub(crate) fn prove_depth(
         &self,
-        ps: &mut impl GkrProverTranscript,
+        ps: &mut (impl GkrProverTranscript + Send),
         zeta: &[Gf],
         depth: usize,
     ) -> (Vec<Gf>, Gf) {
@@ -376,14 +399,19 @@ impl<'a> Forest<'a> {
             let started = std::time::Instant::now();
             arena = Vec::with_capacity(1usize << (t - MATERIALISED_LEVEL - 1 + self.s));
             let fused = (t - MATERIALISED_LEVEL - 2).min(FUSED_UPPER_LEVELS);
+            let build_wide = t + self.s >= wide_from::PASS_BITS;
             if self.retains_l4() && depth > MATERIALISED_LEVEL + 1 {
                 // Falcon-512 batch1024 has t=14 (including the limb bit),
                 // s=11: retaining this level adds 32 MiB at peak. Reuse it
                 // as the folding arena after the upper levels are proved.
                 retained_l4 = Vec::with_capacity(arena.capacity());
-                self.upper_levels_into::<true>(&tables, &mut arena, fused, &mut retained_l4);
+                wide_if(build_wide, || {
+                    self.upper_levels_into::<true>(&tables, &mut arena, fused, &mut retained_l4)
+                });
             } else {
-                self.upper_levels_into::<false>(&tables, &mut arena, fused, &mut retained_l4);
+                wide_if(build_wide, || {
+                    self.upper_levels_into::<false>(&tables, &mut arena, fused, &mut retained_l4)
+                });
             }
             super::trace(
                 &format!("    levels {}..{} build", MATERIALISED_LEVEL + 2, t - 1),
@@ -407,81 +435,119 @@ impl<'a> Forest<'a> {
         // Each table-driven level's tables have `2^{t+5}` entries; the buffer
         // goes from level 3 down to level 0 instead of a fresh one per level.
         let mut spare_tables: Vec<Gf> = Vec::new();
+        let bits = t + self.s;
         for ell in (0..depth).rev() {
             let started = std::time::Instant::now();
-            (point, claim) = if let Some(mut wnext) = levels[ell].take() {
-                let mid = wnext.len() / 2;
-                let (l, r) = wnext.split_at_mut(mid);
-                prove_layer_tensor(
-                    ps,
-                    point,
-                    l,
-                    r,
-                    0,
-                    Gf::one(),
-                    VecDeque::new(),
-                    self.s,
-                    self.weighing,
-                )
-            } else if ell >= MATERIALISED_LEVEL + 2 {
-                let region = &mut arena[self.upper_region(ell)];
-                let mid = region.len() / 2;
-                let (l, r) = region.split_at_mut(mid);
-                prove_layer_tensor(
-                    ps,
-                    point,
-                    l,
-                    r,
-                    0,
-                    Gf::one(),
-                    VecDeque::new(),
-                    self.s,
-                    self.weighing,
-                )
-            } else if ell == MATERIALISED_LEVEL + 1 {
-                // Level 4 rebuilt in place of the proved upper levels. (Its
-                // first round fused into the rebuild was measured slower:
-                // the rebuild is compute-bound, so the round's slots no
-                // longer hide behind a memory stream.)
-                let rebuilt = std::time::Instant::now();
-                if retained_l4.is_empty() {
-                    arena.clear();
-                    self.product_level_into(tables3.as_ref().expect("jit"), &mut arena);
-                    super::trace("    L4 rebuild", rebuilt);
-                } else {
-                    // All tasks finished initializing the retained level.
-                    // The upper arena is dead, so release it before folding.
-                    arena = std::mem::take(&mut retained_l4);
-                    super::trace("    L4 retained", rebuilt);
-                }
-                let mid = arena.len() / 2;
-                let (l, r) = arena.split_at_mut(mid);
-                prove_layer_tensor(
-                    ps,
-                    point,
-                    l,
-                    r,
-                    0,
-                    Gf::one(),
-                    VecDeque::new(),
-                    self.s,
-                    self.weighing,
-                )
-            } else if self.jit() {
-                let tables = if ell == MATERIALISED_LEVEL {
-                    tables3.take()
-                } else {
-                    None
-                };
-                self.prove_jit_level(ps, ell, point, tables, &mut spare_tables, &mut arena)
+            // Large levels run on every core, the others on the performance
+            // cores (a table-driven level reads all `2^{t+s}` bits, a dense
+            // one has `2^{t+s−ell}` entries).
+            let level_wide = if ell <= MATERIALISED_LEVEL && self.jit() {
+                bits >= wide_from::TABLE_LEVEL_BITS
             } else {
-                self.prove_bit_level(ps, ell, point)
+                bits - ell >= wide_from::DENSE_LEVEL_ENTRIES
             };
+            (point, claim) = wide_if(level_wide, || {
+                self.prove_level(
+                    ps,
+                    ell,
+                    point,
+                    &mut levels,
+                    &mut arena,
+                    &mut retained_l4,
+                    &mut tables3,
+                    &mut spare_tables,
+                )
+            });
             super::trace(&format!("  level {ell}"), started);
         }
         let mut point = Vec::from(point);
         point.reverse();
         (point, claim)
+    }
+
+    /// One level of [`Forest::prove_depth`]: from the claim at `point` on
+    /// level `ell + 1` to the point and the claim on level `ell`.
+    #[allow(clippy::too_many_arguments)]
+    fn prove_level(
+        &self,
+        ps: &mut impl GkrProverTranscript,
+        ell: usize,
+        point: Point,
+        levels: &mut [Option<Vec<Gf>>],
+        arena: &mut Vec<Gf>,
+        retained_l4: &mut Vec<Gf>,
+        tables3: &mut Option<Tables>,
+        spare_tables: &mut Vec<Gf>,
+    ) -> (Point, Gf) {
+        if let Some(mut wnext) = levels[ell].take() {
+            let mid = wnext.len() / 2;
+            let (l, r) = wnext.split_at_mut(mid);
+            prove_layer_tensor(
+                ps,
+                point,
+                l,
+                r,
+                0,
+                Gf::one(),
+                VecDeque::new(),
+                self.s,
+                self.weighing,
+            )
+        } else if ell >= MATERIALISED_LEVEL + 2 {
+            let region = &mut arena[self.upper_region(ell)];
+            let mid = region.len() / 2;
+            let (l, r) = region.split_at_mut(mid);
+            prove_layer_tensor(
+                ps,
+                point,
+                l,
+                r,
+                0,
+                Gf::one(),
+                VecDeque::new(),
+                self.s,
+                self.weighing,
+            )
+        } else if ell == MATERIALISED_LEVEL + 1 {
+            // Level 4 rebuilt in place of the proved upper levels, or the
+            // copy the build kept in the retention experiment. (Its first
+            // round fused into the rebuild was measured slower: the rebuild
+            // is compute-bound, so the round's slots no longer hide behind a
+            // memory stream.)
+            let rebuilt = std::time::Instant::now();
+            if retained_l4.is_empty() {
+                arena.clear();
+                self.product_level_into(tables3.as_ref().expect("jit"), arena);
+                super::trace("    L4 rebuild", rebuilt);
+            } else {
+                // All tasks finished initializing the retained level.
+                // The upper arena is dead, so release it before folding.
+                *arena = std::mem::take(retained_l4);
+                super::trace("    L4 retained", rebuilt);
+            }
+            let mid = arena.len() / 2;
+            let (l, r) = arena.split_at_mut(mid);
+            prove_layer_tensor(
+                ps,
+                point,
+                l,
+                r,
+                0,
+                Gf::one(),
+                VecDeque::new(),
+                self.s,
+                self.weighing,
+            )
+        } else if self.jit() {
+            let tables = if ell == MATERIALISED_LEVEL {
+                tables3.take()
+            } else {
+                None
+            };
+            self.prove_jit_level(ps, ell, point, tables, spare_tables, arena)
+        } else {
+            self.prove_bit_level(ps, ell, point)
+        }
     }
 
     /// Where level `ell ≥ 5` lives in the arena while the upper levels are
@@ -596,8 +662,9 @@ impl<'a> Forest<'a> {
         }));
         let row = |y: usize, bk: &mut Buckets, acc: &mut [Gf; 64]| {
             bk.reset(4);
+            let mut idx = [[0u8; 64]; 4];
             for g in 0..groups {
-                let idx = self.pair_bytes(ell, kk, y, y_bits, g, nib);
+                self.pair_bytes(ell, kk, y, y_bits, g, nib, &mut idx);
                 let eq_g = &eq_t[g << 6..(g + 1) << 6];
                 kernels::scatter_add4([&mut bk.ll, &mut bk.hh, &mut bk.lh, &mut bk.hl], &idx, eq_g);
             }
@@ -632,18 +699,20 @@ impl<'a> Forest<'a> {
             }
             a
         };
+        // The fold's state is handed on by value after every row, so both
+        // parts of it are boxed: a row moves two pointers.
         #[cfg(feature = "parallel")]
         let cross = (0..rows)
             .into_par_iter()
             .with_min_len(1)
             .fold(
-                || (Buckets::new(), [Gf::zero(); 64]),
+                || (Buckets::new(), Box::new([Gf::zero(); 64])),
                 |(mut bk, mut acc), y| {
                     row(y, &mut bk, &mut acc);
                     (bk, acc)
                 },
             )
-            .map(|(_, acc)| acc)
+            .map(|(_, acc)| *acc)
             .reduce(|| [Gf::zero(); 64], add);
         #[cfg(not(feature = "parallel"))]
         let cross = {
@@ -660,8 +729,10 @@ impl<'a> Forest<'a> {
 
     /// The four pair bytes `ll, hh, lh, hl` of the last bit round (`nb = 4`)
     /// of level `ell` at row `y`, group `g` — each its O pattern low and its
-    /// E pattern high, as [`Forest::bit_row`] builds them.
+    /// E pattern high, as [`Forest::bit_row`] builds them — written over
+    /// `idx` (the caller's buffer, so a group neither clears nor copies it).
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn pair_bytes(
         &self,
         ell: usize,
@@ -669,13 +740,13 @@ impl<'a> Forest<'a> {
         y: usize,
         y_bits: usize,
         g: usize,
-        nib: Option<(&NibbleRows, &[Selector; 4])>,
-    ) -> [[u8; 64]; 4] {
-        let mut idx = [[0u8; 64]; 4];
+        nib: Option<(&NibbleRows, &[Selector; 2])>,
+        idx: &mut [[u8; 64]; 4],
+    ) {
         if let Some((rows, sel)) = nib {
             // The last round's rows are below `2^{t−4}`: `q = 0`.
-            nibble::select(rows.block(y, g), sel, &mut idx);
-            return idx;
+            nibble::select_pairs(rows.block(y, g), sel, idx);
+            return;
         }
         let corner_y = |corner: usize| y | ((corner & 1) << y_bits);
         let mut tmp = [0u64; 8];
@@ -691,7 +762,6 @@ impl<'a> Forest<'a> {
             idx[2][m] = (idx[0][m] & 0xF0) | (idx[1][m] & 0x0F);
             idx[3][m] = (idx[1][m] & 0xF0) | (idx[0][m] & 0x0F);
         }
-        idx
     }
 
     /// A level at or below [`MATERIALISED_LEVEL`]: `k` rounds off the bits,
@@ -743,18 +813,23 @@ impl<'a> Forest<'a> {
         let z = point[k + 1];
         let send_one = z == Gf::zero();
         let eq_y = eq_table(&external[s..s + low_bits - 2]);
-        // Scaling costs one multiply per table entry; the original fold
+        // Scaling costs one multiply per table entry (31 per 256-entry table
+        // for the nibble-additive tables of levels 0..2); the original fold
         // costs one per pair of tables per column. Require at least a 2x
-        // reduction in those multiplies to offset the table read/write pass.
+        // reduction in those multiplies, counted at one per table entry, to
+        // offset the table read/write pass.
         let pre_scaled = (1usize << s) >= 4 * tables.len;
         if pre_scaled {
             tables.scale_fold(low_bits, r1);
         }
         // Carrying the column weights, the fold stores `eq_c·E'` (its
-        // slots' own two multiplies, moved) and the dense rounds skip them.
+        // slots' own two multiplies, moved) and the dense rounds skip them —
+        // where the in-tree rounds after the fold, on `2^{s+low_bits−2}`
+        // slots, save more than taking the weights out again costs
+        // ([`weighing_pays`]). Either answer gives the same proof.
         let carry = self.weighing != Weighing::Off
             && weighable(&external, s)
-            && carrying_worthwhile(s, low_bits - 2);
+            && weighing_pays(1 << (s + low_bits - 2), 1 << s);
         let fold = |arena: &mut Vec<Gf>| match (pre_scaled, carry) {
             (true, true) => self.jit_fold_round_with::<true, true>(
                 &tables, ell, k, r1, &eq_c, &eq_y, send_one, arena,
@@ -868,14 +943,10 @@ impl<'a> Forest<'a> {
     }
 
     /// [`Forest::fold_table`] into `buf`'s allocation (its contents are
-    /// dropped): each position's table is built in a stack buffer — the
-    /// `2^kk` factor tables, then their outer sum in place — and written
-    /// out once.
+    /// dropped), each position's table written once
+    /// ([`Forest::position_table`]).
     fn fold_table_in(&self, ell: usize, kk: usize, r: &[Gf], mut buf: Vec<Gf>) -> Tables {
-        let t = self.t;
-        let low_bits = t - ell - 1 - kk;
-        let positions = 1usize << (t - ell - kk);
-        let sub_entries = 1usize << (1usize << ell);
+        let positions = 1usize << (self.t - ell - kk);
         let len = 1usize << (1usize << (ell + kk));
         assert!(len <= 256, "a position table has at most 256 entries");
         let eq_v: Vec<Gf> = if kk == 0 {
@@ -887,50 +958,137 @@ impl<'a> Forest<'a> {
         buf.clear();
         buf.reserve(positions * len);
         let spare = &mut buf.spare_capacity_mut()[..positions * len];
-        cfg_chunks_mut!(spare, len)
-            .enumerate()
-            .for_each(|(q, out)| {
-                let p = q >> low_bits;
-                let y = q & ((1usize << low_bits) - 1);
-                let mut table = [Gf::zero(); 256];
-                let mut w = [Gf::zero(); 256];
-                let mut filled = 1usize;
-                for v in 0..(1usize << kk) {
-                    let base = y | (v << low_bits) | (p << (t - ell - 1));
-                    // W_v[sub] = eq_v[v] · Π_{u ∈ sub} A(base + u·2^{t−ell}).
-                    w[0] = eq_v[v];
-                    for u in 0..(1usize << ell) {
-                        let a = self.images[base | (u << (t - ell))];
-                        let lim = 1usize << u;
-                        for sub in 0..lim {
-                            w[sub | lim] = w[sub] * a;
-                        }
-                    }
-                    if v == 0 {
-                        table[..sub_entries].copy_from_slice(&w[..sub_entries]);
-                    } else {
-                        // Outer sum: new[x | sub ≪ (v·2^ell)] = table[x] + w[sub],
-                        // the highest `sub` first so every block reads the old
-                        // first one.
-                        for sub in (0..sub_entries).rev() {
-                            for x in 0..filled {
-                                table[sub * filled + x] = table[x] + w[sub];
-                            }
-                        }
-                    }
-                    filled *= sub_entries;
-                }
-                debug_assert_eq!(filled, len);
-                for (slot, &value) in out.iter_mut().zip(&table[..len]) {
-                    slot.write(value);
-                }
-            });
-        // SAFETY: every one of the `positions · len` slots was written above.
+        // The shapes the prover builds at every size — a table-driven
+        // level's tables and level 3's value tables — are compiled with
+        // their loop bounds known; the others share one body.
+        match (ell, kk) {
+            (0, 3) => self.fold_tables_into::<0, 3>(&eq_v, spare),
+            (1, 2) => self.fold_tables_into::<1, 2>(&eq_v, spare),
+            (2, 1) => self.fold_tables_into::<2, 1>(&eq_v, spare),
+            (3, 0) => self.fold_tables_into::<3, 0>(&eq_v, spare),
+            _ => cfg_chunks_mut!(spare, len)
+                .enumerate()
+                .for_each(|(q, out)| self.position_table(ell, kk, &eq_v, q, out)),
+        }
+        // SAFETY: `position_table` wrote all `len` slots of every position.
         unsafe { buf.set_len(positions * len) };
         Tables {
             data: buf,
             len,
+            // The outer sums of `position_table`: the factors in the low
+            // nibble, then those in the high one.
+            nibble_sums: kk >= 1 && len == 256,
             factored: false,
+        }
+    }
+
+    /// Every position's table of [`Forest::fold_table_in`] for a fixed
+    /// shape: `slots` holds `2^{2^{ELL+KK}}` of them per position.
+    fn fold_tables_into<const ELL: usize, const KK: usize>(
+        &self,
+        eq_v: &[Gf],
+        slots: &mut [MaybeUninit<Gf>],
+    ) {
+        cfg_chunks_mut!(slots, 1usize << (1usize << (ELL + KK)))
+            .enumerate()
+            .for_each(|(q, out)| self.position_table(ELL, KK, eq_v, q, out));
+    }
+
+    /// Position `q`'s table of [`Forest::fold_table`] into the `out.len() =
+    /// 2^{2^{ell+kk}}` slots, every one of them written: the outer sum of
+    /// the position's `2^kk` factor tables. A single factor table (`kk = 0`)
+    /// is built straight in the output. A 256-entry outer sum is one
+    /// 16-entry outer sum over the factors in its index's low nibble plus
+    /// one over those in the high nibble: the two are built on the stack
+    /// and the table is written to the output once, in order
+    /// ([`kernels::outer_sum_256`]). The smaller outer sums are built on the
+    /// stack and copied.
+    #[inline(always)]
+    fn position_table(
+        &self,
+        ell: usize,
+        kk: usize,
+        eq_v: &[Gf],
+        q: usize,
+        out: &mut [MaybeUninit<Gf>],
+    ) {
+        let t = self.t;
+        let low_bits = t - ell - 1 - kk;
+        let nb = 1usize << ell;
+        let sub_entries = 1usize << nb;
+        let len = 1usize << (nb << kk);
+        assert_eq!(out.len(), len);
+        let p = q >> low_bits;
+        let y = q & ((1usize << low_bits) - 1);
+        // The leaf of factor `v`'s pattern bit `u`.
+        let image = |v: usize, u: usize| {
+            self.images[y | (v << low_bits) | (p << (t - ell - 1)) | (u << (t - ell))]
+        };
+        if kk == 0 {
+            // W_0[sub] = Π_{u ∈ sub} A(·), each block of `2^u` entries from
+            // the `2^u` before it.
+            out[0].write(eq_v[0]);
+            for u in 0..nb {
+                let a = image(0, u);
+                let (done, new) = out[..2 << u].split_at_mut(1 << u);
+                for (slot, value) in new.iter_mut().zip(done.iter()) {
+                    // SAFETY: the first `2^u` slots were written by the
+                    // steps before this one.
+                    slot.write(unsafe { value.assume_init_read() } * a);
+                }
+            }
+            return;
+        }
+        // W_v[sub] = eq_v[v] · Π_{u ∈ sub} A(·): `2^nb ≤ 16` entries. (This
+        // closure and the next are inlined so that a caller with a fixed
+        // shape gets their loops unrolled.)
+        let factor = {
+            #[inline(always)]
+            |v: usize, w: &mut [Gf; 16]| {
+                w[0] = eq_v[v];
+                for u in 0..nb {
+                    let a = image(v, u);
+                    let lim = 1usize << u;
+                    for sub in 0..lim {
+                        w[sub | lim] = w[sub] * a;
+                    }
+                }
+            }
+        };
+        // The outer sum of the factors `vs` (at most 16 entries): entry
+        // `Σ_i sub_i ≪ (i·2^ell)` is `Σ_i W_{vs.start+i}[sub_i]`.
+        let outer = {
+            #[inline(always)]
+            |vs: std::ops::Range<usize>| -> [Gf; 16] {
+                let mut table = [Gf::zero(); 16];
+                let mut w = [Gf::zero(); 16];
+                factor(vs.start, &mut table);
+                let mut filled = sub_entries;
+                for v in vs.start + 1..vs.end {
+                    factor(v, &mut w);
+                    // new[x | sub ≪ (i·2^ell)] = table[x] + w[sub], the
+                    // highest `sub` first so every block reads the old
+                    // first one.
+                    for sub in (0..sub_entries).rev() {
+                        for x in 0..filled {
+                            table[sub * filled + x] = table[x] + w[sub];
+                        }
+                    }
+                    filled *= sub_entries;
+                }
+                debug_assert_eq!(filled, len.min(16));
+                table
+            }
+        };
+        if len == 256 {
+            // Factors below `2^{kk−1}` are the index's low nibble.
+            let half = 1usize << (kk - 1);
+            kernels::outer_sum_256(&outer(0..half), &outer(half..2 * half), out);
+        } else {
+            let table = outer(0..1 << kk);
+            for (slot, &value) in out.iter_mut().zip(&table) {
+                slot.write(value);
+            }
         }
     }
 
@@ -990,6 +1148,7 @@ impl<'a> Forest<'a> {
         Tables {
             data: buf,
             len: 32,
+            nibble_sums: false,
             factored: true,
         }
     }
@@ -1091,14 +1250,20 @@ impl<'a> Forest<'a> {
 
     /// Levels 5..t−1 into the (empty, pre-sized) `arena`, each at its
     /// [`Forest::upper_region`]: the first `fused` of them from level-4
-    /// rows computed 64 columns at a time into a task-local buffer and never
-    /// stored — a task owns level 4's rows `y0 + b·2^{t−4−fused}` for every
-    /// `b`, the whole subtree above row `y0` of level `4 + fused`, so every
-    /// product it emits reads rows it computed itself — and the levels
-    /// above those as products of the level below. Normally level 4 is
-    /// rebuilt when its turn comes ([`Forest::product_level_into`]); the
-    /// retention experiment additionally writes its tiles into a second
-    /// buffer and later uses that buffer as the arena.
+    /// rows computed into task-local buffers and never stored — a task owns
+    /// level 4's rows `y0 + b·2^{t−4−fused}` for every `b`, the whole
+    /// subtree above row `y0` of level `4 + fused`, so every product it
+    /// emits reads rows it computed itself — and the levels above those as
+    /// products of the level below. A task goes through its subtree a pair
+    /// of level-4 rows at a time: both rows in full, their product as a row
+    /// of level 5, then each row above whose two inputs that pair completes.
+    /// So the two tables of a level-4 row serve the whole row while they are
+    /// in L1 (not sixteen tables per 64 columns), and the arena is written a
+    /// whole row at a time (not seven rows 1 KB at a time). Normally level 4
+    /// is rebuilt into the arena when its turn comes
+    /// ([`Forest::product_level_into`]); the retention experiment
+    /// (`RETAIN_L4`) also copies each level-4 row into `retained_l4`, which
+    /// later serves as the arena.
     fn upper_levels_into<const RETAIN_L4: bool>(
         &self,
         tables: &Tables,
@@ -1144,57 +1309,63 @@ impl<'a> Forest<'a> {
                 RowsPtr::new(level, cols)
             })
             .collect();
+        // Row `y0 + b·sub` of level `4 + i` is the product of rows `b` and
+        // `b + 2^{fused−i}` (each `y0 + ·sub`) of level `3 + i`, so level-4
+        // pair `bp` gives row `bp` of level 5. Taking the pairs in
+        // bit-reversed order, pair `k` completes row `bp mod 2^{fused−i}` of
+        // level `4 + i` for each `i ≥ 2` whose `i − 1` low bits of `k` are
+        // all set: the other input was completed `2^{i−2}` pairs earlier.
+        let pairs = 1usize << (fused - 1);
+        // Expand separately so each scheduler inlines its own subtree task.
         macro_rules! fill_subtree {
             () => {
-                |y0| {
-                    let mut l4 = [[MaybeUninit::<Gf>::uninit(); 64]; 1 << FUSED_UPPER_LEVELS];
-                    for g in 0..groups {
-                        let base_c = g << 6;
-                        let width = 64.min(cols - base_c);
-                        let range = base_c..base_c + width;
-                        for (b, row) in l4.iter_mut().enumerate().take(1 << fused) {
-                            let y = y0 + b * sub;
-                            let tab = [tables.at(y), tables.at(y | (1 << (t - ell - 1)))];
+                |y0: usize| {
+                    let mut l4: [Box<[MaybeUninit<Gf>]>; 2] =
+                        std::array::from_fn(|_| Box::new_uninit_slice(cols));
+                    for k in 0..pairs {
+                        let bp =
+                            (0..fused - 1).fold(0, |bp, j| bp | ((k >> j) & 1) << (fused - 2 - j));
+                        for (side, row) in l4.iter_mut().enumerate() {
                             // This task owns rows `y0 + b·sub`.
-                            let pats = self.jit_patterns(ell, y, g, nib);
-                            kernels::jit_product_group(tab, &pats, &mut row[..width]);
+                            let y = y0 + (bp + side * pairs) * sub;
+                            let tab = [tables.at(y), tables.at(y | (1 << (t - ell - 1)))];
+                            for g in 0..groups {
+                                let base_c = g << 6;
+                                let width = 64.min(cols - base_c);
+                                let pats = self.jit_patterns(ell, y, g, nib);
+                                kernels::jit_product_group(
+                                    tab,
+                                    &pats,
+                                    &mut row[base_c..base_c + width],
+                                );
+                            }
                             if let Some(retained) = &retained {
-                                // SAFETY: this task alone owns row y=y0+b*sub;
-                                // disjoint groups cover its column range. The
-                                // product kernel initialized row[..width].
-                                unsafe {
-                                    retained
-                                        .row(y, range.clone())
-                                        .copy_from_slice(&row[..width]);
-                                }
+                                // SAFETY: this task alone owns row `y`, and
+                                // the product kernel wrote all of it above.
+                                unsafe { retained.row(y, 0..cols).copy_from_slice(row) };
                             }
                         }
-                        for i in 1..=fused {
-                            let half = 1usize << (fused - i);
-                            for bp in 0..half {
-                                let y = y0 + bp * sub;
-                                // SAFETY: the level-4 segments were written just
-                                // above (their first `width` slots); slots `range` of
-                                // rows `y` and `y + half·sub` of level `3 + i > 4`
-                                // were written by this task in this group's
-                                // iteration; row `y` of level `4 + i` belongs to it
-                                // alone.
-                                unsafe {
-                                    let (a, b): (&[Gf], &[Gf]) = if i == 1 {
-                                        (
-                                            init_prefix(&l4[bp], width),
-                                            init_prefix(&l4[bp + half], width),
-                                        )
-                                    } else {
-                                        let below = &above[i - 2];
-                                        (
-                                            below.row_init(y, range.clone()),
-                                            below.row_init(y + half * sub, range.clone()),
-                                        )
-                                    };
-                                    let o = above[i - 1].row(y, range.clone());
-                                    kernels::product_into(a, b, o);
+                        // SAFETY: both level-4 rows were written in full just
+                        // above; the rows of level `3 + i > 4` read below were
+                        // written by this task, at this pair or an earlier
+                        // one, and the rows written belong to it alone.
+                        unsafe {
+                            let [a, b] = [&l4[0], &l4[1]].map(|row| {
+                                std::slice::from_raw_parts(row.as_ptr().cast::<Gf>(), cols)
+                            });
+                            kernels::product_into(a, b, above[0].row(y0 + bp * sub, 0..cols));
+                            for i in 2..=fused {
+                                if (k >> (i - 2)) & 1 == 0 {
+                                    break;
                                 }
+                                let half = 1usize << (fused - i);
+                                let y = y0 + (bp & (half - 1)) * sub;
+                                let below = &above[i - 2];
+                                kernels::product_into(
+                                    below.row_init(y, 0..cols),
+                                    below.row_init(y + half * sub, 0..cols),
+                                    above[i - 1].row(y, 0..cols),
+                                );
                             }
                         }
                     }
@@ -1205,13 +1376,10 @@ impl<'a> Forest<'a> {
         if let Some(dispatch) = RowDispatch::new(sub, total * std::mem::size_of::<Gf>()) {
             dispatch.map_indices(sub, |indices| indices.for_each(fill_subtree!()));
         } else {
-            (0..sub)
-                .into_par_iter()
-                .with_min_len(1)
-                .for_each(fill_subtree!());
+            cfg_into_iter!(0..sub, 1).for_each(fill_subtree!());
         }
         #[cfg(not(feature = "parallel"))]
-        (0..sub).for_each(fill_subtree!());
+        cfg_into_iter!(0..sub, 1).for_each(fill_subtree!());
         // The levels above `4 + fused`, each the products of the one below.
         for lower in ell + 1 + fused..t - 1 {
             let (below, rest) = spare.split_at_mut(self.upper_region(lower + 1).start);
@@ -1266,7 +1434,7 @@ impl<'a> Forest<'a> {
         let groups = cols.div_ceil(64);
         let rows = 1usize << (low_bits - 1);
         debug_assert_eq!(eq_y.len(), rows);
-        let eq_t = transposed_eq(eq_c);
+        let eq_t = transposed_weights(eq_c);
         let sel = nibble::jit_selectors(ell);
         let nib = self.nibbles().map(|rows| (rows, &sel));
         let row = |y1: usize, bk: &mut kernels::SumBuckets| {
@@ -1301,7 +1469,11 @@ impl<'a> Forest<'a> {
                     bk,
                 );
             }
-            let (end, inf) = kernels::jit_bucket_finish([tab[0], tab[1]], send_one, bk);
+            let (end, inf) = if tables.nibble_sums {
+                kernels::jit_bucket_finish_nibbles([tab[0], tab[1]], send_one, bk)
+            } else {
+                kernels::jit_bucket_finish([tab[0], tab[1]], send_one, bk)
+            };
             let w = eq_y[y1];
             (end * w, inf * w)
         };
@@ -1411,7 +1583,7 @@ impl<'a> Forest<'a> {
         let (e_half, o_half) = out.split_at_mut(half);
         let (e_lo, e_hi) = e_half.split_at_mut(half / 2);
         let (o_lo, o_hi) = o_half.split_at_mut(half / 2);
-        let eq_t = transposed_eq(eq_c);
+        let eq_t = transposed_weights(eq_c);
         let sel = nibble::jit_selectors(ell);
         let nib = self.nibbles().map(|rows| (rows, &sel));
         // Keep the row arithmetic inside each iterator's own closure.
@@ -1523,7 +1695,6 @@ impl<'a> Forest<'a> {
         let t = self.t;
         let s = self.s;
         let kk = j - 1;
-        let tables = self.fold_table(ell, kk, challenges);
         let nb = 1usize << (ell + kk);
         debug_assert!(nb <= 4, "the pair buckets need nb ≤ 4");
         let y_bits = t - ell - 1 - j;
@@ -1534,13 +1705,17 @@ impl<'a> Forest<'a> {
         // two terms ([`Forest::bit_row_pair`]).
         let paired = nb == 1 && rows >= 2;
         let tasks = if paired { rows / 2 } else { rows };
+        // Before any fold each position's table is read by one row alone,
+        // which then builds its four itself ([`Forest::bit_row`]): no pass
+        // writing them all first.
+        let tables = (kk > 0 || paired).then(|| self.fold_table(ell, kk, challenges));
         let rows_nib = self.nibbles();
         let selectors = rows_nib.map(|_| BitSelectors::new(ell, j, paired));
         let nib = rows_nib.zip(selectors.as_ref());
         let task = |i: usize, buckets: &mut Buckets| {
             if paired {
                 self.bit_row_pair(
-                    &tables,
+                    tables.as_ref().expect("the paired rows read the tables"),
                     ell,
                     kk,
                     2 * i,
@@ -1553,7 +1728,16 @@ impl<'a> Forest<'a> {
                 )
             } else {
                 let (end, inf) = self.bit_row(
-                    &tables, ell, kk, nb, i, y_bits, &eq_t, send_one, buckets, nib,
+                    tables.as_ref(),
+                    ell,
+                    kk,
+                    nb,
+                    i,
+                    y_bits,
+                    &eq_t,
+                    send_one,
+                    buckets,
+                    nib,
                 );
                 let w = eq_y[i];
                 (end * w, inf * w)
@@ -1671,11 +1855,12 @@ impl<'a> Forest<'a> {
     }
 
     /// One row of [`Forest::bit_round`]: bucket the row's columns, then
-    /// contract with the four corner tables.
+    /// contract with the four corner tables, read from `tables` or, before
+    /// any fold (`None`), built here ([`Forest::leaf_products`]).
     #[allow(clippy::too_many_arguments)]
     fn bit_row(
         &self,
-        tables: &Tables,
+        tables: Option<&Tables>,
         ell: usize,
         kk: usize,
         nb: usize,
@@ -1699,18 +1884,28 @@ impl<'a> Forest<'a> {
         let mut words = [0u64; 8];
         let mut lh = [0u8; 64];
         let mut hl = [0u8; 64];
+        // The index blocks selected from the nibble rows, overwritten by
+        // every group.
+        let mut tuple = [[0u8; 64]; 1];
+        let mut pair = [[0u8; 64]; 4];
         let h = self.t - 4;
         let (q, yr) = (y >> h, y & ((1usize << h) - 1));
         for g in 0..groups {
             let eq_g = &eq_t[g << 6..(g + 1) << 6];
             if let Some((rows, BitSelectors::Tuple(sel))) = nib {
-                let mut idx = [[0u8; 64]; 1];
-                nibble::select(rows.block(yr, g), core::array::from_ref(&sel[q]), &mut idx);
-                kernels::scatter_add(&mut bk.tuples, &idx[0], eq_g);
+                nibble::select(
+                    rows.block(yr, g),
+                    core::array::from_ref(&sel[q]),
+                    &mut tuple,
+                );
+                kernels::scatter_add(&mut bk.tuples, &tuple[0], eq_g);
             } else if let Some((rows, BitSelectors::Pairs(sel))) = nib {
-                let mut idx = [[0u8; 64]; 4];
-                nibble::select(rows.block(yr, g), sel, &mut idx);
-                kernels::scatter_add4([&mut bk.ll, &mut bk.hh, &mut bk.lh, &mut bk.hl], &idx, eq_g);
+                nibble::select_pairs(rows.block(yr, g), sel, &mut pair);
+                kernels::scatter_add4(
+                    [&mut bk.ll, &mut bk.hh, &mut bk.lh, &mut bk.hl],
+                    &pair,
+                    eq_g,
+                );
             } else if nb <= 2 {
                 // Tuple byte: corner `i`'s pattern at bits `i·nb..`.
                 words = [0u64; 8];
@@ -1756,8 +1951,17 @@ impl<'a> Forest<'a> {
             }
         }
         let q = |corner: usize| (corner_p(corner) << low_bits) | corner_y(corner);
-        let (t_e_lo, t_e_hi) = (tables.at(q(0)), tables.at(q(1)));
-        let (t_o_lo, t_o_hi) = (tables.at(q(2)), tables.at(q(3)));
+        let mut built = [[Gf::zero(); 16]; 4];
+        let [t_e_lo, t_e_hi, t_o_lo, t_o_hi]: [&[Gf]; 4] = match tables {
+            Some(tables) => std::array::from_fn(|corner| tables.at(q(corner))),
+            None => {
+                debug_assert_eq!(kk, 0);
+                for (corner, table) in built.iter_mut().enumerate() {
+                    self.leaf_products(ell, q(corner), &mut table[..entries]);
+                }
+                std::array::from_fn(|corner| &built[corner][..entries])
+            }
+        };
         let ll = kernels::contract(t_e_lo, t_o_lo, &bk.ll[..pairs]);
         let hh = kernels::contract(t_e_hi, t_o_hi, &bk.hh[..pairs]);
         let end = if send_one { hh } else { ll };
@@ -1769,31 +1973,61 @@ impl<'a> Forest<'a> {
             + ll;
         (end, inf)
     }
+
+    /// Position `q`'s table of level `ell` before any fold, as
+    /// [`Forest::fold_table`] has it, into `out` (`2^{2^ell}` entries): entry
+    /// `sub` is `Π_{u ∈ sub} A(q + u·2^{t−ell})`.
+    #[inline]
+    fn leaf_products(&self, ell: usize, q: usize, out: &mut [Gf]) {
+        debug_assert_eq!(out.len(), 1usize << (1usize << ell));
+        out[0] = Gf::one();
+        for u in 0..(1usize << ell) {
+            let a = self.images[q | (u << (self.t - ell))];
+            let lim = 1usize << u;
+            for sub in 0..lim {
+                out[sub | lim] = out[sub] * a;
+            }
+        }
+    }
 }
 
 /// The per-task bucket store of the bit rounds: 256 entries each so every
 /// byte index is in bounds; only the used prefixes are cleared per row.
+/// One allocation (rayon builds a store for every split of a region), with
+/// the four pair histograms adjacent.
+#[repr(C)]
 struct Buckets {
-    tuples: Vec<Gf>,
-    ll: Vec<Gf>,
-    lh: Vec<Gf>,
-    hl: Vec<Gf>,
-    hh: Vec<Gf>,
+    tuples: [Gf; 256],
+    ll: [Gf; 256],
+    lh: [Gf; 256],
+    hl: [Gf; 256],
+    hh: [Gf; 256],
 }
 
 impl Buckets {
-    fn new() -> Self {
-        let fresh = || vec![Gf::zero(); 256];
-        Self {
-            tuples: fresh(),
-            ll: fresh(),
-            lh: fresh(),
-            hl: fresh(),
-            hh: fresh(),
-        }
+    fn new() -> Box<Self> {
+        let fresh = [Gf::ZERO; 256];
+        Box::new(Self {
+            tuples: fresh,
+            ll: fresh,
+            lh: fresh,
+            hl: fresh,
+            hh: fresh,
+        })
     }
 
     fn reset(&mut self, nb: usize) {
+        if nb == 4 {
+            // Width 4 uses the pair histograms in full, and they lie side
+            // by side: four fills of a constant size with the zero
+            // constant, which compile to one 16 KB block clear. Every row
+            // of the levels' last bit round comes through here.
+            self.ll = [Gf::ZERO; 256];
+            self.lh = [Gf::ZERO; 256];
+            self.hl = [Gf::ZERO; 256];
+            self.hh = [Gf::ZERO; 256];
+            return;
+        }
         let pairs = 1usize << (2 * nb);
         let zero = Gf::zero();
         if nb <= 2 {
@@ -2026,18 +2260,6 @@ fn level_up_into(lower: &[Gf], out: &mut [MaybeUninit<Gf>], columns: Option<usiz
         });
 }
 
-/// The first `len` slots of `buf` as values.
-///
-/// # Safety
-/// Those slots must have been written.
-#[inline]
-unsafe fn init_prefix(buf: &[MaybeUninit<Gf>; 64], len: usize) -> &[Gf] {
-    debug_assert!(len <= 64);
-    // SAFETY: in bounds; `MaybeUninit<Gf>` has `Gf`'s layout and the prefix
-    // is initialised per the contract.
-    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<Gf>(), len) }
-}
-
 /// Row access into an uninitialised level for tasks that own disjoint
 /// rows: `row(y, range)` is row `y`'s slots in the column range `range`,
 /// `row_init(y, range)` the same slots once written, so no value view
@@ -2146,6 +2368,15 @@ fn transposed_eq(eq_c: &[Gf]) -> Vec<Gf> {
         }
     }
     out
+}
+
+/// [`transposed_eq`] in the form the table rounds multiply by
+/// ([`kernels::ColWeight`]).
+fn transposed_weights(eq_c: &[Gf]) -> Vec<kernels::ColWeight> {
+    transposed_eq(eq_c)
+        .iter()
+        .map(kernels::ColWeight::new)
+        .collect()
 }
 
 /// Bit-slices `words` (one 64-column word per pattern bit, at most 8) into
@@ -2302,6 +2533,9 @@ mod tests {
                     for g in 0..groups {
                         let mut got = [[0u8; 64]; 2];
                         nibble::select(rows.block(y, g), &sel, &mut got);
+                        let mut got_jit = [[0u8; 64]; 2];
+                        nibble::select_jit(ell, rows.block(y, g), &sel, &mut got_jit);
+                        assert_eq!(got_jit, got, "select_jit t={t} s={s} ell={ell} y={y} g={g}");
                         for (p, block) in got.iter().enumerate() {
                             forest.corner_words(ell, MATERIALISED_LEVEL - ell, p, y, g, &mut words);
                             assert_eq!(
@@ -2409,11 +2643,21 @@ mod tests {
                                     (want[1][m] & 0xF0) | (want[0][m] & 0x0F)
                                 });
                                 let mut got = [[0u8; 64]; 4];
-                                nibble::select(rows.block(yr, g), sel, &mut got);
+                                nibble::select_pairs(rows.block(yr, g), sel, &mut got);
                                 assert_eq!(
                                     got,
                                     [want[0], want[1], lh, hl],
                                     "pairs t={t} s={s} ell={ell} j={j} y={y} g={g}"
+                                );
+                                let mut portable = [[0u8; 64]; 4];
+                                nibble::select_pairs_portable(
+                                    rows.block(yr, g),
+                                    sel,
+                                    &mut portable,
+                                );
+                                assert_eq!(
+                                    portable, got,
+                                    "portable pairs t={t} s={s} ell={ell} j={j} y={y} g={g}"
                                 );
                             }
                         }
@@ -2459,6 +2703,16 @@ mod tests {
                 forest.fold_table_in(ell, kk, &r, stale.clone()),
             ] {
                 assert_eq!(tables.len, 1usize << (nb << kk));
+                assert_eq!(tables.nibble_sums, kk >= 1 && tables.len == 256);
+                if tables.nibble_sums {
+                    for q in 0..1usize << (t - ell - kk) {
+                        let tab = tables.at(q);
+                        for a in 0..256 {
+                            let sum = tab[a & 15] + tab[a & 0xF0] + tab[0];
+                            assert_eq!(tab[a], sum, "nibble sums ell={ell} kk={kk} q={q} a={a}");
+                        }
+                    }
+                }
                 for q in 0..1usize << (t - ell - kk) {
                     let (p, y) = (q >> low_bits, q & ((1usize << low_bits) - 1));
                     for (x, &got) in tables.at(q).iter().enumerate() {
@@ -2524,6 +2778,62 @@ mod tests {
         *state ^= *state >> 7;
         *state ^= *state << 17;
         Gf::new(*state, state.rotate_left(29))
+    }
+
+    /// A row of a bit round before any fold builds its four corner tables
+    /// itself; the sums are the ones the tables of the pass give, on both
+    /// index paths, for every row and either endpoint (the buckets reused
+    /// from row to row).
+    #[test]
+    fn built_corner_tables_match_the_fold_tables() {
+        for (t, s) in [(4usize, 0usize), (4, 6), (5, 6), (6, 3), (7, 7), (9, 8)] {
+            let (packed, images) = random_grid(t, s, (t * 613 + s) as u64);
+            let mut state = 0x0B17_0C0A ^ (t * 17 + s) as u64;
+            for nibble in [false, true] {
+                let mode = PatternMode {
+                    nibble,
+                    nibble_from: 0,
+                };
+                let forest = Forest::new(t, s, &packed, &images).with_patterns(mode);
+                for ell in 1..=2usize {
+                    let (j, kk) = (1usize, 0usize);
+                    let nb = 1usize << ell;
+                    let y_bits = t - ell - 1 - j;
+                    let external: Vec<Gf> = (0..t - ell - 1 + s)
+                        .map(|_| random_gf(&mut state))
+                        .collect();
+                    let eq_t = transposed_eq(&eq_table(&external[..s]));
+                    let tables = forest.fold_table(ell, kk, &[]);
+                    let rows_nib = forest.nibbles();
+                    let selectors = rows_nib.map(|_| BitSelectors::new(ell, j, false));
+                    let nib = rows_nib.zip(selectors.as_ref());
+                    let mut bk = Buckets::new();
+                    for y in 0..1usize << y_bits {
+                        for send_one in [false, true] {
+                            let want = forest.bit_row(
+                                Some(&tables),
+                                ell,
+                                kk,
+                                nb,
+                                y,
+                                y_bits,
+                                &eq_t,
+                                send_one,
+                                &mut bk,
+                                nib,
+                            );
+                            let got = forest.bit_row(
+                                None, ell, kk, nb, y, y_bits, &eq_t, send_one, &mut bk, nib,
+                            );
+                            assert_eq!(
+                                got, want,
+                                "t={t} s={s} nibble={nibble} ell={ell} y={y} send_one={send_one}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Every bit round's two sums of levels 0 and 1 — either endpoint, any
@@ -3056,6 +3366,9 @@ mod tests {
             (9, 6),
             (10, 8),
             (11, 7),
+            // 1024 columns and more: the JIT folds read pre-scaled tables.
+            (6, 10),
+            (7, 12),
         ] {
             let (packed, images) = random_grid(t, s, (t * 1000 + s) as u64);
             let mut state = 0x5151_5eed ^ (t * 31 + s) as u64;
@@ -3085,6 +3398,74 @@ mod tests {
             for (nibble, p, c, n) in &runs[1..] {
                 assert_eq!((p, c), (point, claim), "t={t} s={s} nibble={nibble}");
                 assert!(n == narg, "transcript t={t} s={s} nibble={nibble}");
+            }
+        }
+    }
+
+    /// The build pass gives levels 5..t−1 the products the materialised path
+    /// gives (level 3 off the bits, each level above the products of the one
+    /// below), at every depth of fusing the pass allows, with and without
+    /// the nibble rows.
+    #[test]
+    fn upper_levels_match_the_materialised_levels() {
+        for (t, s) in [
+            (6usize, 0usize),
+            (6, 7),
+            (7, 1),
+            (7, 6),
+            (8, 5),
+            (9, 7),
+            (10, 3),
+            (11, 6),
+        ] {
+            let (packed, images) = random_grid(t, s, (t * 7919 + s) as u64);
+            let ell = MATERIALISED_LEVEL;
+            for nibble in [false, true] {
+                let mode = PatternMode {
+                    nibble,
+                    nibble_from: 0,
+                };
+                let forest = Forest::new(t, s, &packed, &images).with_patterns(mode);
+                // `levels[i]` is level `3 + i`.
+                let mut levels = vec![forest.materialise_level(ell)];
+                for _ in ell + 1..t {
+                    let next = level_up(&levels[levels.len() - 1]);
+                    levels.push(next);
+                }
+                let tables = forest.fold_table(ell, 0, &[]);
+                let cap = 1usize << (t - ell - 1 + s);
+                for fused in 1..=t - ell - 2 {
+                    // Two arenas whose free slots hold different poisons, so
+                    // that a slot read before the pass writes it, or never
+                    // written, cannot hold the right value in both.
+                    let poisons = [Gf::new(0xDEAD_BEEF, 0xFEED_F00D), Gf::new(u64::MAX, 1)];
+                    let arenas = poisons.map(|poison| {
+                        let mut arena = vec![poison; cap];
+                        arena.clear();
+                        forest.upper_levels_into::<false>(
+                            &tables,
+                            &mut arena,
+                            fused,
+                            &mut Vec::new(),
+                        );
+                        arena
+                    });
+                    let label = format!("t={t} s={s} nibble={nibble} fused={fused}");
+                    assert!(arenas[0] == arenas[1], "{label}: a slot kept its poison");
+                    for level in ell + 2..t {
+                        assert!(
+                            arenas[0][forest.upper_region(level)] == levels[level - ell][..],
+                            "{label} level={level}"
+                        );
+                    }
+                    // The retention experiment builds the same levels and
+                    // keeps an exact copy of level 4.
+                    let mut arena = Vec::with_capacity(cap);
+                    let mut retained = Vec::with_capacity(cap);
+                    forest.upper_levels_into::<true>(&tables, &mut arena, fused, &mut retained);
+                    assert!(arena == arenas[0], "{label}: retention changed the arena");
+                    assert!(retained == levels[1], "{label}: retained level 4");
+                }
             }
         }
     }

@@ -1,5 +1,7 @@
 use crate::field::Gf128;
 
+// On aarch64 the NEON twin runs instead, and only its tests call this one.
+#[cfg_attr(all(target_arch = "aarch64", target_feature = "aes"), allow(dead_code))]
 #[inline]
 pub(super) fn butterfly_row_pair(top: &mut [Gf128], bot: &mut [Gf128], twiddle: Gf128) {
     for lane in 0..top.len() {
@@ -10,6 +12,8 @@ pub(super) fn butterfly_row_pair(top: &mut [Gf128], bot: &mut [Gf128], twiddle: 
     }
 }
 
+// On aarch64 the NEON twin runs instead, and only its tests call this one.
+#[cfg_attr(all(target_arch = "aarch64", target_feature = "aes"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn butterfly_fused_2layer(

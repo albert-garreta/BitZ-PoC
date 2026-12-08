@@ -3,6 +3,12 @@
 
 PoC implementation of BitZ PCS and BitZ-SNARK, from the paper https://eprint.iacr.org/2026/2141. 
 
+Work on logarithmic versions of BitZ (BitZ-polylog and BitZ-recursion-friendly,
+which prove the square-root-size part of BitZ's proof and verifier work with a
+smaller BitZ instance) is on the branch
+[`bitz-logarithmic`](../../tree/bitz-logarithmic); see `docs/bitz-logarithmic.md`
+there.
+
 
 ## Reproducing the paper's benchmarks
 

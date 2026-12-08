@@ -1410,33 +1410,11 @@ pub fn inner_product(a: &[Gf128], b: &[Gf128]) -> Gf128 {
 /// the "vertical" and "horizontal" dimensions swapped. The BaseFold target is
 /// `T = ⟨s_hat_u, eq_ind(r'')⟩`.
 ///
-/// Naive O(128²) bit-extract implementation. NEON acceleration via bit
-/// transpose intrinsics is future work.
+/// The same matrix transpose as `TensorAlgebra::transpose`, on a copy.
 pub fn tensor_algebra_transpose(s_hat_v: &[Gf128]) -> Vec<Gf128> {
     assert_eq!(s_hat_v.len(), 1 << LOG_PACKING);
-    let mut s_hat_u = vec![Gf128::ZERO; 1 << LOG_PACKING];
-    for i_skip in 0..128 {
-        let elem = s_hat_v[i_skip];
-        // Iterate over the 128 bits b of `elem`; deposit into s_hat_u[b]'s bit i_skip.
-        for b in 0..64 {
-            if (elem.lo >> b) & 1 == 1 {
-                if i_skip < 64 {
-                    s_hat_u[b].lo |= 1u64 << i_skip;
-                } else {
-                    s_hat_u[b].hi |= 1u64 << (i_skip - 64);
-                }
-            }
-        }
-        for b in 0..64 {
-            if (elem.hi >> b) & 1 == 1 {
-                if i_skip < 64 {
-                    s_hat_u[64 | b].lo |= 1u64 << i_skip;
-                } else {
-                    s_hat_u[64 | b].hi |= 1u64 << (i_skip - 64);
-                }
-            }
-        }
-    }
+    let mut s_hat_u = s_hat_v.to_vec();
+    crate::pcs::tensor_algebra::square_transpose(&mut s_hat_u);
     s_hat_u
 }
 
@@ -1684,6 +1662,91 @@ pub(crate) fn fold_b128_from_table(eq_lo: &[Gf128], eq_hi: &[Gf128], tables: &[G
             }
         });
     out
+}
+
+/// [`fold_b128_elems_split`] fused with the passes that follow it in a
+/// batched opening, all done block by block while the block is in L1:
+///
+/// - `add = Some((add_lo, add_hi))` adds a second split product to every
+///   slot: slot `c·B + i` (`B = eq_lo.len()`) gains `add_lo[i]·add_hi[c]`
+///   (an out-of-domain claim batched into the basis).
+/// - `witness = Some(w)` accumulates Ligerito's round-0 sumcheck message
+///   over `(w, basis)` on the final slot values, `u_0 = Σ_j w[2j]·b[2j]`
+///   and `u_2 = Σ_j (w[2j] + w[2j+1])·(b[2j] + b[2j+1])`.
+///
+/// The basis is the same field elements as the split fold followed by a
+/// pass that adds the product (each slot the sum of the same two field
+/// elements), and the message is the sum Ligerito's first round forms over
+/// the same pairs: products accumulated unreduced and reduced once, which
+/// is exact because the reduction is linear over GF(2).
+pub fn fold_b128_elems_split_fused(
+    eq_lo: &[Gf128],
+    eq_hi: &[Gf128],
+    eq_r_dprime: &[Gf128],
+    add: Option<(&[Gf128], &[Gf128])>,
+    witness: Option<&[Gf128]>,
+) -> (Vec<Gf128>, Option<(Gf128, Gf128)>) {
+    use crate::field::Gf128Product;
+    use rayon::prelude::*;
+    let b = eq_lo.len();
+    let len = b * eq_hi.len();
+    if let Some((add_lo, add_hi)) = add {
+        assert_eq!(add_lo.len(), b);
+        assert_eq!(add_hi.len(), eq_hi.len());
+    }
+    if let Some(w) = witness {
+        assert_eq!(w.len(), len);
+        assert!(b.is_multiple_of(2), "a pair of slots must not straddle two blocks");
+    }
+    let tables = build_fold_byte_table(eq_r_dprime);
+    let fill = |hi: usize, out_block: &mut [Gf128]| {
+        let e_hi = eq_hi[hi];
+        match add {
+            Some((add_lo, add_hi)) => {
+                let a_hi = add_hi[hi];
+                for ((slot, &lo), &a_lo) in out_block.iter_mut().zip(eq_lo).zip(add_lo) {
+                    *slot = fold_one_slot(lo * e_hi, &tables) + a_lo * a_hi;
+                }
+            }
+            None => {
+                for (slot, &lo) in out_block.iter_mut().zip(eq_lo) {
+                    *slot = fold_one_slot(lo * e_hi, &tables);
+                }
+            }
+        }
+    };
+    // Each slot is written exactly once (by `fill`) before any read.
+    let mut out = crate::scratch::take_f128(len);
+    let Some(w) = witness else {
+        out.par_chunks_mut(b)
+            .enumerate()
+            .for_each(|(hi, out_block)| fill(hi, out_block));
+        return (out, None);
+    };
+    let [u_0, u_2] = out
+        .par_chunks_mut(b)
+        .zip(w.par_chunks(b))
+        .enumerate()
+        .map(|(hi, (out_block, w_block))| {
+            fill(hi, out_block);
+            let mut acc = [Gf128Product::zero(); 2];
+            let (fp, _) = w_block.as_chunks::<2>();
+            let (bp, _) = out_block.as_chunks::<2>();
+            for (&[f0, f1], &[b0, b1]) in fp.iter().zip(bp) {
+                acc[0] ^= f0.mul_unreduced(b0);
+                acc[1] ^= (f0 + f1).mul_unreduced(b0 + b1);
+            }
+            acc
+        })
+        .reduce(
+            || [Gf128Product::zero(); 2],
+            |mut acc, other| {
+                acc[0] ^= other[0];
+                acc[1] ^= other[1];
+                acc
+            },
+        );
+    (out, Some((u_0.reduce(), u_2.reduce())))
 }
 
 // ---------------------------------------------------------------------------
@@ -2773,9 +2836,9 @@ pub fn eval_rs_eq_finish_from_prefix(
 /// - `q_i = 0`: `new_eval = (1 + z_i) · eval`
 /// - `q_i = 1`: `new_eval = z_i · eval`
 ///
-/// Both reduce to a single in-place `scale_vertical`, eliminating all the
-/// per-step clones, transposes, and additions of the general path. Each suffix
-/// step becomes one 128-mult instead of ~8 passes.
+/// Both reduce to a `scale_vertical`, eliminating all the per-step clones,
+/// transposes, and additions of the general path; the whole suffix is one
+/// scalar product and one pass of 128 multiplies.
 ///
 /// `y_bits` encodes the suffix as a bitmask: bit `j` is the j-th suffix coord.
 pub fn eval_rs_eq_finish_from_prefix_binary_q(
@@ -2789,18 +2852,17 @@ pub fn eval_rs_eq_finish_from_prefix_binary_q(
         z_vals_suffix.len() <= 32,
         "y_bits is u32; suffix > 32 not supported"
     );
-    let mut eval = prefix.clone();
+    // The suffix steps scale every element by one scalar each: multiply the
+    // scalars first and scale the 128 elements once.
+    let mut scalar = Gf128::ONE;
     for (j, &z_i) in z_vals_suffix.iter().enumerate() {
-        let scalar = if (y_bits >> j) & 1 == 1 {
+        scalar *= if (y_bits >> j) & 1 == 1 {
             z_i
         } else {
             Gf128::ONE + z_i
         };
-        for e in eval.elems.iter_mut() {
-            *e *= scalar;
-        }
     }
-    eval.fold_vertical(eq_r_dprime)
+    prefix.clone().scale_vertical(scalar).fold_vertical(eq_r_dprime)
 }
 
 #[cfg(test)]
@@ -3032,6 +3094,26 @@ mod tests {
             &mut ch_v,
         );
         assert!(matches!(res, Err(VerifyError::ClaimMismatch)));
+    }
+
+    /// `bit i of s_hat_u[b] == bit b of s_hat_v[i]`, the definition.
+    #[test]
+    fn transpose_exchanges_rows_and_columns() {
+        let mut rng = Rng::new(0x7A26);
+        let s_hat_v: Vec<Gf128> = (0..128).map(|_| rng.f128()).collect();
+        let s_hat_u = tensor_algebra_transpose(&s_hat_v);
+        let bit = |x: Gf128, b: usize| -> u64 {
+            if b < 64 {
+                (x.lo >> b) & 1
+            } else {
+                (x.hi >> (b - 64)) & 1
+            }
+        };
+        for i in 0..128 {
+            for b in 0..128 {
+                assert_eq!(bit(s_hat_u[b], i), bit(s_hat_v[i], b), "i={i} b={b}");
+            }
+        }
     }
 
     /// Tensor-algebra transpose is involutive (applying it twice returns the
@@ -3313,6 +3395,45 @@ mod tests {
                     got, reference,
                     "fold_b128_elems_split mismatch l={l} n_lo={n_lo}"
                 );
+            }
+        }
+    }
+
+    /// `fold_b128_elems_split_fused` is the split fold, plus the added split
+    /// product at every slot, and its round-0 message is the one formed
+    /// directly over the finished basis, for every split width with and
+    /// without the added product.
+    #[test]
+    fn fold_b128_elems_split_fused_matches_the_separate_passes() {
+        let mut rng = Rng::new(0xF05E);
+        for &l in &[1usize, 2, 4, 7] {
+            let r: Vec<Gf128> = (0..l).map(|_| rng.f128()).collect();
+            let eq_r: Vec<Gf128> = (0..128).map(|_| rng.f128()).collect();
+            let witness: Vec<Gf128> = (0..1usize << l).map(|_| rng.f128()).collect();
+            for n_lo in 1..=l {
+                let (eq_lo, eq_hi) = build_eq_split(&r, n_lo);
+                let add_lo: Vec<Gf128> = (0..eq_lo.len()).map(|_| rng.f128()).collect();
+                let add_hi: Vec<Gf128> = (0..eq_hi.len()).map(|_| rng.f128()).collect();
+                for add in [None, Some((&add_lo[..], &add_hi[..]))] {
+                    let mut basis = fold_b128_elems_split(&eq_lo, &eq_hi, &eq_r);
+                    if add.is_some() {
+                        for (j, slot) in basis.iter_mut().enumerate() {
+                            *slot += add_lo[j % eq_lo.len()] * add_hi[j / eq_lo.len()];
+                        }
+                    }
+                    let (u0, u2) = witness.chunks_exact(2).zip(basis.chunks_exact(2)).fold(
+                        (Gf128::ZERO, Gf128::ZERO),
+                        |(u0, u2), (w, b)| (u0 + w[0] * b[0], u2 + (w[0] + w[1]) * (b[0] + b[1])),
+                    );
+                    let what = format!("l={l} n_lo={n_lo} add={}", add.is_some());
+                    let (got, none) = fold_b128_elems_split_fused(&eq_lo, &eq_hi, &eq_r, add, None);
+                    assert_eq!(got, basis, "{what}");
+                    assert!(none.is_none(), "{what}");
+                    let (got, message) =
+                        fold_b128_elems_split_fused(&eq_lo, &eq_hi, &eq_r, add, Some(&witness[..]));
+                    assert_eq!(got, basis, "{what}");
+                    assert_eq!(message, Some((u0, u2)), "{what}");
+                }
             }
         }
     }

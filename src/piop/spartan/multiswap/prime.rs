@@ -130,7 +130,7 @@ impl MultiswapPrimeProfile {
             fingerprint_max: params.projection_max,
             reduction_min: reduction.min,
             reduction_max: reduction.max,
-            reduction_grinding: reduction.grinding_bits as usize,
+            reduction_grinding: reduction.grinding.ceil_bits() as usize,
         })
     }
 

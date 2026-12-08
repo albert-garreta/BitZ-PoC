@@ -637,18 +637,136 @@ fn bitz_opening_roundtrips_and_rejects_old_versions() {
     }
 }
 
-/// The structured bitz opening takes the instance counts its block
-/// transposes read, up to 2^7 compressions; from 2^8 on the relation keeps
-/// the dense virtual opening.
+/// The structured bitz opening is the default up to 2^7 compressions; from
+/// 2^8 on the relation keeps the dense virtual opening unless asked for the
+/// structured one, which every size admits.
 #[test]
-fn bitz_structured_opening_stops_at_its_transpose_width() {
-    for (log_compressions, structured) in [(7, true), (8, false)] {
+fn bitz_structured_opening_is_the_default_up_to_128_compressions() {
+    for (log_compressions, structured) in [(3, true), (7, true), (8, false), (9, false)] {
         let prepared = prepare_sha256_ecdsa(log_compressions, 100, OuterMode::Split).unwrap();
         assert_eq!(
             prepared.bitz.is_some(),
             structured,
             "2^{log_compressions} compressions"
         );
+        let forced = prepared.with_structured_opening().unwrap();
+        assert!(forced.bitz.is_some(), "2^{log_compressions} compressions, forced");
+        assert_eq!(forced.modulus_bits(), 113);
+    }
+}
+
+/// The dense opening's default claim grid keeps `⌈bits/2⌉ ≤ 13` rows and the
+/// 113-bit modulus at both targets, as does the structured opening; 17 rows
+/// through `with_dense_claim_rows` pay for themselves with a 110-bit modulus.
+/// Every prime of the drawn interval keeps the integer folds below the
+/// generator's order, and the modulus is the widest that does whenever the
+/// grid sets it (17 rows, structured).
+#[test]
+fn dense_claim_rows_match_the_modulus_interval() {
+    use crate::bitz::Shape;
+    for (log_compressions, lambda, rows, bits) in [
+        (7, 100, None, 113),
+        (8, 100, None, 113),
+        (8, 128, None, 113),
+        (8, 100, Some(17), 110),
+    ] {
+        let mut prepared = prepare_sha256_ecdsa(log_compressions, lambda, OuterMode::Split).unwrap();
+        if prepared.bitz.is_none() {
+            let grid = prepared.h_layout.row_vars + prepared.h_layout.col_vars;
+            assert_eq!(prepared.h_layout.row_vars, grid.div_ceil(2).min(13), "2^{log_compressions} at {lambda}");
+        }
+        if let Some(rows) = rows {
+            prepared = prepared.with_dense_claim_rows(rows).unwrap();
+            assert_eq!(prepared.h_layout.row_vars, rows, "2^{log_compressions} at {lambda}");
+        }
+        assert_eq!(prepared.modulus_bits(), bits, "2^{log_compressions} at {lambda}");
+        let t = match &prepared.bitz {
+            Some(chained) => chained.layout.row_vars,
+            None => prepared.h_layout.row_vars,
+        };
+        let shape = Shape::new(t, 1).unwrap();
+        assert!(shape.supports_modulus_bound((1u128 << bits) - 1));
+        if rows.is_some() || prepared.bitz.is_some() {
+            assert!(!Shape::new(t + 1, 1).unwrap().supports_modulus_bound((1u128 << bits) - 1));
+        }
+        assert!(super::relation::MODULUS_RANGE.contains(&(1u128 << (bits - 1))));
+    }
+}
+
+/// 2^9 compressions (512 instances, the tail's reads off the instance-row
+/// word) through the structured opening: the proof survives its codec and
+/// verifies, a relation prepared for the dense opening rejects it, and a
+/// flipped byte is rejected (run with `--ignored`).
+#[test]
+#[ignore = "2^9 compressions end to end"]
+fn bitz_structured_opening_past_128_instances_proves_and_verifies() {
+    use crate::ligerito_flock::LigeritoSelection;
+    use crate::transcript::Blake3Transcript;
+    let (statement, message) = secp256k1_fixture_at(9);
+    let prepare = || {
+        prepare_sha256_ecdsa_on(EcdsaCircuit::Secp256k1BiniusMatched, 9, 100, OuterMode::Split)
+            .unwrap()
+            .with_ligerito(LigeritoSelection::JOHNSON)
+            .unwrap()
+    };
+    let dense = prepare();
+    let structured = prepare().with_structured_opening().unwrap();
+    assert!(dense.bitz.is_none() && structured.bitz.is_some());
+    let witness = generate_sha256_ecdsa_witness(&structured, &statement, &message).unwrap();
+    let hint = commit_sha256_ecdsa(&structured, &witness).unwrap();
+    let proof = prove_sha256_ecdsa(&mut Blake3Transcript::new(), &structured, &statement, &witness, &hint, 4)
+        .unwrap();
+    let bytes = proof.to_bytes();
+    let decoded = Sha256EcdsaProof::from_bytes(&bytes).unwrap();
+    let verify = |prepared: &PreparedSha256Ecdsa, proof: &Sha256EcdsaProof| {
+        verify_sha256_ecdsa(&mut Blake3Transcript::new(), prepared, &statement, &hint.commitment, proof)
+    };
+    verify(&structured, &decoded).unwrap();
+    eprintln!("2^9 structured proof bytes: {}", bytes.len());
+    assert!(verify(&dense, &decoded).is_err(), "the dense relation accepted a structured proof");
+    // Structured and logarithmic: the folds' bits committed instead.
+    let ladder = crate::bitz::logarithmic::MuLadder::parse("lad:8:3:3:7", 100).unwrap();
+    let both = prepare()
+        .with_structured_opening()
+        .unwrap()
+        .with_log_opening(ladder, Some(10))
+        .unwrap();
+    let log_bytes = prove_sha256_ecdsa(&mut Blake3Transcript::new(), &both, &statement, &witness, &hint, 4)
+        .unwrap()
+        .to_bytes();
+    let log_decoded = Sha256EcdsaProof::from_bytes(&log_bytes).unwrap();
+    verify(&both, &log_decoded).unwrap();
+    eprintln!("2^9 structured + log proof bytes: {}", log_bytes.len());
+    assert!(verify(&structured, &log_decoded).is_err(), "the structured relation accepted a log proof");
+    assert!(verify(&both, &decoded).is_err(), "the log relation accepted a plain structured proof");
+    // Taller grids (2^18 rows, q < 2^109): their own commitment layout.
+    let tall = || prepare().with_structured_opening().unwrap().with_structured_rows(18).unwrap();
+    assert_eq!(tall().modulus_bits(), 109);
+    let tall_witness = generate_sha256_ecdsa_witness(&tall(), &statement, &message).unwrap();
+    let tall_hint = commit_sha256_ecdsa(&tall(), &tall_witness).unwrap();
+    for (name, prepared) in [
+        ("tall", tall()),
+        ("tall + log", tall().with_log_opening(ladder, Some(10)).unwrap()),
+    ] {
+        let proof = prove_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &tall_witness, &tall_hint, 4)
+            .unwrap();
+        let proof_bytes = proof.to_bytes();
+        let decoded = Sha256EcdsaProof::from_bytes(&proof_bytes).unwrap();
+        verify_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &tall_hint.commitment, &decoded)
+            .unwrap();
+        eprintln!("2^9 structured {name} (2^18 rows) proof bytes: {}", proof_bytes.len());
+        assert!(
+            verify_sha256_ecdsa(&mut Blake3Transcript::new(), &structured, &statement, &tall_hint.commitment, &decoded)
+                .is_err(),
+            "the 2^14-row relation accepted a {name} proof"
+        );
+    }
+    for index in [bytes.len() / 3, bytes.len() - 9] {
+        let mut tampered = bytes.clone();
+        tampered[index] ^= 1;
+        if let Ok(proof) = Sha256EcdsaProof::from_bytes(&tampered) {
+            assert!(verify(&structured, &proof).is_err(), "byte {index} flipped and accepted");
+        }
     }
 }
 
@@ -690,6 +808,503 @@ fn bitz_dense_opening_proves_and_verifies_at_256_compressions() {
         prover_transcript.get_challenge::<u128>(),
         verifier_transcript.get_challenge::<u128>()
     );
+}
+
+/// 2^8 compressions through BitZ logarithmic on the dense opening: the proof
+/// survives its byte codec and verifies, a relation prepared for the plain
+/// folds rejects it, and a flipped byte is rejected (run with `--ignored`).
+#[test]
+#[ignore = "2^8 compressions end to end, both openings"]
+fn bitz_log_dense_opening_proves_verifies_and_is_bound_to_its_mode() {
+    use crate::bitz::logarithmic::MuLadder;
+    use crate::ligerito_flock::LigeritoSelection;
+    use crate::transcript::Blake3Transcript;
+    let (statement, message) = fixture_at(8);
+    let prepare = || {
+        prepare_sha256_ecdsa(8, 100, OuterMode::Split)
+            .unwrap()
+            .with_ligerito(LigeritoSelection::JOHNSON)
+            .unwrap()
+    };
+    let folds = prepare();
+    let log = prepare()
+        .with_log_opening(MuLadder::parse("lad:5:3:3:7", 100).unwrap(), None)
+        .unwrap();
+    // The structured opening (2^7) takes the logarithmic variant too.
+    assert!(prepare_sha256_ecdsa(7, 100, OuterMode::Split)
+        .unwrap()
+        .with_log_opening(MuLadder::parse("lad:5:3:3:7", 100).unwrap(), None)
+        .is_ok_and(|p| p.bitz.is_some()));
+    let witness = generate_sha256_ecdsa_witness(&log, &statement, &message).unwrap();
+    let hint = commit_sha256_ecdsa(&log, &witness).unwrap();
+    let prove = |prepared: &PreparedSha256Ecdsa| {
+        prove_sha256_ecdsa(&mut Blake3Transcript::new(), prepared, &statement, &witness, &hint, 4)
+            .unwrap()
+    };
+    let verify = |prepared: &PreparedSha256Ecdsa, proof: &Sha256EcdsaProof| {
+        verify_sha256_ecdsa(&mut Blake3Transcript::new(), prepared, &statement, &hint.commitment, proof)
+    };
+    let bytes = prove(&log).to_bytes();
+    let decoded = Sha256EcdsaProof::from_bytes(&bytes).unwrap();
+    verify(&log, &decoded).unwrap();
+    let folds_bytes = prove(&folds).to_bytes();
+    eprintln!("2^8 proof bytes: folds {} log {}", folds_bytes.len(), bytes.len());
+    assert!(verify(&folds, &decoded).is_err(), "the folds' relation accepted a log proof");
+    for index in [bytes.len() / 3, bytes.len() - 9] {
+        let mut tampered = bytes.clone();
+        tampered[index] ^= 1;
+        if let Ok(proof) = Sha256EcdsaProof::from_bytes(&tampered) {
+            assert!(verify(&log, &proof).is_err(), "byte {index} flipped and accepted");
+        }
+    }
+}
+
+/// Proof bytes of the dense opening at λ = 100 on secp256k1: plain folds
+/// (the relation's own claim grid) against BitZ logarithmic over its claim
+/// rows `t`, recursive split `a` and fold-bit ladder rate, every proof
+/// verified, with the logarithmic proof's per-part split. Message sizes from
+/// `BITZ_SWEEP_SIZES` (default `8,10,12`), witness ladder rates from
+/// `BITZ_SWEEP_RATES` (exponents, default `3,5`), claim rows from
+/// `BITZ_SWEEP_T` (default `12,14,15,16,17`), fold-bit rates from
+/// `BITZ_SWEEP_R0` (default `5,6,7,8`). Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "parameter sweep"]
+fn bitz_log_dense_size_sweep() {
+    use crate::bitz::logarithmic::{MuLadder, take_last_sizes};
+    use crate::ligerito_flock::LigeritoSelection;
+    use crate::transcript::Blake3Transcript;
+    let list = |name: &str, default: &str| -> Vec<usize> {
+        std::env::var(name)
+            .unwrap_or_else(|_| default.into())
+            .split(',')
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.trim().parse().unwrap())
+            .collect()
+    };
+    for i in list("BITZ_SWEEP_SIZES", "8,10,12") {
+        let (statement, message) = secp256k1_fixture_at(i as u8);
+        for rate in list("BITZ_SWEEP_RATES", "3,5") {
+            let selection = LigeritoSelection::CustomJohnson { log_inv_rate: rate, initial_k: 4 };
+            let prepare = || {
+                prepare_sha256_ecdsa_on(EcdsaCircuit::Secp256k1BiniusMatched, i, 100, OuterMode::Split)
+                    .unwrap()
+                    .with_ligerito(selection)
+                    .unwrap()
+            };
+            let bytes = |prepared: &PreparedSha256Ecdsa| -> std::result::Result<usize, String> {
+                let witness = generate_sha256_ecdsa_witness(prepared, &statement, &message)
+                    .map_err(|e| format!("{e:?}"))?;
+                let hint = commit_sha256_ecdsa(prepared, &witness).map_err(|e| format!("{e:?}"))?;
+                let proof = prove_sha256_ecdsa(&mut Blake3Transcript::new(), prepared, &statement, &witness, &hint, 4)
+                    .map_err(|e| format!("{e:?}"))?;
+                verify_sha256_ecdsa(&mut Blake3Transcript::new(), prepared, &statement, &hint.commitment, &proof)
+                    .map_err(|e| format!("verify: {e:?}"))?;
+                Ok(proof.to_bytes().len())
+            };
+            let folds = prepare();
+            let (t0, s0) = (folds.h_layout.row_vars, folds.h_layout.col_vars);
+            eprintln!(
+                "SWEEP i={i} rate={rate} folds t={t0} s={s0} bytes={} fold_bytes={}",
+                bytes(&folds).unwrap(),
+                16usize << s0
+            );
+            let bits = t0 + s0;
+            // Plain folds on a taller claim grid (a narrower modulus, ground).
+            for t in list("BITZ_SWEEP_FOLD_T", "") .into_iter() {
+                if t >= bits {
+                    continue;
+                }
+                let result = prepare()
+                    .with_dense_claim_rows(t)
+                    .map_err(|e| format!("{e:?}"))
+                    .and_then(|p| {
+                        let q_bits = p.modulus_bits();
+                        let grind: u32 = p.security().map(|s| s.blocks.iter().map(|b| b.grinding_bits).sum()).unwrap_or(0);
+                        bytes(&p).map(|b| (b, q_bits, grind))
+                    });
+                match result {
+                    Ok((b, q_bits, grind)) => eprintln!(
+                        "SWEEP i={i} rate={rate} foldsT t={t} s={} q_bits={q_bits} grind_sum={grind} bytes={b} fold_bytes={}",
+                        bits - t,
+                        16usize << (bits - t)
+                    ),
+                    Err(e) => eprintln!("SWEEP i={i} rate={rate} foldsT t={t} ERR {e}"),
+                }
+            }
+            for t in list("BITZ_SWEEP_T", "12,14,15,16,17") {
+                if t >= bits {
+                    continue;
+                }
+                for r0 in list("BITZ_SWEEP_R0", "5,6,7,8") {
+                    for a in [None, Some(t.saturating_sub(7))] {
+                        let ladder = MuLadder::parse(&format!("lad:{r0}:3:3:7"), 100).unwrap();
+                        let prepared = prepare()
+                            .with_dense_claim_rows(t)
+                            .and_then(|p| p.with_log_opening(ladder, a));
+                        let result = prepared.map_err(|e| format!("{e:?}")).and_then(|p| bytes(&p));
+                        match result {
+                            Ok(b) => eprintln!(
+                                "SWEEP i={i} rate={rate} log t={t} s={} r0={r0} a={a:?} bytes={b} parts={:?}",
+                                bits - t,
+                                take_last_sizes()
+                            ),
+                            Err(e) => eprintln!("SWEEP i={i} rate={rate} log t={t} r0={r0} a={a:?} ERR {e}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Proof bytes by part (`PART` lines, which sum to the encoded proof).
+/// `BITZ_BREAKDOWN` is a comma list of `i:rate[:opener[:lambda[:regime]]]`:
+/// `i` = log2 of the compressions, `rate` = the Ligerito inverse-rate
+/// exponent, opener `d` (default) or `sN` (structured opening with 2^N claim
+/// rows; bare `s` keeps its 2^14), `lambda` the security target (default
+/// 100), regime `j` (Johnson, default), `u` (unique decoding with fold
+/// grinding) or `x` (Johnson with the Ligerito challenges in GF(2^256)), and
+/// `split` for a split projection modulus (`with_split_modulus`).
+#[test]
+#[ignore = "diagnostic: proof-size breakdown"]
+fn bitz_proof_size_breakdown() {
+    use crate::ligerito_flock::LigeritoSelection;
+    use crate::transcript::Blake3Transcript;
+    let spec = std::env::var("BITZ_BREAKDOWN").unwrap_or_else(|_| "8:3".into());
+    for item in spec.split(',').filter(|v| !v.trim().is_empty()) {
+        let fields: Vec<&str> = item.trim().split(':').collect();
+        let i: usize = fields[0].parse().unwrap();
+        let rate: usize = fields[1].parse().unwrap();
+        let opener = fields.get(2).copied().unwrap_or("d");
+        let lambda: u32 = fields.get(3).map_or(100, |v| v.parse().unwrap());
+        let regime = fields.get(4).copied().unwrap_or("j");
+        let split = fields.get(5).is_some_and(|v| *v == "split");
+        let selection = match regime {
+            "u" => LigeritoSelection::CustomUdr { log_inv_rate: rate, initial_k: 4, fold_grinding: true },
+            "x" => LigeritoSelection::CustomJohnsonExt { log_inv_rate: rate, initial_k: 4 },
+            _ => LigeritoSelection::CustomJohnson { log_inv_rate: rate, initial_k: 4 },
+        };
+        let (statement, message) = secp256k1_fixture_at(i as u8);
+        // A configuration the security accounting refuses (Johnson past its
+        // level-0 OOD ceiling, say) is reported and skipped.
+        let prepared =
+            prepare_sha256_ecdsa_on(EcdsaCircuit::Secp256k1BiniusMatched, i, lambda, OuterMode::Split)
+                .and_then(|p| p.with_ligerito(selection));
+        let prepared = prepared.and_then(|p| if split { p.with_split_modulus() } else { Ok(p) });
+        let mut prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                eprintln!("SKIP {item}: {error:?}");
+                continue;
+            }
+        };
+        if let Some(rows) = opener.strip_prefix('s') {
+            prepared = prepared.with_structured_opening().unwrap();
+            if !rows.is_empty() {
+                prepared = prepared.with_structured_rows(rows.parse().unwrap()).unwrap();
+            }
+        }
+        let witness = generate_sha256_ecdsa_witness(&prepared, &statement, &message).unwrap();
+        let hint = commit_sha256_ecdsa(&prepared, &witness).unwrap();
+        crate::bitz::record_size_marks(true);
+        let proof =
+            prove_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &witness, &hint, 4)
+                .unwrap();
+        let marks = crate::bitz::take_size_marks();
+        crate::bitz::record_size_marks(false);
+        verify_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &hint.commitment, &proof)
+            .unwrap();
+
+        let mut tag = format!("i={i} rate={rate} opener={opener}");
+        if lambda != 100 {
+            tag += &format!(" lambda={lambda}");
+        }
+        match regime {
+            "u" => tag += " regime=udr",
+            "x" => tag += " regime=ext",
+            _ => {}
+        }
+        if split {
+            tag += " modulus=split";
+        }
+        // The grinding schedule: each block's raw soundness bits, its
+        // grinding bits and how often it occurs per proof.
+        for block in &prepared.security().unwrap().blocks {
+            eprintln!(
+                "GRIND {tag} label={} raw_bits={:.1} grinding={} occurrences={}",
+                block.label,
+                -block.failure_probability_bound.log2(),
+                block.grinding_bits,
+                block.max_occurrences
+            );
+        }
+        let parts = proof
+            .size_breakdown(prepared.ligerito_configuration().extension(), &marks)
+            .unwrap();
+        let total = proof.to_bytes().len();
+        for (part, bytes) in &parts {
+            eprintln!("PART {tag} part={part} bytes={bytes}");
+        }
+        let accounted: usize = parts.iter().map(|(_, bytes)| bytes).sum();
+        eprintln!("BREAKDOWN {tag} total={total} accounted={accounted}");
+        assert_eq!(accounted, total, "{tag}");
+    }
+}
+
+/// Johnson-regime Ligerito with its challenges in GF(2^256) (`ext:3:4`)
+/// reaches the 128-bit target that its GF(2^128) form cannot (level 0's
+/// out-of-domain binding is field-limited there): the structured (2^7) and
+/// dense (2^8) openings prove and verify through the codec, the Round 0
+/// runs over the extension, and a tampered `Y` coordinate of its value is
+/// rejected.
+#[test]
+#[ignore = "end-to-end SHA-256 + ECDSA at 128 bits; run with --ignored"]
+fn johnson_over_gf2_256_proves_at_128_bits() {
+    use crate::ligerito_flock::LigeritoSelection;
+    use crate::transcript::Blake3Transcript;
+    for i in [7usize, 8] {
+        let (statement, message) = secp256k1_fixture_at(i as u8);
+        let prepared =
+            prepare_sha256_ecdsa_on(EcdsaCircuit::Secp256k1BiniusMatched, i, 128, OuterMode::Split)
+                .unwrap()
+                .with_ligerito(LigeritoSelection::CustomJohnsonExt { log_inv_rate: 3, initial_k: 4 })
+                .unwrap();
+        assert!(prepared.ligerito_configuration().extension());
+        let security = prepared.security().unwrap();
+        assert!(security.compute_economic_security_bits() >= 128.0 - 1e-9, "2^{i}");
+        // The GF(2^128) form of the same profile is refused at 128 bits.
+        assert!(
+            prepare_sha256_ecdsa_on(EcdsaCircuit::Secp256k1BiniusMatched, i, 128, OuterMode::Split)
+                .unwrap()
+                .with_ligerito(LigeritoSelection::CustomJohnson { log_inv_rate: 3, initial_k: 4 })
+                .is_err()
+        );
+        let witness = generate_sha256_ecdsa_witness(&prepared, &statement, &message).unwrap();
+        let hint = commit_sha256_ecdsa(&prepared, &witness).unwrap();
+        let proof =
+            prove_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &witness, &hint, 4)
+                .unwrap();
+        let bytes = proof.to_bytes();
+        let decoded = Sha256EcdsaProof::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.to_bytes(), bytes);
+        verify_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &hint.commitment, &decoded)
+            .unwrap();
+        let round = decoded.opening.ood.expect("Johnson runs Round 0");
+        assert!(round.y_ext.is_some(), "Round 0 over the extension");
+        let mut bad = decoded.clone();
+        bad.opening.ood = Some(crate::ligerito_flock::OodRound {
+            y_ext: round.y_ext.map(|v| v + field::Gf128::ONE),
+            ..round
+        });
+        assert!(
+            verify_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &hint.commitment, &bad)
+                .is_err(),
+            "2^{i}: tampered Round-0 value"
+        );
+        eprintln!("EXT i={i} bytes={}", bytes.len());
+    }
+}
+
+/// A split projection modulus (`with_split_modulus`, `q ∈ [2^125, 2^126)`)
+/// with the GF(2^256) Ligerito opening: the Spartan side's challenge terms
+/// clear 128 bits with at most a few bits of grinding, the structured (2^7)
+/// and dense (2^8) openings take their row weights in halves, and the proof
+/// round-trips through the codec and verifies; a flipped fold byte fails.
+#[test]
+#[ignore = "end-to-end SHA-256 + ECDSA with a split modulus; run with --ignored"]
+fn split_modulus_proves_at_128_bits_with_little_grinding() {
+    use crate::ligerito_flock::LigeritoSelection;
+    use crate::transcript::Blake3Transcript;
+    for i in [7usize, 8] {
+        let (statement, message) = secp256k1_fixture_at(i as u8);
+        let prepared =
+            prepare_sha256_ecdsa_on(EcdsaCircuit::Secp256k1BiniusMatched, i, 128, OuterMode::Split)
+                .unwrap()
+                .with_ligerito(LigeritoSelection::CustomJohnsonExt { log_inv_rate: 3, initial_k: 4 })
+                .unwrap()
+                .with_split_modulus()
+                .unwrap();
+        assert!(prepared.split_modulus());
+        assert_eq!(prepared.projection_bits(), 126);
+        let security = prepared.security().unwrap();
+        assert!(security.compute_economic_security_bits() >= 128.0 - 1e-9, "2^{i}");
+        for block in &security.blocks {
+            if ["prime+tau", "rho+sigma+gamma", "outer-round", "inner-round"].contains(&block.label.as_str()) {
+                assert!(block.grinding_bits <= 12, "2^{i}: {} grinds {} bits", block.label, block.grinding_bits);
+            }
+        }
+        let witness = generate_sha256_ecdsa_witness(&prepared, &statement, &message).unwrap();
+        let hint = commit_sha256_ecdsa(&prepared, &witness).unwrap();
+        let proof =
+            prove_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &witness, &hint, 4)
+                .unwrap();
+        assert!(proof.modulus >= 1u128 << 125 && proof.modulus < 1u128 << 126, "2^{i}");
+        let bytes = proof.to_bytes();
+        let decoded = Sha256EcdsaProof::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.to_bytes(), bytes);
+        verify_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &hint.commitment, &decoded)
+            .unwrap();
+        // The opening's first records are its folds: flip one bit of one.
+        let mut bad = decoded.clone();
+        let narg = &mut bad.opening.transcript.narg_string;
+        let at = narg.len() / 3;
+        narg[at] ^= 1;
+        assert!(
+            verify_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &hint.commitment, &bad)
+                .is_err(),
+            "2^{i}: tampered opening"
+        );
+        eprintln!("SPLIT i={i} bytes={}", bytes.len());
+    }
+}
+
+/// Strategy 2 (`with_reduced_modulus`) at 2^7: the PIOP modulus from
+/// `[2^125, 2^126)` (Spartan blocks grind at most 12 bits) and Round 1's prime
+/// from `[2^106, q_max]` with `q_max` the 14-row fold gate's largest modulus;
+/// against a `2^274` defect (2^22 claim cells, `(q_1 − 1)^2 < 2^252`) at most
+/// two of those primes divide it, so the draw errs with probability at most
+/// `2^-106.68` and lacks 21.31 bits at λ = 128: the proof of work asks for
+/// 21 + 20/64 bits, not 22.
+#[test]
+fn reduced_modulus_grinds_21_31_bits_before_round1_at_2_7() {
+    use crate::ligerito_flock::LigeritoSelection;
+    let prepared =
+        prepare_sha256_ecdsa_on(EcdsaCircuit::Secp256k1BiniusMatched, 7, 128, OuterMode::Split)
+            .unwrap()
+            .with_ligerito(LigeritoSelection::CustomJohnsonExt { log_inv_rate: 3, initial_k: 4 })
+            .unwrap()
+            .with_reduced_modulus()
+            .unwrap();
+    assert!(prepared.reduce_modulus());
+    assert_eq!(prepared.projection_bits(), 126);
+    assert_eq!(prepared.opening_rows(), 14);
+    assert_eq!(prepared.opening_claim_bits(), 22);
+    let (min, max) = prepared.round1_interval();
+    assert_eq!(min, 1u128 << 106);
+    let gate = (1u128 << 14) + 1;
+    assert!((max - 1).checked_mul(gate).unwrap() <= u128::MAX - 1);
+    assert!(max.checked_mul(gate).is_none_or(|v| v > u128::MAX - 1));
+    let security = prepared.security().unwrap();
+    assert!(security.compute_economic_security_bits() >= 128.0 - 1e-9);
+    let round1 = security.blocks.iter().find(|b| b.label == "round1-prime").unwrap();
+    assert_eq!(round1.difficulty.bits(), 21.3125);
+    assert_eq!(round1.grinding_bits, 22);
+    assert!(-round1.failure_probability_bound.log2() > 106.6);
+    assert!(-round1.failure_probability_bound.log2() + round1.difficulty.bits() >= 128.0);
+    for block in &security.blocks {
+        if ["prime+tau", "rho+sigma+gamma", "outer-round", "inner-round"].contains(&block.label.as_str()) {
+            assert!(block.grinding_bits <= 12, "{} grinds {} bits", block.label, block.grinding_bits);
+        }
+    }
+    // The split and reduced modes exclude each other.
+    assert!(prepared.with_split_modulus().is_err());
+}
+
+/// Strategy 2 end to end at 128 bits with the GF(2^256) Ligerito opening:
+/// structured (2^7) and dense (2^8) openings, codec round trip, and the
+/// verifier refuses a shifted Round-1 value, a wrong nonce and a missing
+/// Round 1.
+#[test]
+#[ignore = "end-to-end SHA-256 + ECDSA with Round 1 (Strategy 2); run with --ignored"]
+fn reduced_modulus_proves_at_128_bits() {
+    use crate::ligerito_flock::LigeritoSelection;
+    use crate::transcript::Blake3Transcript;
+    use crypto_bigint::U384;
+    for i in [7usize, 8] {
+        let (statement, message) = secp256k1_fixture_at(i as u8);
+        let prepared =
+            prepare_sha256_ecdsa_on(EcdsaCircuit::Secp256k1BiniusMatched, i, 128, OuterMode::Split)
+                .unwrap()
+                .with_ligerito(LigeritoSelection::CustomJohnsonExt { log_inv_rate: 3, initial_k: 4 })
+                .unwrap()
+                .with_reduced_modulus()
+                .unwrap();
+        let witness = generate_sha256_ecdsa_witness(&prepared, &statement, &message).unwrap();
+        let hint = commit_sha256_ecdsa(&prepared, &witness).unwrap();
+        let proof =
+            prove_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &witness, &hint, 4)
+                .unwrap();
+        assert!(proof.modulus >= 1u128 << 125 && proof.modulus < 1u128 << 126, "2^{i}");
+        assert!(proof.round1.is_some(), "2^{i}");
+        let bytes = proof.to_bytes();
+        let decoded = Sha256EcdsaProof::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.to_bytes(), bytes);
+        let verify = |p: &Sha256EcdsaProof| {
+            verify_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &hint.commitment, p)
+        };
+        verify(&decoded).unwrap();
+        let mut bad = decoded.clone();
+        let round1 = bad.round1.as_mut().unwrap();
+        let shifted = U384::from_le_slice(&round1.value).wrapping_add(&U384::ONE);
+        round1.value.copy_from_slice(shifted.to_le_bytes().as_ref());
+        assert!(verify(&bad).is_err(), "2^{i}: Round-1 value + 1");
+        let mut bad = decoded.clone();
+        bad.round1.as_mut().unwrap().nonce ^= 1;
+        assert!(verify(&bad).is_err(), "2^{i}: Round-1 nonce");
+        let mut bad = decoded.clone();
+        bad.round1 = None;
+        assert!(verify(&bad).is_err(), "2^{i}: no Round 1");
+        eprintln!("REDUCE i={i} bytes={}", bytes.len());
+    }
+}
+
+/// At λ = 100 Round 1 needs no grinding, so a value shifted by `q_1` passes
+/// the range and residue checks and the (empty) boundary: the opening, over
+/// the prime the shifted value draws, must refuse it.
+#[test]
+#[ignore = "end-to-end SHA-256 + ECDSA with Round 1 (Strategy 2); run with --ignored"]
+fn reduced_modulus_refuses_a_value_shifted_by_the_modulus() {
+    use crate::transcript::Blake3Transcript;
+    use crypto_bigint::U384;
+    let (statement, message) = secp256k1_fixture_at(7);
+    let prepared =
+        prepare_sha256_ecdsa_on(EcdsaCircuit::Secp256k1BiniusMatched, 7, 100, OuterMode::Split)
+            .unwrap()
+            .with_reduced_modulus()
+            .unwrap();
+    let security = prepared.security().unwrap();
+    let round1 = security.blocks.iter().find(|b| b.label == "round1-prime").unwrap();
+    assert_eq!(round1.grinding_bits, 0);
+    let witness = generate_sha256_ecdsa_witness(&prepared, &statement, &message).unwrap();
+    let hint = commit_sha256_ecdsa(&prepared, &witness).unwrap();
+    let proof =
+        prove_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &witness, &hint, 4)
+            .unwrap();
+    let verify = |p: &Sha256EcdsaProof| {
+        verify_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &hint.commitment, p)
+    };
+    verify(&proof).unwrap();
+    let mut bad = proof.clone();
+    let round1 = bad.round1.as_mut().unwrap();
+    let shifted = U384::from_le_slice(&round1.value).wrapping_add(&U384::from_u128(proof.modulus));
+    round1.value.copy_from_slice(shifted.to_le_bytes().as_ref());
+    let error = verify(&bad).unwrap_err();
+    assert!(!error.to_string().contains("Round 1"), "the shift must pass Round 1's checks: {error}");
+}
+
+/// Grinding cost per hash (`HASHRATE` lines): the Spartan boundary search,
+/// sixteen 20-bit searches on one thread and on ten. A search's work is its
+/// smallest valid nonce plus one, a draw with mean `2^bits`.
+#[test]
+#[ignore = "diagnostic: grinding hash rate"]
+fn grinding_hash_rate() {
+    use crate::piop::spartan::grinding::grind_and_absorb_in_domain;
+    use crate::transcript::Blake3Transcript;
+    for threads in [1, 10] {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let (hashes, seconds) = pool.install(|| {
+            let mut transcript = Blake3Transcript::new();
+            let started = std::time::Instant::now();
+            let hashes: u64 = (0..16)
+                .map(|index| grind_and_absorb_in_domain(&mut transcript, b"bitz/hash-rate-probe", index, 20).unwrap() + 1)
+                .sum();
+            (hashes, started.elapsed().as_secs_f64())
+        });
+        eprintln!(
+            "HASHRATE threads={threads} hashes={hashes} seconds={seconds:.4} ns_per_hash={:.2}",
+            seconds * 1e9 / hashes as f64
+        );
+    }
 }
 
 #[test]
@@ -767,15 +1382,28 @@ fn chained_structured_weights_equal_the_dense_transpose() {
     };
     let mut random = move || Gf::new(next(), next());
     let q = (1u128 << 100) - 15;
-    for (circuit, log_n, mode) in [
-        (EcdsaCircuit::P256Paper, 3, OuterMode::Split),
-        (EcdsaCircuit::P256Paper, 3, OuterMode::AllRows),
-        (EcdsaCircuit::P256Paper, 6, OuterMode::Split),
-        (EcdsaCircuit::P256Paper, 7, OuterMode::Split),
-        (EcdsaCircuit::Secp256k1BiniusMatched, 3, OuterMode::Split),
+    for (circuit, log_n, mode, grid_rows) in [
+        (EcdsaCircuit::P256Paper, 3, OuterMode::Split, 14),
+        (EcdsaCircuit::P256Paper, 3, OuterMode::AllRows, 14),
+        (EcdsaCircuit::P256Paper, 6, OuterMode::Split, 14),
+        (EcdsaCircuit::P256Paper, 7, OuterMode::Split, 14),
+        (EcdsaCircuit::Secp256k1BiniusMatched, 3, OuterMode::Split, 14),
+        // Past 128 instances: aligned aliases at 2^8, unaligned at 2^9.
+        (EcdsaCircuit::Secp256k1BiniusMatched, 8, OuterMode::Split, 14),
+        (EcdsaCircuit::Secp256k1BiniusMatched, 9, OuterMode::Split, 14),
+        // Taller grids: the top instance bits in the row index.
+        (EcdsaCircuit::P256Paper, 6, OuterMode::Split, 16),
+        (EcdsaCircuit::Secp256k1BiniusMatched, 8, OuterMode::Split, 18),
+        (EcdsaCircuit::Secp256k1BiniusMatched, 9, OuterMode::Split, 18),
     ] {
-        let case = format!("{circuit:?} 2^{log_n} {mode:?}");
-        let prepared = prepare_sha256_ecdsa_on(circuit, log_n, 100, mode).unwrap();
+        let case = format!("{circuit:?} 2^{log_n} {mode:?} 2^{grid_rows} rows");
+        let mut prepared = prepare_sha256_ecdsa_on(circuit, log_n, 100, mode)
+            .unwrap()
+            .with_structured_opening()
+            .unwrap();
+        if grid_rows > LOG_ROWS {
+            prepared = prepared.with_structured_rows(grid_rows).unwrap();
+        }
         let g = &prepared
             .bitz
             .as_ref()
@@ -804,7 +1432,8 @@ fn chained_structured_weights_equal_the_dense_transpose() {
                 panic!("{case}: the structured transpose is a sum of tensors");
             };
             let tensors = claim.terms().len();
-            assert!((15..=17).contains(&tensors), "{case}: {tensors} tensors");
+            let most = if grid_rows > LOG_ROWS { 24 } else { 17 };
+            assert!((15..=most).contains(&tensors), "{case}: {tensors} tensors");
             let mut weights = vec![Gf::ZERO; rows * blocks];
             for (row_vector, block_vector) in claim.terms() {
                 for (block, &c) in block_vector.iter().enumerate() {
@@ -856,9 +1485,11 @@ fn chained_structured_weights_equal_the_dense_transpose() {
 
         // The eq tensor over the native derived index, split as the block
         // grid splits it, against the dense statement's weights.
-        let k = g.log_instances;
+        let (k, e) = (g.log_instances, g.extra_rows);
         let point: Vec<Gf> = (0..g.native_bits).map(|_| random()).collect();
-        let mut high = point[..k].to_vec();
+        let mut low = point[k..k + LOG_ROWS].to_vec();
+        low.extend_from_slice(&point[k - e..k]);
+        let mut high = point[..k - e].to_vec();
         high.extend_from_slice(&point[k + LOG_ROWS..]);
         let t_h = prepared.h_layout.row_vars;
         let derived = Shape::new(t_h, prepared.h_layout.col_vars).unwrap();
@@ -891,7 +1522,7 @@ fn chained_structured_weights_equal_the_dense_transpose() {
             "{case}: a padding source is weighted"
         );
         check(
-            &structured(gf_eq(&point[k..k + LOG_ROWS]), gf_eq(&high)),
+            &structured(gf_eq(&low), gf_eq(&high)),
             &|s| dense[s],
             "eq tensor",
         );
@@ -916,6 +1547,45 @@ fn chained_structured_weights_equal_the_dense_transpose() {
             &by_columns,
             "random weights",
         );
+    }
+}
+
+/// The dense statement's transposed weights (`Sha256EcdsaMap::transpose_weights`,
+/// instance by instance) equal the generic sum over `column_rows` at every
+/// committed cell, for weights that are no tensor, on both circuits.
+#[test]
+fn dense_transpose_weights_match_the_column_rows() {
+    use field::Gf128 as Gf;
+    let mut state = 0x0f1e_2d3c_4b5a_6978u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut random = move || Gf::new(next(), next());
+    for (circuit, log_n, mode) in [
+        (EcdsaCircuit::P256Paper, 3, OuterMode::Split),
+        (EcdsaCircuit::P256Paper, 4, OuterMode::AllRows),
+        (EcdsaCircuit::Secp256k1BiniusMatched, 3, OuterMode::Split),
+    ] {
+        let prepared = prepare_sha256_ecdsa_on(circuit, log_n, 100, mode).unwrap();
+        let map = &prepared.map;
+        let t = prepared.h_layout.row_vars;
+        let row_w: Vec<Gf> = (0..1usize << t).map(|_| random()).collect();
+        let col_w: Vec<Gf> = (0..1usize << prepared.h_layout.col_vars).map(|_| random()).collect();
+        let fast = map
+            .transpose_weights(&row_w, &col_w, t, map.cols())
+            .expect("the map transposes its own grid");
+        for (s, &w) in fast.iter().enumerate() {
+            let slow: Gf = map
+                .column_rows(s)
+                .into_iter()
+                .flatten()
+                .map(|d| row_w[d & ((1 << t) - 1)] * col_w[d >> t])
+                .sum();
+            assert_eq!(w, slow, "{circuit:?} 2^{log_n} {mode:?}: committed cell {s}");
+        }
     }
 }
 

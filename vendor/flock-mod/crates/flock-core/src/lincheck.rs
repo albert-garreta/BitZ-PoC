@@ -537,6 +537,62 @@ pub fn build_eq_table(point: &[Gf128]) -> Vec<Gf128> {
     out
 }
 
+/// [`build_eq_table`] written into `out`, reusing its allocation, with the
+/// large tables built as a tensor product in parallel. Byte-identical to
+/// `build_eq_table(point)`.
+///
+/// Above `2^12` entries the point splits into a low half `point[..lo]` and a
+/// high half `point[lo..]`, and entry `i` is `eq_lo[i mod 2^lo] ·
+/// eq_hi[i >> lo]`: round `j` of the doubling splits on bit `j` of the index,
+/// and GF(2^128) multiplication is exact, associative and commutative, so
+/// regrouping the product changes no bit. That is one multiplication per
+/// entry instead of the doubling's two, and every `2^lo` block is an
+/// independent rayon task (the first touch of a fresh buffer is parallel
+/// too). Smaller tables take the serial doubling.
+pub fn build_eq_table_into(point: &[Gf128], out: &mut Vec<Gf128>) {
+    use rayon::prelude::*;
+    // Tables of at most `2^PAR_LOG` entries (some eight thousand
+    // multiplications) keep the serial doubling, where waking the pool would
+    // cost about as much as it saves. The value has not been swept; a wrong
+    // value costs speed only.
+    const PAR_LOG: usize = 12;
+    let d = point.len();
+    out.clear();
+    if d <= PAR_LOG {
+        out.reserve(1usize << d);
+        out.push(Gf128::ONE);
+        for (j, &r_j) in point.iter().enumerate() {
+            let one_plus_r_j = Gf128::ONE + r_j;
+            let len = 1usize << j;
+            out.resize(2 * len, Gf128::ZERO);
+            for i in 0..len {
+                let v = out[i];
+                out[i + len] = v * r_j;
+                out[i] = v * one_plus_r_j;
+            }
+        }
+        return;
+    }
+    let lo = d / 2;
+    let eq_lo = build_eq_table(&point[..lo]);
+    let eq_hi = build_eq_table(&point[lo..]);
+    debug_assert_eq!(eq_lo.len() * eq_hi.len(), 1usize << d);
+    out.reserve(1usize << d);
+    out.spare_capacity_mut()[..1usize << d]
+        .par_chunks_mut(1usize << lo)
+        .zip(eq_hi.par_iter())
+        .for_each(|(block, &h)| {
+            for (o, &l) in block.iter_mut().zip(&eq_lo) {
+                o.write(l * h);
+            }
+        });
+    // SAFETY: `out` was empty and has a capacity of at least 2^d (reserved
+    // above), and the loop above wrote all of its first 2^d slots: there are
+    // 2^(d - lo) blocks of 2^lo slots, one per entry of `eq_hi`, and block `c`
+    // (slots `c·2^lo .. (c+1)·2^lo`) gets one value per entry of `eq_lo`.
+    unsafe { out.set_len(1usize << d) };
+}
+
 /// Fold a sparse boolean matrix's rows against an eq table at the row
 /// coords. Computes the **transposed** matrix-vector product:
 ///
@@ -1949,6 +2005,22 @@ mod tests {
                 }
                 assert_eq!(table[i], expected, "mismatch at d={d}, i={i}");
             }
+        }
+    }
+
+    /// `build_eq_table_into` (serial doubling up to 2^12, parallel tensor
+    /// product above) is byte-identical to `build_eq_table`, including when
+    /// the reused buffer arrives dirty, larger, or smaller than needed.
+    #[test]
+    fn eq_table_into_matches_build_eq_table() {
+        let mut buf: Vec<Gf128> = Vec::new();
+        // Sizes straddle the 2^12 switch; the order makes the buffer shrink
+        // and regrow with stale contents in it.
+        for &d in &[0usize, 1, 5, 12, 13, 17, 3, 14, 18, 12, 16] {
+            let mut rng = Rng::new(0xE0_00 + d as u64);
+            let point = rng.f128_vec(d);
+            build_eq_table_into(&point, &mut buf);
+            assert_eq!(buf, build_eq_table(&point), "d={d}");
         }
     }
 

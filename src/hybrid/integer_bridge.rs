@@ -267,7 +267,7 @@ fn split_root_claim(sums: &[LargeNumber], eq: &[Gf], comb: &FixedBasePow) -> Gf 
 /// Equality-row wrapper retained for existing bit-MLE openings. Callers supply
 /// their cached equality weights; the transcript is identical to the weighted API.
 pub(crate) fn prove(
-    t: &mut impl Transcript,
+    t: &mut (impl Transcript + Send),
     p: &IntegerMatrixLayout,
     rows: &[Vec<u64>],
     mode: BridgeMode,
@@ -320,7 +320,7 @@ fn validate_row_weights(
 /// must bind or derive the weights and column point in its enclosing transcript
 /// before invoking this reduction; the bridge preserves the legacy framing.
 pub(crate) fn prove_weighted(
-    t: &mut impl Transcript,
+    t: &mut (impl Transcript + Send),
     p: &IntegerMatrixLayout,
     rows: &[Vec<u64>],
     mode: BridgeMode,
@@ -343,7 +343,7 @@ pub(crate) fn prove_weighted(
 }
 
 fn prove_weighted_with_field(
-    t: &mut impl Transcript,
+    t: &mut (impl Transcript + Send),
     p: &IntegerMatrixLayout,
     rows: &[Vec<u64>],
     mode: BridgeMode,
@@ -616,7 +616,7 @@ fn unsplit_binary_claim(
 }
 
 fn prove_unsplit(
-    t: &mut impl Transcript,
+    t: &mut (impl Transcript + Send),
     p: &IntegerMatrixLayout,
     rows: &[Vec<u64>],
     modulus: u128,
@@ -734,7 +734,7 @@ mod tests {
     }
 
     fn prove(
-        t: &mut impl Transcript,
+        t: &mut (impl Transcript + Send),
         source: &FalconSourceWitness,
         mode: BridgeMode,
         point: &[F],

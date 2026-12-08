@@ -113,7 +113,7 @@ impl<'a, 'n, T: Transcript, D: GrindingDomain> VerifierBlockGrindingTranscript<'
                 if self.consumed >= self.nonces.len() {
                     self.failure.get_or_insert(GrindingError::InvalidNonce {
                         nonce,
-                        bits: self.bits,
+                        bits: self.bits.into(),
                     });
                 }
                 self.consumed += 1;
@@ -143,7 +143,7 @@ impl<'a, 'n, T: Transcript, D: GrindingDomain> VerifierBlockGrindingTranscript<'
         if self.consumed != self.nonces.len() {
             return Err(GrindingError::InvalidNonce {
                 nonce: self.nonces.get(self.consumed).copied().unwrap_or(0),
-                bits: self.bits,
+                bits: self.bits.into(),
             });
         }
         Ok(())

@@ -11,6 +11,25 @@ use field::gf128::kernels::x86_64::{WideGhashX4, f128x4_loadu, f128x4_set, ghash
 use field::gf128::kernels::x86_64::{ghash_mul_wide_x4, ghash_reduce_wide_x4};
 
 pub(crate) use generic::scatter_add;
+pub(crate) use generic::{fold_into, outer_sum_256, scale_nibble_tables, weigh_sums_task};
+
+/// A column weight as the table rounds take it ([`super::ColWeight`]): the
+/// plain element, which the four-lane kernels load as is.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(crate) struct ColWeight(Gf);
+
+impl ColWeight {
+    pub(crate) fn new(w: &Gf) -> Self {
+        Self(*w)
+    }
+}
+
+/// The plain weights behind a group's prepared ones.
+fn plain(eq_t: &[ColWeight]) -> &[Gf] {
+    // SAFETY: `ColWeight` is a transparent `Gf`.
+    unsafe { std::slice::from_raw_parts(eq_t.as_ptr().cast::<Gf>(), eq_t.len()) }
+}
 
 /// Reduced buckets keep the JIT scratch in 12 KiB. Reducing each four-lane
 /// product before its XOR scatter is identical to reducing the scalar
@@ -90,10 +109,11 @@ unsafe fn bucket_xor4(bucket: &mut [Gf], indices: &[u8; 64], first: usize, produ
 pub(crate) fn jit_bucket_group(
     tab_o: [&[Gf]; 2],
     pat: &[[u8; 64]; 4],
-    eq_t: &[Gf],
+    eq_t: &[ColWeight],
     send_one: bool,
     bk: &mut SumBuckets,
 ) {
+    let eq_t = plain(eq_t);
     assert_eq!(eq_t.len(), 64);
     assert!(tab_o.iter().all(|table| table.len() >= 256));
     let data = match &mut bk.data {
@@ -139,6 +159,16 @@ pub(crate) fn jit_bucket_finish(tab_e: [&[Gf]; 2], send_one: bool, bk: &SumBucke
         dot(&t_end[..256], &data[..256]),
         dot(&tab_e[0][..256], &data[256..512]) + dot(&tab_e[1][..256], &data[512..768]),
     )
+}
+
+/// [`super::jit_bucket_finish_nibbles`]: the full contraction gives the
+/// same sums for nibble-additive E tables, so this backend runs it.
+pub(crate) fn jit_bucket_finish_nibbles(
+    tab_e: [&[Gf]; 2],
+    send_one: bool,
+    bk: &SumBuckets,
+) -> (Gf, Gf) {
+    jit_bucket_finish(tab_e, send_one, bk)
 }
 
 /// The low/high halves are exact 256-bit products, not three Karatsuba
@@ -415,18 +445,18 @@ unsafe fn lookup_factored(table: &[Gf], patterns: &[u8; 64], positions: [usize; 
 }
 
 #[inline(always)]
-pub(crate) fn round_sums_task(
+pub(crate) fn round_sums_task<const SEND_ONE: bool>(
     lo_l: &[Gf],
     hi_l: &[Gf],
     lo_r: &[Gf],
     hi_r: &[Gf],
     w: &[Gf],
-    send_one: bool,
 ) -> (Gf, Gf) {
+    let send_one = SEND_ONE;
     let n = w.len();
     assert!([lo_l, hi_l, lo_r, hi_r].iter().all(|v| v.len() >= n));
     if n < 4 {
-        return generic::round_sums_task(lo_l, hi_l, lo_r, hi_r, w, send_one);
+        return generic::round_sums_task::<SEND_ONE>(lo_l, hi_l, lo_r, hi_r, w);
     }
     let mut sums = Sums::zero();
     let end = n / 4 * 4;
@@ -451,7 +481,7 @@ pub(crate) fn round_sums_task(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(crate) fn fused_task<const LEFT: u8>(
+pub(crate) fn fused_task<const LEFT: u8, const SEND_ONE: bool>(
     q0_l: &mut [Gf],
     q1_l: &mut [Gf],
     q2_l: &[Gf],
@@ -462,8 +492,8 @@ pub(crate) fn fused_task<const LEFT: u8>(
     q3_r: &[Gf],
     rho: &Gf,
     w: &[Gf],
-    send_one: bool,
 ) -> (Gf, Gf) {
+    let send_one = SEND_ONE;
     let n = w.len();
     assert!(
         [&*q0_l, &*q1_l, q2_l, q3_l, &*q0_r, &*q1_r, q2_r, q3_r]
@@ -471,8 +501,8 @@ pub(crate) fn fused_task<const LEFT: u8>(
             .all(|v| v.len() >= n)
     );
     if n < 4 {
-        return generic::fused_task::<LEFT>(
-            q0_l, q1_l, q2_l, q3_l, q0_r, q1_r, q2_r, q3_r, rho, w, send_one,
+        return generic::fused_task::<LEFT, SEND_ONE>(
+            q0_l, q1_l, q2_l, q3_l, q0_r, q1_r, q2_r, q3_r, rho, w,
         );
     }
     let mut sums = Sums::zero();
@@ -551,14 +581,21 @@ pub(crate) fn jit_fold_group<const PRE_SCALED: bool, const WEIGH_LEFT: bool>(
     tab: [&[Gf]; 8],
     pat: &[[u8; 64]; 8],
     rho: &Gf,
-    eq_t: &[Gf],
+    eq_t: &[ColWeight],
     send_one: bool,
     out_l: [&mut [MaybeUninit<Gf>]; 2],
     out_r: [&mut [MaybeUninit<Gf>]; 2],
     sums: &mut Sums,
 ) {
     jit_fold_group_impl::<PRE_SCALED, WEIGH_LEFT, true, false>(
-        tab, pat, rho, eq_t, send_one, out_l, out_r, sums,
+        tab,
+        pat,
+        rho,
+        plain(eq_t),
+        send_one,
+        out_l,
+        out_r,
+        sums,
     );
 }
 
@@ -568,14 +605,21 @@ pub(crate) fn jit_fold_factored_group<const PRE_SCALED: bool, const WEIGH_LEFT: 
     tab: [&[Gf]; 8],
     pat: &[[u8; 64]; 8],
     rho: &Gf,
-    eq_t: &[Gf],
+    eq_t: &[ColWeight],
     send_one: bool,
     out_l: [&mut [MaybeUninit<Gf>]; 2],
     out_r: [&mut [MaybeUninit<Gf>]; 2],
     sums: &mut Sums,
 ) {
     jit_fold_group_impl::<PRE_SCALED, WEIGH_LEFT, false, true>(
-        tab, pat, rho, eq_t, send_one, out_l, out_r, sums,
+        tab,
+        pat,
+        rho,
+        plain(eq_t),
+        send_one,
+        out_l,
+        out_r,
+        sums,
     );
 }
 
@@ -709,7 +753,7 @@ pub(crate) fn scale_in_place(values: &mut [Gf], scalar: &Gf) {
 }
 
 /// Multiply each entry by the weight at its complementary index.
-pub(crate) fn multiply_reversed_in_place(values: &mut [Gf], weights: &[Gf]) {
+pub(crate) fn multiply_reversed(values: &mut [Gf], weights: &[Gf]) {
     assert_eq!(values.len(), weights.len());
     let n = values.len();
     let end = n / 4 * 4;
@@ -798,6 +842,16 @@ pub(crate) fn contract(t_e: &[Gf], t_o: &[Gf], bucket: &[Gf]) -> Gf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The weights as this backend's kernels take them, and as the
+    /// portable ones do.
+    fn cw(w: &[Gf]) -> Vec<ColWeight> {
+        w.iter().map(ColWeight::new).collect()
+    }
+
+    fn pcw(w: &[Gf]) -> Vec<generic::ColWeight> {
+        w.iter().map(generic::ColWeight::new).collect()
+    }
 
     fn element(i: usize) -> Gf {
         Gf::new(
@@ -890,7 +944,7 @@ mod tests {
                             tab,
                             &patterns,
                             &rho,
-                            &weights,
+                            &pcw(&weights),
                             send_one,
                             [&mut a[1..n + 1], &mut b[1..n + 1]],
                             [&mut c[1..n + 1], &mut d[1..n + 1]],
@@ -905,7 +959,7 @@ mod tests {
                             tab,
                             &patterns,
                             &rho,
-                            &weights,
+                            &cw(&weights),
                             send_one,
                             [&mut a[1..n + 1], &mut b[1..n + 1]],
                             [&mut c[1..n + 1], &mut d[1..n + 1]],
@@ -942,7 +996,7 @@ mod tests {
             [&[]; 8],
             &[[255; 64]; 8],
             &Gf::one(),
-            &[Gf::one(); 64],
+            &cw(&[Gf::one(); 64]),
             true,
             [a, b],
             [c, d],
@@ -971,7 +1025,7 @@ mod tests {
                         tab,
                         &patterns,
                         &Gf::one(),
-                        eq,
+                        &cw(eq),
                         true,
                         [a, b],
                         [c, d],
@@ -1009,7 +1063,7 @@ mod tests {
             let original: Vec<Gf> = (0..n).map(element).collect();
             let weights: Vec<Gf> = (0..n).map(|i| element(2 * i + 7)).collect();
             let mut got = original.clone();
-            multiply_reversed_in_place(&mut got, &weights);
+            multiply_reversed(&mut got, &weights);
             let want: Vec<_> = original
                 .iter()
                 .zip(weights.iter().rev())
@@ -1141,7 +1195,7 @@ mod tests {
                             jit_bucket_group(
                                 [tab[2], tab[3]],
                                 &patterns,
-                                weights,
+                                &cw(weights),
                                 send_one,
                                 buckets,
                             );
@@ -1207,7 +1261,13 @@ mod tests {
         for tab_o in [[short, &full[..]], [&full[..], short]] {
             assert!(
                 catch_unwind(AssertUnwindSafe(|| {
-                    jit_bucket_group(tab_o, &patterns, &weights, false, &mut SumBuckets::new());
+                    jit_bucket_group(
+                        tab_o,
+                        &patterns,
+                        &cw(&weights),
+                        false,
+                        &mut SumBuckets::new(),
+                    );
                 }))
                 .is_err()
             );
@@ -1218,7 +1278,7 @@ mod tests {
                     jit_bucket_group(
                         [&full, &full],
                         &patterns,
-                        &weights[..n],
+                        &cw(&weights[..n]),
                         false,
                         &mut SumBuckets::new(),
                     );

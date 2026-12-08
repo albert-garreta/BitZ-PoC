@@ -6,10 +6,11 @@ use crypto_bigint::{NonZero, U128};
 use rayon::prelude::*;
 
 use crate::cfg_into_iter;
+use crate::utils::parallel::{wide_from, wide_if};
 
 use super::column_sums::FoldValue;
 use super::forest::NibbleRows;
-use super::params::{ClaimError, LinearClaim, Shape};
+use super::params::{BitZParams, ClaimError, LinearClaim, Shape};
 use super::transcript::{ProverState, VerifierState};
 use super::{BitZProver, BitZVerifier};
 use crate::ligerito::mle_eval;
@@ -179,11 +180,65 @@ pub fn column_images(comb: &FixedBasePow, folds: &[u128]) -> Vec<Gf> {
     cfg_into_iter!(folds, 64).map(|&fold| comb.pow(fold)).collect()
 }
 
-/// `y_i = g^{w_i}`, one per row.
-pub fn row_images(comb: &FixedBasePow, exponents: &[u128]) -> Vec<Gf> {
+/// `y_i = g^{w_i}`, one per row. The exponents are residues modulo `q`, so
+/// for a `q` of at most 112 bits (the reference shapes from 2^24 bits on) the
+/// comb leaves out its two top digits, which would select the identity. An
+/// exponent of `2^112` or more gets the same power, only slower.
+pub fn row_images(comb: &FixedBasePow, exponents: &[u128], q: u128) -> Vec<Gf> {
+    if q >> 112 == 0 {
+        return cfg_into_iter!(exponents, 256)
+            .map(|&exponent| comb.pow_below_2_112(exponent))
+            .collect();
+    }
     cfg_into_iter!(exponents, 256)
         .map(|&exponent| comb.pow(exponent))
         .collect()
+}
+
+/// The rows from which the verifier computes its row images next to the
+/// absorption of the claim ([`row_images_alongside`]). At 2,048 rows (2^20
+/// bits) the images are 25 µs of work, done on other threads within the
+/// 33 µs the absorption takes; far below that, handing them over costs more
+/// than computing them. Apple M5 Pro, 6 performance + 12 slower cores; a
+/// wrong value costs speed only.
+#[cfg(feature = "parallel")]
+const ROW_IMAGES_ALONGSIDE_MIN: usize = 1 << 11;
+
+/// Runs `absorb`, the absorption of `claim` into the transcript, on this
+/// thread, and has the pool's other threads compute the claim's row images
+/// meanwhile: they depend on the claim alone, and the absorption is one long
+/// serial hash. `None` when the images were left for the fold round (one
+/// thread, or few rows).
+#[cfg(feature = "parallel")]
+pub(crate) fn row_images_alongside(
+    comb: &FixedBasePow,
+    claim: &LinearClaim,
+    q: u128,
+    absorb: impl FnOnce(),
+) -> Option<Vec<Gf>> {
+    let exponents = claim.row_exponents();
+    if exponents.len() < ROW_IMAGES_ALONGSIDE_MIN || rayon::current_num_threads() < 2 {
+        absorb();
+        return None;
+    }
+    let mut images = None;
+    rayon::in_place_scope(|scope| {
+        scope.spawn(|_| images = Some(row_images(comb, exponents, q)));
+        absorb();
+    });
+    images
+}
+
+/// Without threads the images stay in the fold round.
+#[cfg(not(feature = "parallel"))]
+pub(crate) fn row_images_alongside(
+    _comb: &FixedBasePow,
+    _claim: &LinearClaim,
+    _q: u128,
+    absorb: impl FnOnce(),
+) -> Option<Vec<Gf>> {
+    absorb();
+    None
 }
 
 /// The reconstruction `sum_j v^(2)_j pi_q(eta_j)` in `F_q`.
@@ -191,30 +246,51 @@ pub fn reconstruct(claim: &LinearClaim, folds: &[u128], q: u128) -> u128 {
     weighted_sum_mod(claim.column_weights(), folds, q)
 }
 
-/// `Σ_j weights[j] · (folds[j] mod q) mod q` over `u128` words: each
-/// product as a 256-bit `(lo, hi)` pair reduced by one wide remainder,
-/// the sum kept reduced.
+/// `Σ_j weights[j] · (folds[j] mod q) mod q` over `u128` words. The
+/// products `weights[j] · folds[j]` are summed as integers, in five 64-bit
+/// limbs, and the sum is reduced once: it is congruent to the sum over the
+/// reduced folds, and fewer than `2^64` products below `2^256` stay below
+/// `2^320`. (A remainder per term — two of them, with the fold's — cost
+/// most of the reconstruction.)
 fn weighted_sum_mod(weights: &[u128], folds: &[u128], q: u128) -> u128 {
-    let modulus = NonZero::<U128>::new_unwrap(U128::from_u128(q));
-    let mut acc = U128::ZERO;
+    const LOW: u128 = u64::MAX as u128;
+    let mut acc = [0u64; 5];
     for (&weight, &fold) in weights.iter().zip(folds) {
-        let product = U128::from_u128(weight).widening_mul(&U128::from_u128(fold % q));
-        let term = U128::rem_wide_vartime(product, &modulus);
-        acc = acc.add_mod(&term, &modulus);
+        let (w0, w1) = (weight & LOW, weight >> 64);
+        let (f0, f1) = (fold & LOW, fold >> 64);
+        // weight · fold = p00 + (p01 + p10)·2^64 + p11·2^128, each below 2^128.
+        let (p00, p01, p10, p11) = (w0 * f0, w0 * f1, w1 * f0, w1 * f1);
+        // Every column is a sum of at most five values below 2^64.
+        let t0 = u128::from(acc[0]) + (p00 & LOW);
+        let t1 = u128::from(acc[1]) + (p00 >> 64) + (p01 & LOW) + (p10 & LOW) + (t0 >> 64);
+        let t2 = u128::from(acc[2]) + (p01 >> 64) + (p10 >> 64) + (p11 & LOW) + (t1 >> 64);
+        let t3 = u128::from(acc[3]) + (p11 >> 64) + (t2 >> 64);
+        acc[0] = t0 as u64;
+        acc[1] = t1 as u64;
+        acc[2] = t2 as u64;
+        acc[3] = t3 as u64;
+        acc[4] += (t3 >> 64) as u64;
     }
-    u128::from(acc)
+    // acc = top·2^256 + high·2^128 + low; reduce from the top, 128 bits at
+    // a time: `(top·2^128 + high) mod q`, then that with `low` below it.
+    let modulus = NonZero::<U128>::new_unwrap(U128::from_u128(q));
+    let pair = |hi: u64, lo: u64| U128::from_u128(u128::from(hi) << 64 | u128::from(lo));
+    let upper = U128::rem_wide_vartime((pair(acc[3], acc[2]), pair(0, acc[4])), &modulus);
+    u128::from(U128::rem_wide_vartime((pair(acc[1], acc[0]), upper), &modulus))
 }
 
 fn finish(
-    shape: &Shape,
+    params: &BitZParams,
     comb: &FixedBasePow,
     claim: &LinearClaim,
     folds: Vec<u128>,
     zeta: Vec<Gf>,
+    early_row_images: Option<Vec<Gf>>,
 ) -> Fold {
     let images = column_images(comb, &folds);
-    let row_images = row_images(comb, claim.row_exponents());
-    assert_eq!(images.len(), shape.columns());
+    let row_images = early_row_images
+        .unwrap_or_else(|| row_images(comb, claim.row_exponents(), params.q()));
+    assert_eq!(images.len(), params.shape().columns());
     let e0 = mle_eval(&images, &zeta);
     Fold {
         folds,
@@ -252,17 +328,22 @@ impl BitZProver {
             return Err(SendError::ShapeMismatch);
         }
         let started = std::time::Instant::now();
-        let folds = match nibble {
+        let folds_wide = shape.log_rows() + shape.log_columns() >= wide_from::PASS_BITS;
+        let folds = wide_if(folds_wide, || match nibble {
             Some(nibble) => nibble.column_folds(shape.log_rows(), claim.row_exponents(), shape.columns()),
             None => fold_columns(shape, rows, claim.row_exponents()),
-        };
+        });
         super::trace("  column folds", started);
-        for fold in &folds {
-            transcript.prover_message(&fold.to_le_bytes());
-        }
+        // All the 16-byte records in one message: the sponge absorbs a
+        // message's bytes with no framing and the narg string is their
+        // concatenation, so this writes and absorbs exactly what one
+        // message per fold does, without encoding each record twice into
+        // a fresh vector.
+        let records: Vec<u8> = folds.iter().flat_map(|fold| fold.to_le_bytes()).collect();
+        transcript.prover_message(&records.as_slice());
         let zeta = transcript.native_vector(super::grinding::Stage::FoldPoint, shape.log_columns());
         let started = std::time::Instant::now();
-        let fold = finish(shape, self.comb(), claim, folds, zeta);
+        let fold = finish(self.params(), self.comb(), claim, folds, zeta, None);
         super::trace("  images", started);
         Ok(fold)
     }
@@ -276,16 +357,22 @@ impl BitZVerifier {
         claim: &LinearClaim,
         transcript: &mut VerifierState<'_>,
     ) -> Result<Fold, ReceiveError> {
+        self.receive_fold_with(claim, None, transcript)
+    }
+
+    /// [`BitZVerifier::receive_fold`], with the claim's row images when the
+    /// caller has them already ([`row_images_alongside`]).
+    pub(crate) fn receive_fold_with(
+        &self,
+        claim: &LinearClaim,
+        row_images: Option<Vec<Gf>>,
+        transcript: &mut VerifierState<'_>,
+    ) -> Result<Fold, ReceiveError> {
         claim.validate(self.params()).map_err(ReceiveError::Claim)?;
         let shape = self.params().shape();
-        let folds = (0..shape.columns())
-            .map(|_| {
-                transcript
-                    .prover_message::<[u8; 16]>()
-                    .map(u128::from_le_bytes)
-                    .map_err(|_| ReceiveError::MalformedProof)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let folds = transcript
+            .prover_u128s(shape.columns())
+            .map_err(|_| ReceiveError::MalformedProof)?;
         if folds.iter().any(|&fold| fold > self.params().fold_bound()) {
             return Err(ReceiveError::FoldOutOfRange);
         }
@@ -294,7 +381,7 @@ impl BitZVerifier {
         }
         let zeta = transcript.native_vector(super::grinding::Stage::FoldPoint, shape.log_columns())
             .map_err(|_| ReceiveError::MalformedProof)?;
-        Ok(finish(shape, self.comb(), claim, folds, zeta))
+        Ok(finish(self.params(), self.comb(), claim, folds, zeta, row_images))
     }
 }
 
@@ -396,6 +483,68 @@ mod tests {
             value |= u128::from(*d) << (64 * i);
         }
         value
+    }
+
+    /// The comb's short product is the power for every exponent: below
+    /// `2^112`, where it leaves out the two top digits (with the highest
+    /// digits it keeps zero, partly set and full), and above, where it
+    /// takes the full product. The row images do not depend on which of the
+    /// two the modulus selects.
+    #[test]
+    fn short_comb_product_is_the_power() {
+        use super::{FixedBasePow, Gf, row_images};
+        let generator: Gf = crate::pcs::smallest_generator().into();
+        let comb = FixedBasePow::new(generator, 128, WINDOW);
+        let power = |exponent: u128| {
+            let (mut acc, mut base, mut e) = (Gf::ONE, generator, exponent);
+            while e != 0 {
+                if e & 1 == 1 {
+                    acc = acc * base;
+                }
+                base = base * base;
+                e >>= 1;
+            }
+            acc
+        };
+        let mut state = 0x243F_6A88_85A3_08D3u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut exponents: Vec<u128> = vec![
+            0,
+            1,
+            255,
+            1 << 63,
+            1 << 64,
+            1 << 103,
+            1 << 104,
+            (1 << 110) - 1,
+            1 << 111,
+            (1 << 112) - 1,
+            1 << 112,
+            1 << 120,
+            1 << 127,
+            u128::MAX,
+        ];
+        for bits in [61u32, 96, 104, 105, 110, 112, 113, 128] {
+            for _ in 0..16 {
+                let wide = u128::from(next()) << 64 | u128::from(next());
+                exponents.push(wide >> (128 - bits));
+            }
+        }
+        let powers: Vec<Gf> = exponents.iter().map(|&e| power(e)).collect();
+        for (&exponent, &expected) in exponents.iter().zip(&powers) {
+            assert_eq!(comb.pow(exponent), expected, "full, {exponent:#x}");
+            assert_eq!(comb.pow_below_2_112(exponent), expected, "short, {exponent:#x}");
+        }
+        // A modulus of at most 112 bits selects the short product, a larger
+        // one the full product; here the exponents are not all below either.
+        for q in [(1u128 << 61) - 1, (1 << 112) - 1, 1 << 112, u128::MAX] {
+            assert_eq!(row_images(&comb, &exponents, q), powers, "q {q:#x}");
+        }
     }
 
     #[test]
@@ -537,6 +686,9 @@ mod tests {
                 let raw: Vec<u128> = (0..len).map(|_| wide()).collect();
                 assert_eq!(weighted_sum_mod(&raw, &folds, q), reference(&raw, &folds, q), "raw q {q} len {len}");
             }
+            // The largest products, enough of them to carry into the top limb.
+            let top = vec![u128::MAX; 1000];
+            assert_eq!(weighted_sum_mod(&top, &top, q), reference(&top, &top, q), "top q {q}");
         }
     }
 }

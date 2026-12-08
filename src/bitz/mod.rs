@@ -32,16 +32,19 @@ pub mod forest;
 pub mod gkr;
 pub(crate) mod grinding;
 pub(crate) mod kernels;
+pub mod logarithmic;
 pub mod params;
 pub mod pcs;
 pub mod reduce;
 #[cfg(feature = "parallel")]
 mod row_dispatch;
+pub mod split;
 pub mod sumcheck;
 pub mod transcript;
 pub mod virt;
 
 use crate::ligerito_flock::FlockCommitHint;
+use crate::utils::parallel::{wide_from, wide_if};
 use field::Gf128 as Gf;
 
 pub use params::{BitZParams, LinearClaim, ParamsError, Root, Shape, ShapeError, SumClaimGf};
@@ -64,6 +67,17 @@ impl FixedBasePow {
     pub fn pow(&self, exp: u128) -> Gf {
         self.0
             .pow_public(&field::Uint::<2>::from_words([exp as u64, (exp >> 64) as u64]))
+    }
+
+    /// [`Self::pow`] for a caller whose exponents are below `2^112`: the same
+    /// power for every exponent, with two multiplications fewer below the
+    /// bound.
+    #[inline]
+    pub fn pow_below_2_112(&self, exp: u128) -> Gf {
+        self.0.pow_public_below_2_112(&field::Uint::<2>::from_words([
+            exp as u64,
+            (exp >> 64) as u64,
+        ]))
     }
 }
 
@@ -148,7 +162,18 @@ impl BitZProver {
         pcs: &Pcs,
         hint: &FlockCommitHint,
         transcript: &mut ProverState,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
+    ) -> Result<(), ProveError> {
+        crate::utils::parallel::in_pool(|| self.prove_in_pool(claim, pcs, hint, transcript, ood))
+    }
+
+    fn prove_in_pool(
+        &self,
+        claim: &LinearClaim,
+        pcs: &Pcs,
+        hint: &FlockCommitHint,
+        transcript: &mut ProverState,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
     ) -> Result<(), ProveError> {
         let shape = *self.params.shape();
         let rows = hint.rows();
@@ -163,7 +188,7 @@ impl BitZProver {
         // prover can choose its row weights after seeing that challenge.
         transcript.public_message(&root.0);
         transcript.public_message(&self.params);
-        transcript.public_message(claim);
+        claim.absorb_into(transcript);
 
         // Steps 3 and 4: integer column folds, then GKR to a factored bit claim.
         // The forest's nibble rows come first: the folds read them too.
@@ -171,7 +196,10 @@ impl BitZProver {
         let started = std::time::Instant::now();
         let nibble = {
             let started = std::time::Instant::now();
-            let nibble = forest::nibble_rows_for(shape.log_rows(), shape.log_columns(), hint.packed_cols());
+            let nibble_wide = shape.log_rows() + shape.log_columns() >= wide_from::PASS_BITS;
+            let nibble = wide_if(nibble_wide, || {
+                forest::nibble_rows_for(shape.log_rows(), shape.log_columns(), hint.packed_cols())
+            });
             if nibble.is_some() {
                 trace("  nibble rows", started);
             }
@@ -223,12 +251,25 @@ impl BitZVerifier {
         claim: &LinearClaim,
         pcs: &Pcs,
         com: Root,
+        transcript: VerifierState<'_>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
+    ) -> Result<(), VerifyError> {
+        crate::utils::parallel::in_pool(|| self.verify_in_pool(claim, pcs, com, transcript, ood))
+    }
+
+    fn verify_in_pool(
+        &self,
+        claim: &LinearClaim,
+        pcs: &Pcs,
+        com: Root,
         mut transcript: VerifierState<'_>,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
     ) -> Result<(), VerifyError> {
         transcript.public_message(&com.0);
         transcript.public_message(&self.params);
-        transcript.public_message(claim);
+        let row_images = fold::row_images_alongside(self.comb(), claim, self.params.q(), || {
+            claim.absorb_into(&mut transcript)
+        });
 
         let started = std::time::Instant::now();
         let shape = *self.params.shape();
@@ -238,7 +279,7 @@ impl BitZVerifier {
         transcript.start_native(native)
             .map_err(|_| VerifyError::Opening(crate::bitz::pcs::VerifyError::Internal))?;
         let fold = self
-            .receive_fold(claim, &mut transcript)
+            .receive_fold_with(claim, row_images, &mut transcript)
             .map_err(VerifyError::Fold)?;
         trace("v: fold", started);
         let started = std::time::Instant::now();
@@ -255,6 +296,91 @@ impl BitZVerifier {
             .check_eof()
             .map_err(|_| VerifyError::TrailingData)?;
         Ok(())
+    }
+}
+
+/// The prover's proof-of-work searches (diagnostic only), per source
+/// ([`GRIND_NATIVE`], [`GRIND_FLOCK`], [`GRIND_PIOP`]): see [`GrindTally`].
+static GRIND_CLOCK: [std::sync::atomic::AtomicU64; 4 * GRIND_SOURCES] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4 * GRIND_SOURCES];
+const GRIND_SOURCES: usize = 3;
+/// The native challenge schedule's searches ([`grinding`]).
+pub(crate) const GRIND_NATIVE: usize = 0;
+/// The Ligerito (Flock) challenges' searches, including work-plan guards.
+pub(crate) const GRIND_FLOCK: usize = 1;
+/// The Spartan side's boundaries (`piop::spartan::grinding`): the prime and
+/// PIOP draws, and Strategy 2's reduction draw.
+pub(crate) const GRIND_PIOP: usize = 2;
+
+/// One source of the grinding clock since the last [`take_grind_clock`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GrindTally {
+    /// Nanoseconds spent searching.
+    pub nanos: u64,
+    /// Candidates hashed: `nonce + 1` per search (every search returns the
+    /// smallest valid nonce).
+    pub hashes: u64,
+    /// Searches run.
+    pub searches: u64,
+    /// Expected candidates, `Σ 2^bits` (each search's rounded to an
+    /// integer): the mean cost of the same searches is
+    /// `nanos · expected / hashes`.
+    pub expected: u64,
+}
+
+/// Runs one proof-of-work search expected to hash `expected` candidates
+/// (`2^bits`) and adds it to the grinding clock.
+pub(crate) fn clock_grind(source: usize, expected: f64, search: impl FnOnce() -> u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let started = std::time::Instant::now();
+    let nonce = search();
+    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    GRIND_CLOCK[4 * source].fetch_add(nanos, Relaxed);
+    GRIND_CLOCK[4 * source + 1].fetch_add(nonce.saturating_add(1), Relaxed);
+    GRIND_CLOCK[4 * source + 2].fetch_add(1, Relaxed);
+    // A float-to-integer cast saturates.
+    GRIND_CLOCK[4 * source + 3].fetch_add(expected.round() as u64, Relaxed);
+    nonce
+}
+
+/// Takes and resets the grinding clock: the native schedule, the Ligerito
+/// challenges, then the Spartan side.
+pub fn take_grind_clock() -> [GrindTally; GRIND_SOURCES] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|source| {
+        let take = |i: usize| GRIND_CLOCK[4 * source + i].swap(0, Relaxed);
+        GrindTally { nanos: take(0), hashes: take(1), searches: take(2), expected: take(3) }
+    })
+}
+
+/// Proof-size accounting: `(stage, narg, hints)`, the bytes a prover had
+/// written when each stage ended, recorded only while
+/// [`record_size_marks`] is on (diagnostic only).
+static SIZE_MARKS: std::sync::Mutex<Option<Vec<(&'static str, usize, usize)>>> =
+    std::sync::Mutex::new(None);
+
+/// Starts (`true`, dropping earlier marks) or stops recording size marks.
+pub fn record_size_marks(on: bool) {
+    if let Ok(mut marks) = SIZE_MARKS.lock() {
+        *marks = on.then(Vec::new);
+    }
+}
+
+/// The size marks recorded so far; recording stays on.
+pub fn take_size_marks() -> Vec<(&'static str, usize, usize)> {
+    SIZE_MARKS
+        .lock()
+        .ok()
+        .and_then(|mut marks| marks.as_mut().map(std::mem::take))
+        .unwrap_or_default()
+}
+
+pub(crate) fn size_mark(stage: &'static str, transcript: &ProverState) {
+    if let Ok(mut marks) = SIZE_MARKS.lock()
+        && let Some(marks) = marks.as_mut()
+    {
+        let (narg, hints) = transcript.written();
+        marks.push((stage, narg, hints));
     }
 }
 
@@ -277,6 +403,18 @@ pub(crate) fn trace(label: &str, started: std::time::Instant) {
             "bitz: {label:<24} {elapsed:>9.1?}  {:>6.1} MB faulted",
             delta as f64 * 16.0 / 1024.0
         );
+    }
+}
+
+/// Records a phase the caller timed itself, as [`trace`] records its own.
+pub(crate) fn record_phase(label: &str, elapsed: std::time::Duration) {
+    if let Ok(mut phases) = PHASES.lock() {
+        if let Some(recorded) = phases.as_mut() {
+            recorded.push((label.trim().to_string(), elapsed));
+        }
+    }
+    if std::env::var_os("BITZ_TRACE").is_some() {
+        eprintln!("bitz: {label:<24} {elapsed:>9.1?}");
     }
 }
 

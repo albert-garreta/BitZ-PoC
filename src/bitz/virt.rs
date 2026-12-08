@@ -129,7 +129,7 @@ impl<'a, M: VirtualMap> VirtualStatement<'a, M> {
 
     /// The bytes both roles bind after the root: the claim parameters, the
     /// committed shape, the map digest.
-    fn frame(&self) -> Vec<u8> {
+    pub(crate) fn frame(&self) -> Vec<u8> {
         let mut frame = Vec::with_capacity(48 + 16 + 32);
         frame.extend_from_slice(Encoding::<[u8]>::encode(&self.claim_params).as_ref());
         frame.extend_from_slice(&(self.committed.log_rows() as u64).to_le_bytes());
@@ -170,6 +170,12 @@ impl<'a, M: VirtualMap> VirtualStatement<'a, M> {
         let derived = 1usize << shape.log_bits();
         let cells = 1usize << self.committed.log_bits();
         let map = self.map;
+        if let Some(weights) = map.transpose_weights(row_w, col_w, t, cells) {
+            let single = Shape::new(self.committed.log_bits(), 0).map_err(VirtualError::Shape)?;
+            let claim = LinearClaimGf::from_shape(&single, weights, vec![Gf::one()], claim.target())
+                .map_err(VirtualError::Claim)?;
+            return Ok(OpeningQuery::InnerProduct { claim });
+        }
         let weights: Vec<Gf> = cfg_into_iter!(0..cells, 1 << 12)
             .map(|source| {
                 let mut acc = Gf::zero();
@@ -192,7 +198,7 @@ impl<'a, M: VirtualMap> VirtualStatement<'a, M> {
 
 /// The committed rows as the one row of the single-column claim shape:
 /// column after column, cell `c · 2^t + b` at bit `c · 2^t + b`.
-fn flatten_rows(rows: &[Vec<u64>]) -> Vec<u64> {
+pub(crate) fn flatten_rows(rows: &[Vec<u64>]) -> Vec<u64> {
     let mut flat = Vec::with_capacity(rows.iter().map(Vec::len).sum());
     for row in rows {
         flat.extend_from_slice(row);
@@ -212,7 +218,21 @@ impl BitZProver {
         hint: &FlockCommitHint,
         derived_rows: &[Vec<u64>],
         transcript: &mut ProverState,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
+    ) -> Result<(), ProveError> {
+        crate::utils::parallel::in_pool(|| {
+            self.prove_virtual_in_pool(statement, pcs, hint, derived_rows, transcript, ood)
+        })
+    }
+
+    fn prove_virtual_in_pool<M: VirtualMap>(
+        &self,
+        statement: &VirtualStatement<'_, M>,
+        pcs: &Pcs,
+        hint: &FlockCommitHint,
+        derived_rows: &[Vec<u64>],
+        transcript: &mut ProverState,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
     ) -> Result<(), ProveError> {
         let shape = *self.params.shape();
         if self.params != statement.claim_params
@@ -248,6 +268,7 @@ impl BitZProver {
             .send_fold(statement.claim, derived_rows, transcript)
             .map_err(ProveError::Fold)?;
         super::trace("fold+images", started);
+        super::size_mark("folds", transcript);
         let started = std::time::Instant::now();
         let layout = IntegerMatrixLayout {
             row_vars: shape.log_rows(),
@@ -258,6 +279,7 @@ impl BitZProver {
             .map_err(ProveError::Reduction)?;
         drop(packed);
         super::trace("gkr", started);
+        super::size_mark("product tree (GKR)", transcript);
 
         let started = std::time::Instant::now();
         let query = statement
@@ -300,8 +322,21 @@ impl BitZVerifier {
         statement: &VirtualStatement<'_, M>,
         pcs: &Pcs,
         com: Root,
+        transcript: VerifierState<'_>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
+    ) -> Result<(), VerifyError> {
+        crate::utils::parallel::in_pool(|| {
+            self.verify_virtual_in_pool(statement, pcs, com, transcript, ood)
+        })
+    }
+
+    fn verify_virtual_in_pool<M: VirtualMap>(
+        &self,
+        statement: &VirtualStatement<'_, M>,
+        pcs: &Pcs,
+        com: Root,
         mut transcript: VerifierState<'_>,
-        ood: Option<(&[Gf], Gf)>,
+        ood: Option<crate::ligerito_flock::OodClaim<'_>>,
     ) -> Result<(), VerifyError> {
         if self.params != statement.claim_params
             || pcs.bit_len() != 1usize << statement.committed.log_bits()
