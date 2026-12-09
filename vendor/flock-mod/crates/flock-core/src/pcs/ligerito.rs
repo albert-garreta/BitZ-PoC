@@ -37,6 +37,7 @@ use crate::ntt::additive_ntt_f128::AdditiveNttF128;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
+pub mod beep;
 pub mod ext;
 
 // ===================================================================
@@ -524,6 +525,16 @@ pub enum SoundnessRegime {
     /// (≈ 19–52 bits here), which our query counts do not include. A config
     /// claiming Johnson soundness without OOD accounting would be unsound.
     JohnsonOod,
+    /// BEEP folding with the DEEP samples made once per level (see
+    /// [`beep`]): `ood_samples` DEEP points at every level, L0 included,
+    /// drawn before the level's first fold; slack `eta` to the Johnson
+    /// radius; `expected_eps_pg_bits` is each fold round's error and
+    /// `expected_eps_ood_bits` the sampling round's (Theorems
+    /// `t:beep_soundness` and `t:beep_codeswitch` of the BEEP paper, see
+    /// [`beep::beep_level_bits`]). Proved and verified by
+    /// [`beep::recursive_prover_with_basis_beep`] and
+    /// [`beep::recursive_verifier_with_basis_succinct_beep`] only.
+    Beep,
 }
 
 /// Where in a level's Fiat-Shamir transcript the grinding step lands.
@@ -933,6 +944,10 @@ impl LigeritoLevelConfig {
                 let eps_query = self.queries as f64 * per_q;
                 (eps_pg, eps_query)
             }
+            SoundnessRegime::Beep => {
+                let bits = beep::beep_level_bits_of(self, log_q).expect("Beep must have eta");
+                (bits.fold_bits, bits.query_bits)
+            }
         }
     }
 
@@ -952,6 +967,9 @@ impl LigeritoLevelConfig {
                 Some(paper_ood_bits(self.log_inv_rate, eta, mu, self.ood_samples, log_q))
             }
             SoundnessRegime::Udr => None,
+            SoundnessRegime::Beep => {
+                Some(beep::beep_level_bits_of(self, log_q).expect("Beep must have eta").sample_bits)
+            }
         }
     }
 }
@@ -1020,8 +1038,13 @@ impl LigeritoSecurityConfig {
                 (SoundnessRegime::Udr, Some(_)) => {
                     return Err(format!("L{i}: regime=udr but eta is set"));
                 }
-                (SoundnessRegime::JohnsonOod, None) => {
+                (SoundnessRegime::JohnsonOod | SoundnessRegime::Beep, None) => {
                     return Err(format!("L{i}: regime requires eta but eta is None"));
+                }
+                (SoundnessRegime::JohnsonOod | SoundnessRegime::Beep, Some(eta))
+                    if !(eta > 0.0 && eta < 1.0) =>
+                {
+                    return Err(format!("L{i}: eta must lie in (0, 1), got {eta}"));
                 }
                 _ => {}
             }
@@ -1034,7 +1057,7 @@ impl LigeritoSecurityConfig {
                 (SoundnessRegime::Udr, Some(eps)) if eps < 0.0 => {
                     return Err(format!("L{i}: proximity_loss must be ≥ 0, got {eps}"));
                 }
-                (SoundnessRegime::JohnsonOod, Some(_)) => {
+                (SoundnessRegime::JohnsonOod | SoundnessRegime::Beep, Some(_)) => {
                     return Err(format!("L{i}: proximity_loss is only valid for regime=udr"));
                 }
                 _ => {}
@@ -1065,7 +1088,29 @@ impl LigeritoSecurityConfig {
                          binding)"
                     ));
                 }
+                SoundnessRegime::Beep if lv.ood_samples == 0 => {
+                    return Err(format!(
+                        "L{i}: regime=beep requires ood_samples ≥ 1 (the DEEP \
+                         points of the level's folds)"
+                    ));
+                }
                 _ => {}
+            }
+
+            // A BEEP ladder is BEEP at every level: its prover and verifier
+            // make DEEP samples at every level and Flock's OOD samples at none.
+            if (lv.regime == SoundnessRegime::Beep) != (l0.regime == SoundnessRegime::Beep) {
+                return Err(format!(
+                    "L{i}: regime={:?} in a ladder whose L0 is {:?}; a BEEP ladder \
+                     is BEEP at every level",
+                    lv.regime, l0.regime
+                ));
+            }
+            if lv.regime == SoundnessRegime::Beep && self.field != "f128" {
+                return Err(format!(
+                    "L{i}: regime=beep is implemented over GF(2^128) only (field = {:?})",
+                    self.field
+                ));
             }
 
             // OOD diagnostic matches regime + formula.
@@ -1073,15 +1118,16 @@ impl LigeritoSecurityConfig {
                 (SoundnessRegime::Udr, Some(_)) => {
                     return Err(format!("L{i}: regime=udr but expected_eps_ood_bits is set"));
                 }
-                (SoundnessRegime::JohnsonOod, None) => {
+                (SoundnessRegime::JohnsonOod | SoundnessRegime::Beep, None) => {
                     return Err(format!(
-                        "L{i}: regime=johnson_ood requires expected_eps_ood_bits"
+                        "L{i}: regime={:?} requires expected_eps_ood_bits",
+                        lv.regime
                     ));
                 }
-                (SoundnessRegime::JohnsonOod, Some(declared)) => {
+                (SoundnessRegime::JohnsonOod | SoundnessRegime::Beep, Some(declared)) => {
                     let pred = lv
                         .paper_predicted_ood_bits_at(log_q)
-                        .expect("JohnsonOod has an OOD prediction");
+                        .expect("JohnsonOod and Beep have an OOD prediction");
                     if (declared - pred).abs() > PAPER_COMPAT_TOL_BITS {
                         return Err(format!(
                             "L{i}: expected_eps_ood_bits ({declared:.2}) doesn't \
@@ -3709,6 +3755,11 @@ where
     let fold_bits =
         |lvl: usize| -> u32 { config.fold_grinding_bits.get(lvl).copied().unwrap_or(0) as u32 };
     let ood_count = |lvl: usize| -> usize { config.ood_samples.get(lvl).copied().unwrap_or(0) };
+    assert_eq!(
+        ood_count(0),
+        0,
+        "a config with DEEP points at level 0 is a BEEP ladder: open it with beep::recursive_prover_with_basis_beep"
+    );
 
     let _t = std::time::Instant::now();
     let (mut sc_prover, start_msg) = match first_msg {
@@ -4845,6 +4896,11 @@ pub fn recursive_prover_with_basis_merged<'a, Ch: Challenger>(
     let fold_bits =
         |lvl: usize| -> u32 { config.fold_grinding_bits.get(lvl).copied().unwrap_or(0) as u32 };
     let ood_count = |lvl: usize| -> usize { config.ood_samples.get(lvl).copied().unwrap_or(0) };
+    assert_eq!(
+        ood_count(0),
+        0,
+        "a config with DEEP points at level 0 is a BEEP ladder: open it with beep::recursive_prover_with_basis_beep"
+    );
 
     // A's lane folds, with the same two-rounds-per-pass lookahead as
     // [`recursive_prover_with_basis`] (bit-identical messages).

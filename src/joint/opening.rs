@@ -53,6 +53,12 @@ pub(crate) fn prove(
     data: [&ProverData; 2],
     point: &[Gf],
 ) -> Result<Proof, Error> {
+    // The joint opening runs Flock's recursion; a BEEP ladder is refused.
+    if resolved.beep() {
+        return Err(Error::Invalid(
+            "the joint opening does not run BEEP ladders",
+        ));
+    }
     let ring_scope = tracing::info_span!("op:ring_switch").entered();
     // flock's packed words are bit-compatible with `Gf`: the ring switch
     // reads them in place and writes the basis in flock's element type (no
@@ -124,6 +130,11 @@ pub(crate) fn verify(
     ligerito_proof: &LigeritoProof,
     paths: &[Vec<Hash>; 2],
 ) -> Result<(), Error> {
+    if resolved.beep() {
+        return Err(Error::Invalid(
+            "the joint opening does not run BEEP ladders",
+        ));
+    }
     let (eq_r2, mut target) = ring_switch_verify(t, ring, value, &point[..7])
         .map_err(|_| Error::Invalid("ring switch"))?;
     let etas: Vec<Gf> = oods

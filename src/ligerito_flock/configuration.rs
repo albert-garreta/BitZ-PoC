@@ -25,6 +25,14 @@ pub enum LigeritoSelection {
         initial_k: usize,
         fold_grinding: bool,
     },
+    /// BEEP-Ligerito ([`flock_core::pcs::ligerito::beep`]): the ladder shape
+    /// of [`Self::CustomJohnson`], every level folded with DEEP samples
+    /// drawn once before its folds, with no fold-challenge MCA term and no
+    /// per-level OOD binding. Profile `beep:r:k` (`beep` = `beep:1:4`).
+    Beep {
+        log_inv_rate: usize,
+        initial_k: usize,
+    },
     Embedded(ligerito::LigeritoProfile),
 }
 
@@ -37,6 +45,10 @@ impl LigeritoSelection {
         log_inv_rate: 1,
         initial_k: 4,
         fold_grinding: true,
+    };
+    pub const BEEP: Self = Self::Beep {
+        log_inv_rate: 1,
+        initial_k: 4,
     };
 
     /// Existing higher-target standalone profiles keep their historical policy.
@@ -53,6 +65,7 @@ impl LigeritoSelection {
         let request = request.trim();
         match request {
             "johnson" => return Ok(Self::JOHNSON),
+            "beep" => return Ok(Self::BEEP),
             "udr" | "legacy-udr" => return Ok(Self::ValidatedUdr),
             "slim" => return Ok(Self::Embedded(ligerito::LigeritoProfile::Slim)),
             "slim3" => return Ok(Self::Embedded(ligerito::LigeritoProfile::Slim3)),
@@ -61,9 +74,11 @@ impl LigeritoSelection {
             _ => {}
         }
         let parts: Vec<_> = request.split(':').collect();
-        if !(3..=4).contains(&parts.len()) || !matches!(parts[0], "custom" | "ext" | "udr" | "udrg") {
+        if !(3..=4).contains(&parts.len())
+            || !matches!(parts[0], "custom" | "ext" | "udr" | "udrg" | "beep")
+        {
             return Err(format!(
-                "unknown Ligerito profile {request:?}; use custom:1:4, ext:1:4 or udrg:1:4"
+                "unknown Ligerito profile {request:?}; use custom:1:4, ext:1:4, beep:1:4 or udrg:1:4"
             ));
         }
         let parse = |part: &str| {
@@ -87,6 +102,11 @@ impl LigeritoSelection {
                 log_inv_rate,
                 initial_k,
             }
+        } else if parts[0] == "beep" {
+            Self::Beep {
+                log_inv_rate,
+                initial_k,
+            }
         } else {
             Self::CustomUdr {
                 log_inv_rate,
@@ -107,6 +127,10 @@ impl LigeritoSelection {
                 log_inv_rate,
                 initial_k,
             } => format!("ext:{log_inv_rate}:{initial_k}"),
+            Self::Beep {
+                log_inv_rate,
+                initial_k,
+            } => format!("beep:{log_inv_rate}:{initial_k}"),
             Self::CustomUdr {
                 log_inv_rate,
                 initial_k,
@@ -146,6 +170,13 @@ impl LigeritoSelection {
                 validate_geometry(packed_vars, log_inv_rate, initial_k)?;
                 try_custom_johnson_ladder_bits_in(m, log_inv_rate, initial_k, 3, 5, Some(target), "f256")?
             }
+            Self::Beep {
+                log_inv_rate,
+                initial_k,
+            } => {
+                validate_geometry(packed_vars, log_inv_rate, initial_k)?;
+                try_beep_ladder(m, log_inv_rate, initial_k, 3, 5, target)?
+            }
             Self::CustomUdr {
                 log_inv_rate,
                 initial_k,
@@ -170,11 +201,15 @@ impl LigeritoSelection {
         security.hash = "blake3".into();
         security.validate()?;
         let ood_bits = ood_round_bits(&security, packed_vars);
-        let johnson = security
-            .levels
-            .iter()
-            .any(|level| matches!(level.regime, SoundnessRegime::JohnsonOod));
-        if johnson != ood_bits.is_some() || ood_bits.is_some_and(|bits| !bits.is_finite()) {
+        // Both list-decoding regimes need the commitment's Round 0: a BEEP
+        // ladder's DEEP samples of level 0 come after the opened claim.
+        let list_decoding = security.levels.iter().any(|level| {
+            matches!(
+                level.regime,
+                SoundnessRegime::JohnsonOod | SoundnessRegime::Beep
+            )
+        });
+        if list_decoding != ood_bits.is_some() || ood_bits.is_some_and(|bits| !bits.is_finite()) {
             return Err("Ligerito regime and Round-0 collision accounting disagree".into());
         }
         let (prover, verifier) = security.to_prover_verifier_configs()?;
@@ -234,6 +269,11 @@ impl ResolvedLigerito {
     pub fn extension(&self) -> bool {
         self.security.field == "f256"
     }
+    /// Whether the ladder is a BEEP ladder: the opening runs
+    /// [`flock_core::pcs::ligerito::beep`].
+    pub fn beep(&self) -> bool {
+        ligerito::beep::is_beep(&self.security)
+    }
     pub fn round0(&self, target: u32) -> Result<Option<OodRoundParams>, String> {
         self.ood_bits
             .map(|bits| {
@@ -259,7 +299,7 @@ impl ResolvedLigerito {
     pub fn report(&self, requested: &str, ood: Option<OodRoundParams>) -> serde_json::Value {
         serde_json::json!({
             "requested_profile": requested.trim(), "resolved_profile": self.selection.name(),
-            "regime": if self.ood_bits.is_some() { "johnson" } else { "udr" },
+            "regime": if self.beep() { "beep" } else if self.ood_bits.is_some() { "johnson" } else { "udr" },
             "target_bits": self.security.target_security_bits,
             "protocol_version": "bitz/ligerito-policy/early-ood/v1",
             "configuration_fingerprint": self.digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
@@ -372,5 +412,57 @@ mod tests {
         assert!(LigeritoSelection::JOHNSON.resolve(12, 100).is_err());
         assert!(LigeritoSelection::JOHNSON.resolve(29, 100).is_err());
         assert!(LigeritoSelection::JOHNSON.resolve(20, 128).is_err());
+    }
+
+    /// `beep`, `beep:r:k[:target]` select BEEP ladders; at every supported
+    /// size the ladder resolves with Round 0 (its level-0 slack) under the
+    /// derived grinding cap, DEEP points at every level, and the Johnson
+    /// ladder's shape.
+    #[test]
+    fn beep_ladders_resolve_at_every_size() {
+        assert_eq!(
+            LigeritoSelection::parse("beep", 100).unwrap(),
+            LigeritoSelection::BEEP
+        );
+        assert_eq!(
+            LigeritoSelection::parse("beep:1:4", 100).unwrap(),
+            LigeritoSelection::BEEP
+        );
+        assert_eq!(
+            LigeritoSelection::parse("beep:3:4:100", 100).unwrap(),
+            LigeritoSelection::Beep {
+                log_inv_rate: 3,
+                initial_k: 4
+            }
+        );
+        assert_eq!(LigeritoSelection::BEEP.name(), "beep:1:4");
+        assert!(LigeritoSelection::parse("beep:1", 100).is_err());
+        for m in 20..=35 {
+            let beep = LigeritoSelection::BEEP
+                .resolve(m - LOG_PACKING, 100)
+                .unwrap();
+            let johnson = LigeritoSelection::JOHNSON
+                .resolve(m - LOG_PACKING, 100)
+                .unwrap();
+            assert!(beep.beep() && !johnson.beep());
+            assert!(beep.ood_bits().is_some());
+            assert!(
+                beep.round0(100).unwrap().is_some(),
+                "m={m}: Round 0 under the cap"
+            );
+            assert!(beep.prover().ood_samples.iter().all(|&points| points >= 1));
+            assert_eq!(beep.prover().recursive_ks, johnson.prover().recursive_ks);
+            assert_eq!(beep.prover().log_inv_rates, johnson.prover().log_inv_rates);
+            assert_eq!(
+                beep.report("beep", beep.round0(100).unwrap())["regime"],
+                "beep"
+            );
+            beep.security().validate().unwrap();
+        }
+        // Rate 1/8 resolves too.
+        LigeritoSelection::parse("beep:3:4", 100)
+            .unwrap()
+            .resolve(21, 100)
+            .unwrap();
     }
 }

@@ -266,6 +266,13 @@ impl BitZOpener {
             if query < weakest.0 {
                 weakest = (query, "ligerito queries");
             }
+            // A BEEP level's DEEP sampling round (no grinding covers it).
+            if level.regime == flock_core::pcs::ligerito::SoundnessRegime::Beep
+                && let Some(samples) = level.paper_predicted_ood_bits()
+                && samples < weakest.0
+            {
+                weakest = (samples, "ligerito DEEP samples");
+            }
         }
         // Round 0 (a Johnson ladder): the collision bound plus its grinding.
         if let Some(bits) = self.round_0_bits(ood) {
@@ -1060,7 +1067,7 @@ mod tests {
         let rows: Vec<Vec<u64>> = (0..shape.columns())
             .map(|_| (0..shape.rows() / 64).map(|_| next()).collect())
             .collect();
-        for ladder in ["custom:1:4", "udr:1:4"] {
+        for ladder in ["custom:1:4", "udr:1:4", "beep:1:4"] {
             let opener = BitZOpener::new(
                 shape.layout(),
                 BitZLigerito::parse(ladder, 100).unwrap(),
@@ -1102,6 +1109,57 @@ mod tests {
                 verify_standalone(&opener, &hint.commitment, claimed, &tampered).is_err(),
                 "{ladder}: a flipped byte"
             );
+        }
+    }
+
+    /// A BEEP opening (`beep:1:4`) runs Round 0, reaches its target, and
+    /// rejects a changed DEEP value: the Ligerito proof is the opening's
+    /// last hint, and its bincode encoding ends with the DEEP values (16
+    /// bytes each) and then the fold nonces (a `u64` count, 8 bytes each).
+    #[test]
+    fn beep_opening_rejects_changed_deep_values() {
+        use flock_core::pcs::ligerito::beep;
+        for log_bits in [20usize, 22, 25] {
+            let shape = Shape::reference(log_bits).unwrap();
+            let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ log_bits as u64;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let rows: Vec<Vec<u64>> = (0..shape.columns())
+                .map(|_| (0..shape.rows() / 64).map(|_| next()).collect())
+                .collect();
+            let opener = BitZOpener::new(
+                shape.layout(),
+                BitZLigerito::parse("beep:1:4", 100).unwrap(),
+                100,
+            )
+            .unwrap();
+            assert!(opener.ood_bits().is_some(), "a BEEP ladder runs Round 0");
+            let (bits, term) = opener.opening_bits(opener.standalone_ood());
+            assert!(bits >= 100.0, "2^{log_bits}: {bits} bits ({term})");
+            let hint = opener.commit(rows).unwrap();
+            let claimed = standalone_evaluation(&opener, &hint).unwrap();
+            let proof = prove_standalone(&opener, &hint, claimed).unwrap();
+            verify_standalone(&opener, &hint.commitment, claimed, &proof).unwrap();
+            let config = opener.pcs.verifier_config();
+            let deep = beep::deep_value_count(config).unwrap();
+            let nonces = beep::fold_nonce_count(config).unwrap();
+            let end = proof.transcript.hints.len() - 8 - 8 * nonces;
+            for (what, at) in [
+                ("first", end - 16 * deep),
+                ("middle", end - 8 * deep),
+                ("last", end - 16),
+            ] {
+                let mut tampered = proof.clone();
+                tampered.transcript.hints[at] ^= 1;
+                assert!(
+                    verify_standalone(&opener, &hint.commitment, claimed, &tampered).is_err(),
+                    "2^{log_bits}: the {what} DEEP value"
+                );
+            }
         }
     }
 

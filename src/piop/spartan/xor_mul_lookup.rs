@@ -600,9 +600,9 @@ mod tests {
     }
 
     #[test]
-    fn a_lookup_relation_refuses_a_gf256_ligerito_selection() {
+    fn a_lookup_relation_refuses_a_gf256_or_beep_ligerito_selection() {
         // The joint opening of the relation's commitment and the
-        // multiplicities' runs Ligerito over GF(2^128) only.
+        // multiplicities' runs Flock's Ligerito over GF(2^128) only.
         let prepare = |selection| {
             PreparedRelation::new_with_profile_and_ligerito::<crate::piop::spartan::Lambda100>(
                 XorMulLayout::new(GATE_VARS).unwrap(),
@@ -613,6 +613,10 @@ mod tests {
         assert!(prepare(LigeritoSelection::CustomJohnson { log_inv_rate: 1, initial_k: 4 }).is_ok());
         assert!(matches!(
             prepare(LigeritoSelection::CustomJohnsonExt { log_inv_rate: 1, initial_k: 4 }),
+            Err(ProtocolError::UnsupportedLookup)
+        ));
+        assert!(matches!(
+            prepare(LigeritoSelection::BEEP),
             Err(ProtocolError::UnsupportedLookup)
         ));
     }

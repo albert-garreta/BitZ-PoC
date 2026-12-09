@@ -2279,7 +2279,9 @@ fn mul_shape<P: IopSecurityProfile>(o: &Opts, e: usize) {
             .expect("setup duration")
             .as_secs_f64()
             * 1e3;
-    let lig_regime = if relation.security().ood.is_some() {
+    let lig_regime = if relation.ligerito_configuration().beep() {
+        "beep"
+    } else if relation.security().ood.is_some() {
         "johnson"
     } else {
         "udr"
@@ -2776,6 +2778,7 @@ fn write_mul_latex_table(
     let lig_hash = first.map_or("?", |r| r.lig_hash.as_str());
     let regime_tex = match lig_regime {
         "johnson" => "Johnson regime",
+        "beep" => "BEEP folds with DEEP samples made once per level",
         "udr" => "unique-decoding regime",
         other => other,
     };

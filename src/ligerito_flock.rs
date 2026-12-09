@@ -719,6 +719,38 @@ pub(crate) fn try_custom_johnson_ladder_bits_in(
     Ok(cfg)
 }
 
+/// The BEEP ladder of [`LigeritoSelection::Beep`]: the shape of
+/// [`try_custom_johnson_ladder_bits`] (level 0 at inverse rate `2^r0` with
+/// `k0` lane folds, then `k_rec` folds per level at one more rate bit each
+/// until at most `final_log` variables remain), each level solved by
+/// [`ligerito::beep::beep_ladder`] at `target` bits. The query grinding is
+/// the slim template's, as the Johnson ladders take it, so the two ladders
+/// differ only in how their folds are made sound.
+pub(crate) fn try_beep_ladder(
+    m: usize,
+    r0: usize,
+    k0: usize,
+    k_rec: usize,
+    final_log: usize,
+    target: usize,
+) -> Result<LigeritoSecurityConfig, String> {
+    let template_m = m.max(22);
+    let slim = ligerito::embedded_security_config(template_m, ligerito::LigeritoProfile::Slim)
+        .ok_or_else(|| format!("no embedded slim template for m={template_m}"))?;
+    let template = LigeritoSecurityConfig::from_toml_str(slim)?;
+    let query_grinding = template.levels[0].grinding_bits;
+    ligerito::beep::beep_ladder(
+        m,
+        r0,
+        k0,
+        k_rec,
+        final_log,
+        target,
+        query_grinding,
+        "blake3",
+    )
+}
+
 /// One level of [`try_custom_johnson_ladder_bits`]'s ladder: level `i` of
 /// shape `(log_msg_cols, log_num_interleaved, k_recursive, log_inv_rate)`,
 /// its queries, fold grinding and OOD samples solved against the paper's
@@ -1007,7 +1039,8 @@ pub fn weakest_fold_round_grinding(level: &ligerito::LigeritoLevelConfig) -> usi
 /// The PoW credited to fold round `round` of `level` (see [`fold_round_bits`]).
 fn fold_round_grinding(level: &ligerito::LigeritoLevelConfig, round: usize) -> usize {
     match level.regime {
-        SoundnessRegime::JohnsonOod => level.fold_grinding_bits,
+        // BEEP: every fold round has the same error and the same grind.
+        SoundnessRegime::JohnsonOod | SoundnessRegime::Beep => level.fold_grinding_bits,
         SoundnessRegime::Udr => level.fold_grinding_bits.saturating_sub(round),
     }
 }
@@ -1614,7 +1647,9 @@ const OOD_BLOCK_LOG: usize = 12;
 pub fn ood_round_bits(cfg: &LigeritoSecurityConfig, packed_vars: usize) -> Option<f64> {
     let l0 = cfg.levels.first()?;
     let eta = match l0.regime {
-        SoundnessRegime::JohnsonOod => l0.eta?,
+        // BEEP's level-0 DEEP samples come after the opened claim, so the
+        // commitment still needs Round 0 at level 0's slack.
+        SoundnessRegime::JohnsonOod | SoundnessRegime::Beep => l0.eta?,
         SoundnessRegime::Udr => return None,
     };
     let rho = (-(l0.log_inv_rate as f64)).exp2();

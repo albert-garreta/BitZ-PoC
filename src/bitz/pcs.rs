@@ -42,6 +42,10 @@ use crate::ligerito_flock::{
 use crate::pcs::IntegerMatrixLayout;
 use field::{Gf128 as Gf, Gf128Product};
 use flock_core::field::Gf256;
+use flock_core::pcs::ligerito::beep::{
+    self as beep, BEEP_LABEL, recursive_prover_with_basis_beep,
+    recursive_verifier_with_basis_succinct_beep,
+};
 use flock_core::pcs::ligerito::ext::{
     LigeritoProofExt, recursive_prover_with_basis_ext, recursive_verifier_with_basis_succinct_ext,
 };
@@ -152,6 +156,10 @@ pub struct Pcs {
     /// opening runs [`recursive_prover_with_basis_ext`] and takes a Round-0
     /// claim over the extension.
     extension: bool,
+    /// The ladder is a BEEP ladder ([`flock_core::pcs::ligerito::beep`]):
+    /// the opening runs [`recursive_prover_with_basis_beep`], with DEEP
+    /// samples at every level (level 0 included).
+    beep: bool,
 }
 
 impl Pcs {
@@ -232,6 +240,11 @@ impl Pcs {
             .to_prover_verifier_configs()
             .map_err(|_| ConfigError::Invalid("prover config"))?;
         let mut pcs = Self::from_parts(params, prover_config, verifier_config)?;
+        if pcs.beep != beep::is_beep(security) {
+            return Err(ConfigError::Invalid(
+                "BEEP ladder without DEEP points at level 0",
+            ));
+        }
         pcs.extension = security.field == "f256";
         Ok(pcs)
     }
@@ -262,11 +275,22 @@ impl Pcs {
         Self::from_parts(params, prover_config, verifier_config)
     }
 
+    /// The scheme over validated configurations. A configuration with DEEP
+    /// points at level 0 is a BEEP ladder's (no Flock configuration has an
+    /// out-of-domain sample there: Flock's Johnson opener binds level 0 by
+    /// the opened claim itself, unique decoding needs no binding, and
+    /// Flock's verifiers reject such a configuration), so the opener is
+    /// read off the configuration, as the relations that carry their
+    /// opener as configurations need.
     fn from_parts(
         params: PcsParams,
         prover_config: ProverConfig,
         verifier_config: VerifierConfig,
     ) -> Result<Self, ConfigError> {
+        let beep = verifier_config
+            .ood_samples
+            .first()
+            .is_some_and(|&points| points > 0);
         let bit_len = 1usize
             .checked_shl(params.m as u32)
             .ok_or(ConfigError::Invalid("bit length overflow"))?;
@@ -274,7 +298,8 @@ impl Pcs {
             .checked_sub(LOG_PACKING)
             .ok_or(ConfigError::Invalid("m below packing width"))?;
         validate_pcs_verifier_prover(&params, &prover_config, &verifier_config)?;
-        let final_log_n = validate_verifier_config(&verifier_config, log_n, params.log_batch_size)?;
+        let final_log_n =
+            validate_verifier_config(&verifier_config, log_n, params.log_batch_size, beep)?;
         let packed_len = 1usize
             .checked_shl(log_n as u32)
             .ok_or(ConfigError::Invalid("packed length overflow"))?;
@@ -288,6 +313,7 @@ impl Pcs {
             native_policy: Policy::UNGRINDED,
             flock_plan: None,
             extension: false,
+            beep,
         })
     }
 
@@ -544,8 +570,9 @@ impl Pcs {
         transcript: &mut ProverState,
     ) -> Result<PairSizes, ProveError> {
         // A grinding work plan is derived for one ladder; the merged chain
-        // has none, so a planned opener cannot take this path.
-        if self.flock_plan.is_some() || pcs_b.flock_plan.is_some() {
+        // has none, so a planned opener cannot take this path. Nor can a
+        // BEEP ladder: the merged recursion is Flock's.
+        if self.flock_plan.is_some() || pcs_b.flock_plan.is_some() || self.beep || pcs_b.beep {
             return Err(ProveError::Internal);
         }
         if !self.plan_matches(pcs_b, plan) {
@@ -616,7 +643,7 @@ impl Pcs {
         plan: &MergePlan,
         transcript: &mut VerifierState<'_>,
     ) -> Result<(), VerifyError> {
-        if self.flock_plan.is_some() || pcs_b.flock_plan.is_some() {
+        if self.flock_plan.is_some() || pcs_b.flock_plan.is_some() || self.beep || pcs_b.beep {
             return Err(VerifyError::Internal);
         }
         if !self.plan_matches(pcs_b, plan) {
@@ -656,7 +683,7 @@ impl Pcs {
         plan: &MergePlan,
         transcript: &mut VerifierState<'_>,
     ) -> Result<(), VerifyError> {
-        if self.flock_plan.is_some() || pcs_b.flock_plan.is_some() {
+        if self.flock_plan.is_some() || pcs_b.flock_plan.is_some() || self.beep || pcs_b.beep {
             return Err(VerifyError::Internal);
         }
         if !self.plan_matches(pcs_b, plan) {
@@ -1078,6 +1105,29 @@ impl Pcs {
         let started_lig = std::time::Instant::now();
         let data = hint.flock_prover_data();
         transcript.finish_native().map_err(|_| ProveError::Internal)?;
+        if self.beep {
+            let raw = ProverChallenger::new_ligerito_beep(transcript, packed_target);
+            let mut challenger = AtomicChallenger::new(raw, None);
+            let first_msg = round0.map(|(u_0, u_2)| SumcheckMessage { u_0, u_2 });
+            let ligerito = recursive_prover_with_basis_beep(
+                &self.prover_config,
+                packed,
+                packed_basis,
+                packed_target,
+                &data.codeword,
+                &data.merkle_tree,
+                first_msg,
+                &mut challenger,
+            );
+            if !challenger.finish() {
+                return Err(ProveError::Internal);
+            }
+            super::trace("  ligerito", started_lig);
+            super::size_mark("ligerito echo", transcript);
+            write_opening_proof(&ligerito, transcript)?;
+            super::size_mark("ligerito proof", transcript);
+            return Ok(());
+        }
         let raw = ProverChallenger::new_ligerito(transcript, packed_target);
         let mut challenger = AtomicChallenger::new(raw, self.flock_plan.as_deref());
         // Ligerito reads the committed message in place: its prover folds
@@ -1127,7 +1177,21 @@ impl Pcs {
             return self.verify_mle_ext(commitment, ring_switch, target, transcript, ood);
         }
         let proof = read_opening_proof(transcript)?;
-        validate_ligerito_proof_shape(&proof, &self.verifier_config, self.final_log_n, &commitment.0)?;
+        if self.beep {
+            validate_ligerito_proof_shape_beep(
+                &proof,
+                &self.verifier_config,
+                self.final_log_n,
+                &commitment.0,
+            )?;
+        } else {
+            validate_ligerito_proof_shape(
+                &proof,
+                &self.verifier_config,
+                self.final_log_n,
+                &commitment.0,
+            )?;
+        }
 
         // read_claims
         transcript.public_message(MLE_CLAIMS_LABEL);
@@ -1186,17 +1250,33 @@ impl Pcs {
 
         // verify_succinct
         transcript.finish_native().map_err(|_| VerifyError::VerificationFailed)?;
-        let raw = VerifierChallenger::new_ligerito(transcript, packed_target);
-        let mut challenger = AtomicChallenger::new(raw, self.flock_plan.as_deref());
-        let valid = recursive_verifier_with_basis_succinct(
-            &self.verifier_config,
-            &proof,
-            ring_switch.suffix_dimension(),
-            packed_target,
-            &commitment.0,
-            evaluate_basis,
-            &mut challenger,
-        );
+        let valid;
+        let mut challenger;
+        if self.beep {
+            let raw = VerifierChallenger::new_ligerito_beep(transcript, packed_target);
+            challenger = AtomicChallenger::new(raw, None);
+            valid = recursive_verifier_with_basis_succinct_beep(
+                &self.verifier_config,
+                &proof,
+                ring_switch.suffix_dimension(),
+                packed_target,
+                &commitment.0,
+                evaluate_basis,
+                &mut challenger,
+            );
+        } else {
+            let raw = VerifierChallenger::new_ligerito(transcript, packed_target);
+            challenger = AtomicChallenger::new(raw, self.flock_plan.as_deref());
+            valid = recursive_verifier_with_basis_succinct(
+                &self.verifier_config,
+                &proof,
+                ring_switch.suffix_dimension(),
+                packed_target,
+                &commitment.0,
+                evaluate_basis,
+                &mut challenger,
+            );
+        }
         if !challenger.finish() {
             return Err(VerifyError::MalformedProof);
         }
@@ -1476,6 +1556,7 @@ fn validate_verifier_config(
     config: &VerifierConfig,
     log_n: usize,
     expected_initial_k: usize,
+    beep: bool,
 ) -> Result<usize, ConfigError> {
     let r = config.recursive_steps;
     let level_count = r
@@ -1511,7 +1592,13 @@ fn validate_verifier_config(
     if config.initial_log_num_interleaved != config.initial_k {
         return Err(ConfigError::Invalid("initial_log_num_interleaved mismatch"));
     }
-    if config.ood_samples[0] != 0 {
+    // Flock's opener binds level 0 by the opened claim itself (no OOD
+    // sample there); a BEEP opener draws DEEP points at every level.
+    if beep {
+        if config.ood_samples.contains(&0) {
+            return Err(ConfigError::Invalid("a BEEP level without DEEP points"));
+        }
+    } else if config.ood_samples[0] != 0 {
         return Err(ConfigError::Invalid("ood_samples[0] is nonzero"));
     }
     if config.log_inv_rates.contains(&0) {
@@ -2267,6 +2354,61 @@ fn validate_ligerito_proof_shape(
     check_ligerito_proof_shape!(lig, config, final_log_n, expected_root)
 }
 
+/// [`validate_ligerito_proof_shape`] for a BEEP proof: the DEEP values
+/// (`Σ_ℓ m_ℓ·(k_ℓ + 1)`, level 0 included), one sumcheck message per fold
+/// and per introduce, and one fold nonce per fold round of a level that
+/// grinds (BEEP's fold grind does not taper).
+fn validate_ligerito_proof_shape_beep(
+    lig: &LigeritoProof,
+    config: &VerifierConfig,
+    final_log_n: usize,
+    expected_root: &Hash,
+) -> Result<(), VerifyError> {
+    if &lig.initial_root != expected_root {
+        return Err(VerifyError::VerificationFailed);
+    }
+    let r = config.recursive_steps;
+    let expected = (
+        beep::deep_value_count(config).ok_or(VerifyError::Internal)?,
+        beep::fold_nonce_count(config).ok_or(VerifyError::Internal)?,
+        beep::sumcheck_message_count(config).ok_or(VerifyError::Internal)?,
+    );
+    if lig.recursive_roots.len() != r
+        || lig.recursive_proofs.len() != r - 1
+        || lig.grinding_nonces.len() != r + 1
+        || (
+            lig.ood_values.len(),
+            lig.fold_grinding_nonces.len(),
+            lig.sumcheck_transcript.len(),
+        ) != expected
+    {
+        return Err(VerifyError::VerificationFailed);
+    }
+    let initial_width = checked_pow2(config.initial_k).ok_or(VerifyError::Internal)?;
+    if !rows_match(
+        &lig.initial_proof.opened_rows,
+        config.queries[0],
+        initial_width,
+    ) {
+        return Err(VerifyError::VerificationFailed);
+    }
+    for (level, recursive) in lig.recursive_proofs.iter().enumerate() {
+        let width = checked_pow2(config.recursive_ks[level]).ok_or(VerifyError::Internal)?;
+        if !rows_match(&recursive.opened_rows, config.queries[level + 1], width) {
+            return Err(VerifyError::VerificationFailed);
+        }
+    }
+    let last_k = *config.recursive_ks.last().ok_or(VerifyError::Internal)?;
+    let final_width = checked_pow2(last_k).ok_or(VerifyError::Internal)?;
+    let final_yr_len = checked_pow2(final_log_n).ok_or(VerifyError::Internal)?;
+    if !rows_match(&lig.final_proof.opened_rows, config.queries[r], final_width)
+        || lig.final_proof.yr.len() != final_yr_len
+    {
+        return Err(VerifyError::VerificationFailed);
+    }
+    Ok(())
+}
+
 /// [`validate_ligerito_proof_shape`] for the GF(2^256) opening's proof.
 fn validate_ligerito_proof_shape_ext(
     lig: &LigeritoProofExt,
@@ -2314,6 +2456,17 @@ impl OpeningTargetPrefix {
             label_seen: false,
         }
     }
+
+    /// The BEEP opening's prefix: its own label, then the target.
+    fn beep(target: Gf) -> Self {
+        Self {
+            label: BEEP_LABEL,
+            expected: [target, Gf::ZERO],
+            count: 1,
+            seen: 0,
+            label_seen: false,
+        }
+    }
 }
 
 pub(crate) struct ProverChallenger<'a> {
@@ -2337,6 +2490,15 @@ impl<'a> ProverChallenger<'a> {
             transcript,
             failed: false,
             opening_target: Some(OpeningTargetPrefix::ext(expected_target)),
+        }
+    }
+
+    /// [`Self::new_ligerito`] for the BEEP opening.
+    pub(crate) fn new_ligerito_beep(transcript: &'a mut ProverState, expected_target: Gf) -> Self {
+        Self {
+            transcript,
+            failed: false,
+            opening_target: Some(OpeningTargetPrefix::beep(expected_target)),
         }
     }
 
@@ -2372,6 +2534,18 @@ impl<'a, 'proof> VerifierChallenger<'a, 'proof> {
             transcript,
             failed: false,
             opening_target: Some(OpeningTargetPrefix::ext(expected_target)),
+        }
+    }
+
+    /// [`Self::new_ligerito`] for the BEEP opening.
+    pub(crate) fn new_ligerito_beep(
+        transcript: &'a mut VerifierState<'proof>,
+        expected_target: Gf,
+    ) -> Self {
+        Self {
+            transcript,
+            failed: false,
+            opening_target: Some(OpeningTargetPrefix::beep(expected_target)),
         }
     }
 

@@ -379,6 +379,13 @@ impl LogOpener {
         single_run: bool,
         target_bits: usize,
     ) -> Result<Self, LogError> {
+        // The logarithmic scheme's openings (and its merged run) are
+        // Flock's: a BEEP ladder for `f` is refused here, not half-run.
+        if flock_core::pcs::ligerito::beep::is_beep(base.security()) {
+            return Err(LogError::Config(
+                "the logarithmic scheme does not run BEEP ladders".into(),
+            ));
+        }
         let floor = min_mu_log_bits.unwrap_or_else(|| mu_ladder.default_min_log_bits());
         let mut geometry = LogGeometry::new(layout.row_vars, layout.col_vars, a, floor)?;
         // One run: the fold bits' interleaving is chosen so their folded

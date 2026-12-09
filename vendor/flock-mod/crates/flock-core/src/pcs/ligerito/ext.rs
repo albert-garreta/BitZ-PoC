@@ -517,6 +517,11 @@ pub fn recursive_prover_with_basis_ext<Ch: Challenger>(
     let fold_bits =
         |lvl: usize| -> u32 { config.fold_grinding_bits.get(lvl).copied().unwrap_or(0) as u32 };
     let ood_count = |lvl: usize| -> usize { config.ood_samples.get(lvl).copied().unwrap_or(0) };
+    assert_eq!(
+        ood_count(0),
+        0,
+        "a config with DEEP points at level 0 is a BEEP ladder: open it with beep::recursive_prover_with_basis_beep"
+    );
     let mut ood_values: Vec<E> = Vec::new();
     let mut fold_grinding_nonces: Vec<u64> = Vec::new();
 
