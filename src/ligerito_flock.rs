@@ -571,6 +571,7 @@ pub fn lig_configs(
                 grinding_bits: pc.grinding_bits.clone(),
                 fold_grinding_bits: pc.fold_grinding_bits.clone(),
                 ood_samples: pc.ood_samples.clone(),
+                deep_points: pc.deep_points.clone(),
                 merkle_hash: pc.merkle_hash,
             };
             Ok((pc, vc))
@@ -1357,6 +1358,11 @@ impl<'a, T: Transcript> StatementFrame<'a, T> {
         self.usizes(0x11, config.fold_grinding_bits());
         self.usizes(0x12, config.ood_samples());
         self.byte(0x13, merkle_hash_code(config.merkle_hash()));
+        // A BEEP ladder's DEEP points per fold, one field per level. Bound
+        // only when given, so that every other configuration keeps its frame.
+        for points in config.deep_points() {
+            self.usizes(0x14, points);
+        }
     }
 }
 
@@ -1374,6 +1380,7 @@ pub trait LigeritoStatementConfig {
     fn grinding_bits(&self) -> &[usize];
     fn fold_grinding_bits(&self) -> &[usize];
     fn ood_samples(&self) -> &[usize];
+    fn deep_points(&self) -> &[Vec<usize>];
     fn merkle_hash(&self) -> HashKind;
 }
 
@@ -1412,6 +1419,9 @@ macro_rules! impl_ligerito_statement_config {
             }
             fn ood_samples(&self) -> &[usize] {
                 &self.ood_samples
+            }
+            fn deep_points(&self) -> &[Vec<usize>] {
+                &self.deep_points
             }
             fn merkle_hash(&self) -> HashKind {
                 self.merkle_hash

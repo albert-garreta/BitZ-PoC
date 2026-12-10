@@ -1873,6 +1873,7 @@ pub(crate) fn pcs_from_config(
                 grinding_bits: config.grinding_bits().to_vec(),
                 fold_grinding_bits: config.fold_grinding_bits().to_vec(),
                 ood_samples: config.ood_samples().to_vec(),
+                deep_points: config.deep_points().to_vec(),
                 merkle_hash: config.merkle_hash(),
             }
         };

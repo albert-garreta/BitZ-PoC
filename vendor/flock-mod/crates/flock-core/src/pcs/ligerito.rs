@@ -152,6 +152,10 @@ pub struct ProverConfig {
     /// L0 is bound by the opening's own (post-commit, random-point)
     /// evaluation claim. Length = recursive_steps + 1.
     pub ood_samples: Vec<usize>,
+    /// BEEP ladders only: per level, the DEEP points each fold of the level
+    /// uses (see [`LigeritoLevelConfig::deep_points`]). Empty (or an empty
+    /// entry): every fold of the level uses all `ood_samples[ℓ]` points.
+    pub deep_points: Vec<Vec<usize>>,
     /// Hash backing every Merkle commitment this prover makes (L0 and each
     /// recursive level). Comes from the `hash` field of the security config;
     /// [`Default`] is SHA-256.
@@ -176,6 +180,9 @@ pub struct VerifierConfig {
     pub fold_grinding_bits: Vec<usize>,
     /// Per-commit-level OOD samples. Length = recursive_steps + 1.
     pub ood_samples: Vec<usize>,
+    /// BEEP ladders only: per level, the DEEP points of each fold (see
+    /// [`ProverConfig::deep_points`]).
+    pub deep_points: Vec<Vec<usize>>,
     /// Hash the prover's Merkle commitments were built under. Must match the
     /// prover's — a mismatch makes every opening fail to verify, which is the
     /// correct outcome: the root commits to the hash as much as to the data.
@@ -290,6 +297,7 @@ pub fn default_config(
         grinding_bits,
         fold_grinding_bits: vec![0usize; n_levels],
         ood_samples: vec![0usize; n_levels],
+        deep_points: Vec::new(),
         merkle_hash: HashKind::default(),
     })
 }
@@ -484,6 +492,7 @@ pub fn default_verifier_config(
         grinding_bits: p.grinding_bits,
         fold_grinding_bits: p.fold_grinding_bits,
         ood_samples: p.ood_samples,
+        deep_points: p.deep_points,
         merkle_hash: p.merkle_hash,
     })
 }
@@ -527,7 +536,8 @@ pub enum SoundnessRegime {
     JohnsonOod,
     /// BEEP folding with the DEEP samples made once per level (see
     /// [`beep`]): `ood_samples` DEEP points at every level, L0 included,
-    /// drawn before the level's first fold; slack `eta` to the Johnson
+    /// drawn before the level's first fold, of which fold `j` uses the first
+    /// `deep_points[j − 1]`; slack `eta` to the Johnson
     /// radius; `expected_eps_pg_bits` is each fold round's error and
     /// `expected_eps_ood_bits` the sampling round's (Theorems
     /// `t:beep_soundness` and `t:beep_codeswitch` of the BEEP paper, see
@@ -598,6 +608,14 @@ pub struct LigeritoLevelConfig {
     /// claim) and ≥ 1 at deeper `JohnsonOod` levels.
     #[serde(default)]
     pub ood_samples: usize,
+    /// `Beep` only: the DEEP points each of the level's folds uses,
+    /// `m_1 ≤ … ≤ m_k` with `m_k = ood_samples` (the points drawn). The
+    /// first `m_1` points are answered before the folds, and fold `j` adds
+    /// points `m_{j−1}+1..m_j` (Remark `r:sampling_schedule` of the BEEP
+    /// paper: each fold uses only the points it needs). Empty: every fold
+    /// uses all `ood_samples` points.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deep_points: Vec<usize>,
     /// Security target this level guarantees, post-grinding.
     pub target_security_bits: usize,
     /// Diagnostic — `log₂(q/a)` under the chosen regime. The implementation
@@ -1112,6 +1130,30 @@ impl LigeritoSecurityConfig {
                     self.field
                 ));
             }
+            // A BEEP level folds all its lanes, and its folds use
+            // `m_1 ≤ … ≤ m_k = ood_samples` DEEP points (`deep_points`; empty:
+            // every fold uses all of them).
+            if lv.regime == SoundnessRegime::Beep {
+                if lv.log_num_interleaved != lv.k_recursive {
+                    return Err(format!(
+                        "L{i}: regime=beep folds all its lanes (log_num_interleaved {} ≠ \
+                         k_recursive {})",
+                        lv.log_num_interleaved, lv.k_recursive
+                    ));
+                }
+                if beep::fold_points(&lv.deep_points, lv.k_recursive, lv.ood_samples).is_none() {
+                    return Err(format!(
+                        "L{i}: deep_points {:?} is not a schedule of {} folds ending at \
+                         ood_samples = {} (non-decreasing, each ≥ 1)",
+                        lv.deep_points, lv.k_recursive, lv.ood_samples
+                    ));
+                }
+            } else if !lv.deep_points.is_empty() {
+                return Err(format!(
+                    "L{i}: deep_points is set but regime={:?} (BEEP only)",
+                    lv.regime
+                ));
+            }
 
             // OOD diagnostic matches regime + formula.
             match (lv.regime, lv.expected_eps_ood_bits) {
@@ -1303,6 +1345,7 @@ impl LigeritoSecurityConfig {
                 grinding_bits: 0,
                 fold_grinding_bits,
                 ood_samples: 0,
+                deep_points: Vec::new(),
                 target_security_bits,
                 expected_eps_pg_bits: round1(eps_pg),
                 expected_eps_query_bits: round1(eps_query),
@@ -1465,6 +1508,7 @@ impl LigeritoSecurityConfig {
                 grinding_bits: query_grind,
                 fold_grinding_bits,
                 ood_samples,
+                deep_points: Vec::new(),
                 target_security_bits: target_bits,
                 expected_eps_pg_bits: round1(eps_pg),
                 expected_eps_query_bits: round1(eps_query),
@@ -1537,6 +1581,16 @@ impl LigeritoSecurityConfig {
         let fold_grinding_bits: Vec<usize> =
             self.levels.iter().map(|lv| lv.fold_grinding_bits).collect();
         let ood_samples: Vec<usize> = self.levels.iter().map(|lv| lv.ood_samples).collect();
+        // Per-fold DEEP points: kept only when some level has a schedule.
+        let deep_points: Vec<Vec<usize>> =
+            if self.levels.iter().any(|lv| !lv.deep_points.is_empty()) {
+                self.levels
+                    .iter()
+                    .map(|lv| lv.deep_points.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let prover = ProverConfig {
             log_inv_rates: log_inv_rates.clone(),
             recursive_steps: recursive_ks.len(),
@@ -1549,6 +1603,7 @@ impl LigeritoSecurityConfig {
             grinding_bits: grinding_bits.clone(),
             fold_grinding_bits: fold_grinding_bits.clone(),
             ood_samples: ood_samples.clone(),
+            deep_points: deep_points.clone(),
             merkle_hash,
         };
         let verifier = VerifierConfig {
@@ -1563,6 +1618,7 @@ impl LigeritoSecurityConfig {
             grinding_bits,
             fold_grinding_bits,
             ood_samples,
+            deep_points,
             merkle_hash,
         };
         Ok((prover, verifier))
@@ -7395,6 +7451,7 @@ mod tests {
             grinding_bits: grinding_bits.clone(),
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -7434,6 +7491,7 @@ mod tests {
             grinding_bits,
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let mut v_ch = crate::challenger::FsChallenger::new(b"pow-test");
@@ -7984,6 +8042,7 @@ mod tests {
             grinding_bits: grinding_bits.clone(),
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let verifier_cfg = VerifierConfig {
@@ -7998,6 +8057,7 @@ mod tests {
             grinding_bits,
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let _ = num_queries; // queries derived per-level from log_inv_rates now
@@ -8065,6 +8125,7 @@ mod tests {
             grinding_bits: grinding_bits.clone(),
             fold_grinding_bits: vec![0; r + 1],
             ood_samples: vec![0; r + 1],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let v_cfg = VerifierConfig {
@@ -8079,6 +8140,7 @@ mod tests {
             grinding_bits,
             fold_grinding_bits: vec![0; r + 1],
             ood_samples: vec![0; r + 1],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -8432,6 +8494,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 3],
             ood_samples: vec![0; 3],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let v_cfg = VerifierConfig {
@@ -8446,6 +8509,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 3],
             ood_samples: vec![0; 3],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -8490,6 +8554,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let mut p_ch = crate::challenger::FsChallenger::new(b"serde");
@@ -8536,6 +8601,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -8574,6 +8640,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let mut v_ch = crate::challenger::FsChallenger::new(b"basis-test");
@@ -8807,6 +8874,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -8845,6 +8913,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -8918,6 +8987,7 @@ mod tests {
             grinding_bits: grinding_bits.clone(),
             fold_grinding_bits: fold_grinding_bits.clone(),
             ood_samples: ood_samples.clone(),
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let v = VerifierConfig {
@@ -8932,6 +9002,7 @@ mod tests {
             grinding_bits,
             fold_grinding_bits,
             ood_samples,
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         (p, v)
@@ -9314,6 +9385,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -9352,6 +9424,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let mut v_ch = crate::challenger::FsChallenger::new(b"batched");
@@ -9394,6 +9467,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -9452,6 +9526,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let mut v_ch = crate::challenger::FsChallenger::new(b"l0-test");
@@ -9492,6 +9567,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let verifier_cfg = VerifierConfig {
@@ -9506,6 +9582,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -9624,6 +9701,7 @@ mod tests {
                 grinding_bits: vec![0; 4],
                 fold_grinding_bits: vec![0; 4],
                 ood_samples: vec![0, 1, 1, 1],
+                deep_points: Vec::new(),
                 merkle_hash: hash,
             };
             let verifier_config = VerifierConfig {
@@ -9638,6 +9716,7 @@ mod tests {
                 grinding_bits: vec![0; 4],
                 fold_grinding_bits: vec![0; 4],
                 ood_samples: vec![0, 1, 1, 1],
+                deep_points: Vec::new(),
                 merkle_hash: hash,
             };
             let level0 = BranchLevel0 {

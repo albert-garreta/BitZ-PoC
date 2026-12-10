@@ -451,6 +451,17 @@ mod tests {
                 "m={m}: Round 0 under the cap"
             );
             assert!(beep.prover().ood_samples.iter().all(|&points| points >= 1));
+            // Each fold uses only the DEEP points it needs (Remark
+            // `r:sampling_schedule` of the BEEP paper): the first fold of a
+            // level fewer than the last.
+            let schedules =
+                flock_core::pcs::ligerito::beep::prover_fold_points(beep.prover()).unwrap();
+            assert!(
+                schedules
+                    .iter()
+                    .all(|level| level[0] < level[level.len() - 1]),
+                "m={m}: {schedules:?}"
+            );
             assert_eq!(beep.prover().recursive_ks, johnson.prover().recursive_ks);
             assert_eq!(beep.prover().log_inv_rates, johnson.prover().log_inv_rates);
             assert_eq!(

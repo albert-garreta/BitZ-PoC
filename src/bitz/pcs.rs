@@ -1524,6 +1524,7 @@ fn validate_pcs_verifier_prover(
         && prover.grinding_bits == verifier.grinding_bits
         && prover.fold_grinding_bits == verifier.fold_grinding_bits
         && prover.ood_samples == verifier.ood_samples
+        && prover.deep_points == verifier.deep_points
         && prover.merkle_hash == verifier.merkle_hash;
     if !shared_fields_match {
         return Err(ConfigError::Invalid("prover and verifier differ"));
@@ -1593,13 +1594,21 @@ fn validate_verifier_config(
         return Err(ConfigError::Invalid("initial_log_num_interleaved mismatch"));
     }
     // Flock's opener binds level 0 by the opened claim itself (no OOD
-    // sample there); a BEEP opener draws DEEP points at every level.
+    // sample there); a BEEP opener draws DEEP points at every level, and its
+    // folds use them as `deep_points` says.
     if beep {
         if config.ood_samples.contains(&0) {
             return Err(ConfigError::Invalid("a BEEP level without DEEP points"));
         }
+        if beep::verifier_fold_points(config).is_none() {
+            return Err(ConfigError::Invalid(
+                "deep_points is not a schedule of DEEP points",
+            ));
+        }
     } else if config.ood_samples[0] != 0 {
         return Err(ConfigError::Invalid("ood_samples[0] is nonzero"));
+    } else if !config.deep_points.is_empty() {
+        return Err(ConfigError::Invalid("deep_points outside a BEEP ladder"));
     }
     if config.log_inv_rates.contains(&0) {
         return Err(ConfigError::Invalid("log_inv_rates contains zero"));
@@ -2006,6 +2015,9 @@ impl MergePlan {
         put(b"grinding", &vc.grinding_bits);
         put(b"fold-grinding", &vc.fold_grinding_bits);
         put(b"ood", &vc.ood_samples);
+        for points in &vc.deep_points {
+            put(b"deep-points", points);
+        }
         put(
             b"shape",
             &[vc.initial_k, vc.initial_log_msg_cols, vc.recursive_steps, self.merge_iter, self.final_log_n],
@@ -2355,7 +2367,8 @@ fn validate_ligerito_proof_shape(
 }
 
 /// [`validate_ligerito_proof_shape`] for a BEEP proof: the DEEP values
-/// (`Σ_ℓ m_ℓ·(k_ℓ + 1)`, level 0 included), one sumcheck message per fold
+/// (`Σ_ℓ (m_{ℓ,1} + … + m_{ℓ,k_ℓ} + m_{ℓ,k_ℓ})` for the points `m_{ℓ,j}` of
+/// fold `j` of level `ℓ`, level 0 included), one sumcheck message per fold
 /// and per introduce, and one fold nonce per fold round of a level that
 /// grinds (BEEP's fold grind does not taper).
 fn validate_ligerito_proof_shape_beep(

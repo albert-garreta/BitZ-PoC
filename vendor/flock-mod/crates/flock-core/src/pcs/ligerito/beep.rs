@@ -12,58 +12,82 @@
 //! agreement (MCA) of the folded code, which costs a fold-challenge grind
 //! that grows as the slack `η` to the Johnson radius shrinks, and it binds
 //! each recursive commitment with out-of-domain samples. Here every level
-//! instead starts with `m` DEEP samples, made once and used by all of the
-//! level's folds:
+//! instead starts with DEEP samples, made once and used by the level's
+//! folds, each fold using only the points it needs (Remark
+//! `r:sampling_schedule` of the paper):
 //!
 //! 1. Right after the level's commitment (for level 0, right after the
-//!    opening's target and root) the verifier draws `m` points
-//!    `z_1, …, z_m ∈ F^μ` (`μ` the level message's variable count) and the
-//!    prover answers `b_i = MLE(f)(z_i)`.
-//! 2. In each of the level's `k` fold rounds the prover sends, next to the
-//!    sumcheck message, the slope `s_i = p_i(1) − p_i(0)` of the line
-//!    `p_i(X) = MLE(f)(X, z_{i,j+1..})`, where `X` is the variable the round
-//!    folds and `f` the running message. The claim `p_i(z_{i,j}) = b_i` fixes
-//!    `p_i(0) = b_i + z_{i,j}·s_i`, so the slope is the part of the paper's
-//!    pair `(b_{j,1}, b_{j,2})` that the link check does not determine, and
-//!    the new claim is `b_i ← p_i(α) = b_i + s_i·(α + z_{i,j})` (no division,
-//!    for every `z`). After the folds the claims are `MLE(f')(z_i^tail) =
-//!    b_i` on the folded message `f'`, at the coordinates of `z_i` no round
-//!    folded.
-//! 3. At the next code switch these `m` claims are batched (fresh `γ_i`)
+//!    opening's target and root) the verifier draws `m_k` points
+//!    `z_1, …, z_{m_k} ∈ F^μ` (`μ` the level message's variable count), and
+//!    the prover answers `b_i = MLE(f)(z_i)` for the first `m_1` of them.
+//! 2. Fold `j` of the level's `k` uses the first `m_j` points
+//!    (`m_1 ≤ … ≤ m_k`, the level's `deep_points`). Next to the sumcheck
+//!    message, the prover sends for each point `i` the slope
+//!    `s_i = p_i(1) − p_i(0)` of the line `p_i(X) = MLE(f)(X, z_{i,j+1..})`,
+//!    where `X` is the variable the round folds and `f` the running message.
+//!    For a point already in the chain the claim `p_i(z_{i,j}) = b_i` fixes
+//!    `p_i(0) = b_i + z_{i,j}·s_i` (the link check), so the slope is the
+//!    part of the paper's pair `(b_{j,1}, b_{j,2})` that the check does not
+//!    determine, and the new claim is `b_i ← p_i(α) = b_i + s_i·(α + z_{i,j})`
+//!    (no division, for every `z`). A point that enters at fold `j` has no
+//!    claim yet: the prover sends `p_i(0)` before its slope, and its claim
+//!    starts at `p_i(α) = p_i(0) + s_i·α`. After the folds the claims are
+//!    `MLE(f')(z_i^tail) = b_i` on the folded message `f'`, at the
+//!    coordinates of `z_i` no round folded, for all `m_k` points.
+//! 3. At the next code switch these `m_k` claims are batched (fresh `γ_i`)
 //!    with the query claims into the single basis the level introduces, so
 //!    they cost no pass of their own. At the last level they are checked on
 //!    `yr`, which the verifier receives in the clear.
 //!
-//! The `m` points of a level are not batched with anything before its
-//! folds: the paper's code switch keeps the claim of its new sample apart
-//! from the batched claims, which makes the batching error `1/|F|` with no
-//! list size (Theorem `t:beep_codeswitch`, `κ'_3`).
+//! The points of a level are not batched with anything before its folds:
+//! the paper's code switch keeps the claim of its new sample apart from the
+//! batched claims, which makes the batching error `1/|F|` with no list size
+//! (Theorem `t:beep_codeswitch`, `κ'_3`).
+//!
+//! The chain of zero evaders with `m_j` points at fold `j` is the paper's
+//! multilinear chain with the `m_j` allowed to differ (Definition
+//! `d:evader_chain` does not ask them to be equal, see Remark
+//! `r:sampling_schedule`), so the two theorems apply to it as they are, with
+//! `m_0 = m_1` points in the code switch's binding term. A level sends
+//! `m_1 + Σ_j (2m_j − m_{j−1}) = m_1 + … + m_k + m_k` DEEP values, against
+//! `(k+1)·m_k` when every fold uses all the points. The prover still
+//! evaluates the level's message at all `m_k` points in its one pass over
+//! it (a pass is bound by reading the message, and a pass of its own for a
+//! point that enters later costs several times what the point costs in the
+//! first one), so its work does not change.
 //!
 //! # Soundness accounting
 //!
 //! See [`beep_level_bits`]. Per level with code `C` (rate `ρ`, length `n`,
-//! dimension `2^d`), `k` folds, `m` points over a field of `q` elements and
-//! slack `η` (`δ = 1 − √ρ − η`, Johnson list size `L ≤ 1/(2η√((2^d−1)/n))`):
+//! dimension `2^d`), `k` folds, `m_j` points at fold `j` over a field of `q`
+//! elements and slack `η` (`δ = 1 − √ρ − η`, Johnson list size
+//! `L ≤ 1/(2η√((2^d−1)/n))`):
 //!
 //! * the round with the samples has error
-//!   `L²((k+d)/q)^m/2 + Σ_j ε_j / p_j^{j−1}` with
-//!   `ε_j = (qL)³((k−j+d)/q)^m / (t_j(t_j−1)(t_j−N))`, `N = max(2, 1+δn)`;
+//!   `L²((k+d)/q)^{m_1}/2 + Σ_j ε_j / p_j^{j−1}` with
+//!   `ε_j = (qL)³((k−j+d)/q)^{m_j} / (t_j(t_j−1)(t_j−N))`, `N = max(2, 1+δn)`;
 //! * fold round `i` has error `(t_i − 1)/q + Σ_{j>i}(⌈p_j q⌉ − 1)/q`,
 //!   before its proof of work;
 //! * the queries of the level have error `(√ρ + η)^Q`, before theirs.
 //!
 //! The thresholds `t_j` and `p_j` belong to the analysis only: the protocol
-//! is the same for all of them. [`beep_level_bits`] takes `p_j = 2^a/q` for
-//! `j ≥ 2` and `t_i − 1 = 2^{e} − (k−i)(2^a − 1)` with `2^{e−log q}` the fold
-//! budget (`e = log q − target + fold_grinding`), so that every fold round
-//! has error exactly `2^{−(target − fold_grinding)}`, and it picks the `a`
-//! that makes the sampling error smallest.
+//! is the same for all of them. [`beep_level_bits`] takes `p_j = 2^{a_j}/q`
+//! for `j ≥ 2` and `t_i − 1 = 2^{e} − Σ_{j>i}(2^{a_j} − 1)` with `2^{e−log q}`
+//! the fold budget (`e = log q − target + fold_grinding`), so that every fold
+//! round has error exactly `2^{−(target − fold_grinding)}`, and it picks the
+//! exponents `a_j` that make the sampling error smallest (the best exponent
+//! shared by all the folds, then each fold's own by coordinate descent).
+//! [`beep_ladder`] picks, per level, the slack, the fold grinding and the
+//! points of each fold with the fewest DEEP values ([`shared_fold_points`],
+//! [`refine_fold_points`]).
 //!
 //! # Proof
 //!
 //! A [`LigeritoProof`]: `ood_values` holds the DEEP values in transcript
-//! order (level 0's `m_0` answers, then its `k_0` rounds of `m_0` slopes,
-//! then level 1's answers, …), `Σ_ℓ m_ℓ·(k_ℓ + 1)` values in all.
+//! order (level 0's `m_1` answers, then for each of its folds a slope per
+//! point already in the chain and a value and a slope per point that
+//! enters, then level 1's answers, …), `Σ_ℓ (m_{ℓ,1} + … + m_{ℓ,k} + m_{ℓ,k})`
+//! values in all ([`deep_value_count`]).
 
 use super::*;
 use crate::field::Gf128Product;
@@ -74,24 +98,35 @@ use rayon::prelude::*;
 pub const BEEP_LABEL: &[u8] = b"flock-ligerito-beep-v1";
 
 /// `analysis_version` of the ladders [`beep_ladder`] builds.
-pub const BEEP_ANALYSIS: &str = "beep_samples_once_multilinear_chain_v1";
+pub const BEEP_ANALYSIS: &str = "beep_samples_once_multilinear_chain_v2_points_per_fold";
 
 /// Slacks `η` the solver tries at every level, largest first.
 pub const BEEP_ETAS: &[f64] = &[0.05, 0.02, 0.01, 0.005, 0.002, 0.001, 0.0005];
 
-/// Most DEEP points a level may take.
+/// Most DEEP points a fold may use.
 pub const BEEP_MAX_POINTS: usize = 64;
 
-/// Fold grinding the solver may add on top of the least feasible one, to
-/// save a sample point (a few bits are a few hashes per round).
-pub const BEEP_EXTRA_FOLD_GRINDING: usize = 8;
+/// Most folds a level may have for [`shared_fold_points`] to try three
+/// point counts per fold (`3^k` schedules per threshold, two above it) and
+/// for [`refine_fold_points`] to try every set of folds (sets of at most
+/// two above it).
+const SCHEDULE_FULL_SEARCH_FOLDS: usize = 6;
+
+/// Fold grinding the solver may add on top of the least feasible one to
+/// save DEEP values. A fold round's proof of work is a sequential search
+/// below 12 bits, on the prover's critical path; measured on an Apple M5
+/// Pro it takes about 0.65 µs up to 3 bits, 0.84 µs at 4, 1.9 µs at 6 and
+/// 6.2 µs at 8. Four bits keep every fold round under a microsecond; the
+/// seven or eight bits that would save one more DEEP value per level
+/// (32 bytes of proof) would cost about 6 µs per fold round.
+pub const BEEP_EXTRA_FOLD_GRINDING: usize = 4;
 
 // ===================================================================
 // Soundness accounting
 // ===================================================================
 
 /// The errors of one level of a BEEP ladder, as `−log₂`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BeepLevelBits {
     /// Johnson list size bound `1/(2η√((2^d − 1)/n))` (not floored: an upper
     /// bound on the paper's `⌊·⌋`).
@@ -104,8 +139,9 @@ pub struct BeepLevelBits {
     pub sample_bits: f64,
     /// Each fold round, before its proof of work.
     pub fold_bits: f64,
-    /// `a` of the thresholds `p_j = 2^a/|F|` (`j ≥ 2`).
-    pub threshold_log: u32,
+    /// The exponents `a_j` of the thresholds `p_j = 2^{a_j}/|F|` of folds
+    /// `j = 2, …, k` (see [`beep_level_bits`]).
+    pub thresholds: Vec<u32>,
     /// The level's queries, before their proof of work: `Q·log₂(1/(√ρ+η))`.
     pub query_bits: f64,
 }
@@ -130,117 +166,226 @@ pub fn beep_list_size(log_inv_rate: usize, log_msg_cols: usize, eta: f64) -> f64
     (1.0 / (2.0 * eta * one_minus_distance.sqrt())).max(1.0)
 }
 
+/// The DEEP points of each fold of a level with `folds` folds that draws
+/// `drawn` points (its `ood_samples`): `schedule` when it is one (`folds`
+/// entries, `1 ≤ m_1 ≤ … ≤ m_k = drawn`), all `drawn` points at every fold
+/// when it is empty, `None` otherwise.
+pub fn fold_points(schedule: &[usize], folds: usize, drawn: usize) -> Option<Vec<usize>> {
+    if folds == 0 || drawn == 0 {
+        return None;
+    }
+    if schedule.is_empty() {
+        return Some(vec![drawn; folds]);
+    }
+    let valid = schedule.len() == folds
+        && schedule[0] >= 1
+        && schedule.windows(2).all(|w| w[0] <= w[1])
+        && schedule[folds - 1] == drawn;
+    valid.then(|| schedule.to_vec())
+}
+
+/// The DEEP values a level whose folds use `points` sends: `m_1` answers,
+/// then `2m_j − m_{j−1}` in fold `j` (a slope per point already in the
+/// chain, a value and a slope per point that enters): `m_1 + … + m_k + m_k`.
+pub fn level_deep_values(points: &[usize]) -> usize {
+    points.iter().sum::<usize>() + points.last().copied().unwrap_or(0)
+}
+
+/// The parts of a level's sampling error that the points and the thresholds
+/// do not change (see the module documentation).
+struct SampleModel {
+    folds: usize,
+    d: f64,
+    log_q: f64,
+    log_l: f64,
+    big_n: f64,
+}
+
+impl SampleModel {
+    fn new(log_inv_rate: usize, log_msg_cols: usize, folds: usize, eta: f64, log_q: f64) -> Self {
+        let rho = (-(log_inv_rate as f64)).exp2();
+        let n = ((log_msg_cols + log_inv_rate) as f64).exp2();
+        let delta_n = (1.0 - rho.sqrt() - eta) * n;
+        Self {
+            folds,
+            d: log_msg_cols as f64,
+            log_q,
+            log_l: beep_list_size(log_inv_rate, log_msg_cols, eta).log2(),
+            big_n: (1.0 + delta_n).max(2.0),
+        }
+    }
+
+    /// `t_j − 1 = 2^budget − Σ_{i>j}(2^{a_i} − 1)`: the largest threshold
+    /// that leaves fold round `j` at error `2^{budget − log q}` next to the
+    /// thresholds `p_i = 2^{a_i}/q` of the later folds (`a[i − 1]` is fold
+    /// `i`'s exponent; `a[0]` is unused, as `p_1 = 1`).
+    fn t_minus_1(&self, j: usize, a: &[u32], budget: f64) -> f64 {
+        budget.exp2()
+            - a[j..]
+                .iter()
+                .map(|&x| f64::from(x).exp2() - 1.0)
+                .sum::<f64>()
+    }
+
+    /// `log₂(ε^DEEP_j / p_j^{j−1})` for fold `j` with `m` points,
+    /// `t_j − 1 = tm1` and `p_j = 2^{a_j}/q` (`p_1 = 1`).
+    fn fold_term(&self, j: usize, m: usize, tm1: f64, a_j: u32) -> f64 {
+        let t = tm1 + 1.0;
+        let vars = (self.folds - j) as f64 + self.d;
+        let eps = 3.0 * (self.log_q + self.log_l) + m as f64 * (vars.log2() - self.log_q)
+            - t.log2()
+            - tm1.log2()
+            - (t - self.big_n).log2();
+        eps + (j - 1) as f64 * (self.log_q - f64::from(a_j))
+    }
+
+    /// `log₂` of the code switch's binding term `L²((k+d)/q)^{m_0}/2`.
+    fn binding_term(&self, m0: usize) -> f64 {
+        2.0 * self.log_l + m0 as f64 * ((self.folds as f64 + self.d).log2() - self.log_q) - 1.0
+    }
+
+    /// `log₂` of the sampling round's error with `points[j−1]` points at
+    /// fold `j` (and `m_0 = m_1`), for the thresholds of `a` and `budget`;
+    /// `None` when `t_1 < N + 1` there (`t_1` is the smallest).
+    fn sample_log(&self, points: &[usize], a: &[u32], budget: f64) -> Option<f64> {
+        if self.t_minus_1(1, a, budget) < self.big_n {
+            return None;
+        }
+        let mut terms: Vec<f64> = (1..=self.folds)
+            .map(|j| self.fold_term(j, points[j - 1], self.t_minus_1(j, a, budget), a[j - 1]))
+            .collect();
+        terms.push(self.binding_term(points[0]));
+        Some(log2_sum_exp2(&terms))
+    }
+
+    /// The best exponent shared by the folds `j ≥ 2` for `points`: the
+    /// sampling error (log₂) and the exponents, or `None` if none fits.
+    fn best_shared(&self, points: &[usize], budget: f64) -> Option<(f64, Vec<u32>)> {
+        let mut a = vec![0u32; self.folds];
+        let mut best: Option<(f64, Vec<u32>)> = None;
+        for shared in 0..=(budget as u32) {
+            a[1..].fill(shared);
+            // `t_1` only shrinks as the exponents grow.
+            let Some(e) = self.sample_log(points, &a, budget) else {
+                break;
+            };
+            if best.as_ref().is_none_or(|(b, _)| e < *b) {
+                best = Some((e, a.clone()));
+            }
+        }
+        best
+    }
+
+    /// The exponents that make the sampling error of `points` smallest, as
+    /// far as [`Self::best_shared`] followed by coordinate descent on each
+    /// fold's own exponent finds: the error (log₂) and the exponents
+    /// (`a[0]` unused), or `None` if no thresholds fit the budget.
+    fn best_thresholds(&self, points: &[usize], budget: f64) -> Option<(f64, Vec<u32>)> {
+        let (mut err, mut a) = self.best_shared(points, budget)?;
+        let top = budget as u32;
+        for _ in 0..16 {
+            let mut moved = false;
+            for j in 1..self.folds {
+                let mut keep = a[j];
+                for x in 0..=top {
+                    a[j] = x;
+                    if let Some(e) = self.sample_log(points, &a, budget)
+                        && e < err - 1e-12
+                    {
+                        err = e;
+                        keep = x;
+                        moved = true;
+                    }
+                }
+                a[j] = keep;
+            }
+            if !moved {
+                break;
+            }
+        }
+        Some((err, a))
+    }
+}
+
 /// The errors of a BEEP level (see the module documentation): a code of
 /// inverse rate `2^log_inv_rate` and dimension `2^log_msg_cols`, `folds`
-/// fold rounds, `points` DEEP points, `fold_grinding` bits before each fold
-/// challenge, `queries` queries, at slack `eta`, over a field of `2^log_q`
-/// elements, with every fold round at `2^{−(target − fold_grinding)}`.
+/// fold rounds, `points[j−1]` DEEP points at fold `j`, `fold_grinding` bits
+/// before each fold challenge, `queries` queries, at slack `eta`, over a
+/// field of `2^log_q` elements, with every fold round at
+/// `2^{−(target − fold_grinding)}`.
 ///
-/// If no threshold is large enough for that fold error (`t ≥ N + 1` fails),
-/// the least threshold `t = ⌈N⌉ + 1` is used and `fold_bits` is below
-/// `target − fold_grinding`.
+/// The thresholds are the ones [`SampleModel::best_thresholds`] finds. If
+/// none is large enough for that fold error (`t ≥ N + 1` fails), the least
+/// thresholds the theorem allows (`t_j = ⌈N⌉ + 1`, `p_j = 1/q`) are used and
+/// `fold_bits` is below `target − fold_grinding`.
 #[allow(clippy::too_many_arguments)]
 pub fn beep_level_bits(
     log_inv_rate: usize,
     log_msg_cols: usize,
     folds: usize,
     eta: f64,
-    points: usize,
+    points: &[usize],
     fold_grinding: usize,
     queries: usize,
     target: usize,
     log_q: f64,
 ) -> BeepLevelBits {
+    assert_eq!(points.len(), folds, "one DEEP point count per fold");
+    let model = SampleModel::new(log_inv_rate, log_msg_cols, folds, eta, log_q);
     let rho = (-(log_inv_rate as f64)).exp2();
     let n = ((log_msg_cols + log_inv_rate) as f64).exp2();
-    let delta = 1.0 - rho.sqrt() - eta;
-    let delta_n = delta * n;
-    let big_n = (1.0 + delta_n).max(2.0);
+    let delta_n = (1.0 - rho.sqrt() - eta) * n;
     let list = beep_list_size(log_inv_rate, log_msg_cols, eta);
-    let log_l = list.log2();
-    let d = log_msg_cols as f64;
-    let k = folds;
-    let m = points as f64;
     let query_bits = queries as f64 * paper_per_query_bits(log_inv_rate, eta);
 
-    // log₂ of the sampling error for thresholds `t` (t_1, …, t_k, as
-    // `t − 1`) and `p_j = 2^a/q`.
-    let sample_log = |t_minus_1: &dyn Fn(usize) -> f64, a: f64| -> f64 {
-        let mut terms = Vec::with_capacity(k + 1);
-        for j in 1..=k {
-            let tm1 = t_minus_1(j);
-            let t = tm1 + 1.0;
-            let vars = (k - j) as f64 + d;
-            let eps = 3.0 * (log_q + log_l) + m * (vars.log2() - log_q)
-                - t.log2()
-                - tm1.log2()
-                - (t - big_n).log2();
-            let union = if j >= 2 {
-                (j - 1) as f64 * (log_q - a)
-            } else {
-                0.0
-            };
-            terms.push(eps + union);
-        }
-        // Binding of the new oracle (code switch): L²·((k+d)/q)^m / 2.
-        terms.push(2.0 * log_l + m * ((k as f64 + d).log2() - log_q) - 1.0);
-        log2_sum_exp2(&terms)
-    };
-
     let budget = log_q - target as f64 + fold_grinding as f64;
-    let mut best: Option<(f64, u32)> = None;
-    if budget >= 0.0 && budget.fract() == 0.0 {
-        let b = budget.exp2();
-        for a in 0..=(budget as u32) {
-            let p = f64::from(a).exp2();
-            // t_i − 1 = B − (k − i)(P − 1); t_1 is the smallest.
-            let t1_minus_1 = b - (k.saturating_sub(1)) as f64 * (p - 1.0);
-            if t1_minus_1 < big_n {
-                break;
-            }
-            let tm1 = |i: usize| b - (k - i) as f64 * (p - 1.0);
-            let log_err = sample_log(&tm1, f64::from(a));
-            if best.is_none_or(|(bits, _)| -log_err > bits) {
-                best = Some((-log_err, a));
-            }
-        }
-    }
+    let best = if budget >= 0.0 && budget.fract() == 0.0 {
+        model.best_thresholds(points, budget)
+    } else {
+        None
+    };
     match best {
-        Some((sample_bits, a)) => BeepLevelBits {
+        Some((log_err, a)) => BeepLevelBits {
             list_size: list,
             delta_n,
-            sample_bits,
+            sample_bits: -log_err,
             fold_bits: log_q - budget,
-            threshold_log: a,
+            thresholds: a[1..].to_vec(),
             query_bits,
         },
         None => {
-            // The least threshold the theorem allows.
-            let t_minus_1 = big_n.ceil();
-            let log_err = sample_log(&|_| t_minus_1, log_q);
+            // The least thresholds: fold round `i` has error `⌈N⌉/q`.
+            let tm1 = model.big_n.ceil();
+            let mut terms: Vec<f64> = (1..=folds)
+                .map(|j| model.fold_term(j, points[j - 1], tm1, 0))
+                .collect();
+            terms.push(model.binding_term(points[0]));
             BeepLevelBits {
                 list_size: list,
                 delta_n,
-                sample_bits: -log_err,
-                fold_bits: log_q - t_minus_1.log2(),
-                threshold_log: 0,
+                sample_bits: -log2_sum_exp2(&terms),
+                fold_bits: log_q - tm1.log2(),
+                thresholds: vec![0; folds.saturating_sub(1)],
                 query_bits,
             }
         }
     }
 }
 
-/// [`beep_level_bits`] for a level of a security config (its own target).
+/// [`beep_level_bits`] for a level of a security config (its own target);
+/// `None` unless it is a BEEP level with a slack and valid DEEP points
+/// ([`fold_points`]).
 pub fn beep_level_bits_of(level: &LigeritoLevelConfig, log_q: f64) -> Option<BeepLevelBits> {
     if level.regime != SoundnessRegime::Beep {
         return None;
     }
+    let points = fold_points(&level.deep_points, level.k_recursive, level.ood_samples)?;
     Some(beep_level_bits(
         level.log_inv_rate,
         level.log_msg_cols,
-        level.log_num_interleaved,
+        level.k_recursive,
         level.eta?,
-        level.ood_samples,
+        &points,
         level.fold_grinding_bits,
         level.queries,
         level.target_security_bits,
@@ -248,11 +393,141 @@ pub fn beep_level_bits_of(level: &LigeritoLevelConfig, log_q: f64) -> Option<Bee
     ))
 }
 
+/// The order of the schedules the solver compares: DEEP values, then the
+/// points drawn (the prover evaluates the level's message at all of them).
+fn schedule_key(points: &[usize]) -> (usize, usize) {
+    (
+        level_deep_values(points),
+        points.last().copied().unwrap_or(0),
+    )
+}
+
+/// The DEEP points per fold whose sampling round reaches `target` bits at
+/// fold budget `2^budget` with one threshold exponent `a` shared by the
+/// folds `j ≥ 2` and the fewest DEEP values ([`level_deep_values`]), then
+/// the fewest points drawn; `None` if no schedule of at most
+/// [`BEEP_MAX_POINTS`] points per fold reaches it.
+///
+/// For each `a`, let `lo_j` be the least points whose fold-`j` term alone
+/// is `log₂(k+1)` bits below the target, so that the schedule `lo` (made
+/// non-decreasing) passes. A point changes a term by `log₂(q/(k−j+d))`
+/// bits, far more than `log₂(k+1)`, so a schedule that passes has
+/// `m_j ≥ lo_j − 1`, and `lo_j + 1` points make the term negligible: the
+/// search tries `m_j ∈ {lo_j − 1, lo_j, lo_j + 1}` for every fold, made
+/// non-decreasing (`{lo_j − 1, lo_j}` above [`SCHEDULE_FULL_SEARCH_FOLDS`]
+/// folds). [`refine_fold_points`] then gives each fold its own exponent.
+fn shared_fold_points(model: &SampleModel, target: usize, budget: f64) -> Option<Vec<usize>> {
+    if budget < 0.0 || budget.fract() != 0.0 {
+        return None;
+    }
+    let k = model.folds;
+    let goal = -(target as f64) - 1e-9;
+    let share = ((k + 1) as f64).log2();
+    let choices: usize = if k <= SCHEDULE_FULL_SEARCH_FOLDS {
+        3
+    } else {
+        2
+    };
+    let key = schedule_key;
+    let mut best: Option<((usize, usize), Vec<usize>)> = None;
+    let mut points = vec![0usize; k];
+    let mut a = vec![0u32; k];
+    for shared in 0..=(budget as u32) {
+        a[1..].fill(shared);
+        if model.t_minus_1(1, &a, budget) < model.big_n {
+            break;
+        }
+        let lo: Option<Vec<usize>> = (1..=k)
+            .map(|j| {
+                let tm1 = model.t_minus_1(j, &a, budget);
+                (1..=BEEP_MAX_POINTS)
+                    .find(|&m| model.fold_term(j, m, tm1, a[j - 1]) <= goal - share)
+            })
+            .collect();
+        let Some(lo) = lo else { continue };
+        for code in 0..choices.pow(k as u32) {
+            let mut c = code;
+            let mut run = 1usize;
+            for (slot, &l) in points.iter_mut().zip(&lo) {
+                let m = (l + c % choices)
+                    .saturating_sub(1)
+                    .clamp(1, BEEP_MAX_POINTS);
+                c /= choices;
+                run = run.max(m);
+                *slot = run;
+            }
+            let candidate = key(&points);
+            if best.as_ref().is_some_and(|(b, _)| candidate >= *b) {
+                continue;
+            }
+            if model
+                .sample_log(&points, &a, budget)
+                .is_some_and(|e| e <= goal)
+            {
+                best = Some((candidate, points.clone()));
+            }
+        }
+    }
+    best.map(|(_, points)| points)
+}
+
+/// `shared` ([`shared_fold_points`]) with one point fewer at some of its
+/// folds, when each fold's own threshold exponent
+/// ([`SampleModel::best_thresholds`]) lets it pass with fewer DEEP values
+/// (then fewer points drawn). An exponent moves a term by far less than a
+/// point, so one point fewer per fold is as far as it goes; the search
+/// tries every set of folds (at most two of them above
+/// [`SCHEDULE_FULL_SEARCH_FOLDS`] folds).
+fn refine_fold_points(
+    model: &SampleModel,
+    target: usize,
+    budget: f64,
+    shared: &[usize],
+) -> Vec<usize> {
+    let k = model.folds;
+    let goal = -(target as f64) - 1e-9;
+    let full = k <= SCHEDULE_FULL_SEARCH_FOLDS;
+    let mut best_key = schedule_key(shared);
+    let mut result = shared.to_vec();
+    let mut points = vec![0usize; k];
+    let masks: Vec<u64> = if full {
+        (1u64..1u64 << k).collect()
+    } else {
+        let mut masks: Vec<u64> = (0..k.min(64)).map(|i| 1u64 << i).collect();
+        for i in 0..k.min(64) {
+            for j in i + 1..k.min(64) {
+                masks.push((1u64 << i) | (1u64 << j));
+            }
+        }
+        masks
+    };
+    for mask in masks {
+        let mut run = 1usize;
+        for (j, slot) in points.iter_mut().enumerate() {
+            let m = shared[j].saturating_sub(((mask >> j) & 1) as usize).max(1);
+            run = run.max(m);
+            *slot = run;
+        }
+        let candidate = schedule_key(&points);
+        if candidate >= best_key {
+            continue;
+        }
+        if model
+            .best_thresholds(&points, budget)
+            .is_some_and(|(e, _)| e <= goal)
+        {
+            best_key = candidate;
+            result.clone_from(&points);
+        }
+    }
+    result
+}
+
 /// One solved BEEP level.
 #[derive(Clone, Debug)]
 struct SolvedLevel {
     eta: f64,
-    points: usize,
+    points: Vec<usize>,
     fold_grinding: usize,
     queries: usize,
     bits: BeepLevelBits,
@@ -261,8 +536,11 @@ struct SolvedLevel {
 
 /// The cheapest BEEP level of a shape: for each slack of [`BEEP_ETAS`] the
 /// least query count, then for each fold grinding from the least feasible
-/// one up to [`BEEP_EXTRA_FOLD_GRINDING`] more the least point count; the
-/// estimated proof bytes decide, then less grinding, then the larger slack.
+/// one up to [`BEEP_EXTRA_FOLD_GRINDING`] more the DEEP points per fold with
+/// the fewest DEEP values ([`shared_fold_points`], then
+/// [`refine_fold_points`]); the estimated proof bytes decide, then less
+/// grinding, then the larger slack. The refinement saves at most one point
+/// per fold, so it only runs where that could change the choice.
 fn solve_beep_level(
     log_inv_rate: usize,
     log_msg_cols: usize,
@@ -272,7 +550,17 @@ fn solve_beep_level(
     log_q: f64,
 ) -> Result<SolvedLevel, String> {
     let positions = 1usize << (log_msg_cols + log_inv_rate);
-    let mut best: Option<SolvedLevel> = None;
+    // Echoed DEEP values and fold nonces (proof struct and transcript),
+    // opened rows, and a multi-proof of about log₂(n/Q) hashes per query.
+    let bytes = |points: &[usize], queries: usize, fold_grinding: usize| {
+        let path = ((positions as f64).log2() - (queries as f64).log2()).max(0.0);
+        let nonces = if fold_grinding > 0 { folds } else { 0 };
+        32.0 * level_deep_values(points) as f64
+            + 16.0 * nonces as f64
+            + queries as f64 * (16.0 * (1u64 << folds) as f64 + 32.0 * path)
+    };
+    // (eta, model, queries, fold grinding, budget, shared points), in order.
+    let mut shared = Vec::new();
     for &eta in BEEP_ETAS {
         if 1.0 - (-(log_inv_rate as f64) / 2.0).exp2() - eta <= 0.0 {
             continue;
@@ -283,63 +571,65 @@ fn solve_beep_level(
         if queries > positions {
             continue;
         }
+        let model = SampleModel::new(log_inv_rate, log_msg_cols, folds, eta, log_q);
         // Least fold grinding with a feasible threshold.
-        let rho = (-(log_inv_rate as f64)).exp2();
-        let big_n = (1.0 + (1.0 - rho.sqrt() - eta) * positions as f64).max(2.0);
-        let least = ((big_n.log2() - (log_q - target as f64)).ceil().max(0.0)) as usize;
+        let least = ((model.big_n.log2() - (log_q - target as f64))
+            .ceil()
+            .max(0.0)) as usize;
         for fold_grinding in least..=least + BEEP_EXTRA_FOLD_GRINDING {
             if fold_grinding > 32 {
                 break;
             }
-            let Some(points) = (1..=BEEP_MAX_POINTS).find(|&m| {
-                let bits = beep_level_bits(
-                    log_inv_rate,
-                    log_msg_cols,
-                    folds,
-                    eta,
-                    m,
-                    fold_grinding,
-                    queries,
-                    target,
-                    log_q,
-                );
-                bits.fold_bits + fold_grinding as f64 + 1e-9 >= target as f64
-                    && bits.sample_bits >= target as f64 + 1e-9
-            }) else {
-                continue;
-            };
-            let bits = beep_level_bits(
-                log_inv_rate,
-                log_msg_cols,
-                folds,
-                eta,
-                points,
-                fold_grinding,
-                queries,
-                target,
-                log_q,
-            );
-            // Echoed DEEP values (proof struct and transcript), opened rows,
-            // and a multi-proof of about log₂(n/Q) hashes per query.
-            let path = ((positions as f64).log2() - (queries as f64).log2()).max(0.0);
-            let bytes = 32.0 * (points * (folds + 1)) as f64
-                + queries as f64 * (16.0 * (1u64 << folds) as f64 + 32.0 * path);
-            let candidate = SolvedLevel {
-                eta,
-                points,
-                fold_grinding,
-                queries,
-                bits,
-                bytes,
-            };
-            let better = match &best {
-                None => true,
-                Some(b) => (candidate.bytes, candidate.fold_grinding) < (b.bytes, b.fold_grinding),
-            };
-            if better {
-                best = Some(candidate);
+            let budget = log_q - target as f64 + fold_grinding as f64;
+            if let Some(points) = shared_fold_points(&model, target, budget) {
+                shared.push((eta, queries, fold_grinding, budget, points));
             }
         }
+    }
+    let floor = shared
+        .iter()
+        .map(|(_, queries, fold_grinding, _, points)| bytes(points, *queries, *fold_grinding))
+        .fold(f64::INFINITY, f64::min);
+    let mut best: Option<SolvedLevel> = None;
+    for (eta, queries, fold_grinding, budget, points) in shared {
+        // The refinement saves at most one point per fold.
+        let saving = 32.0 * (folds + 1) as f64;
+        let points = if bytes(&points, queries, fold_grinding) - saving <= floor {
+            let model = SampleModel::new(log_inv_rate, log_msg_cols, folds, eta, log_q);
+            refine_fold_points(&model, target, budget, &points)
+        } else {
+            points
+        };
+        if best.as_ref().is_some_and(|b| {
+            (bytes(&points, queries, fold_grinding), fold_grinding) >= (b.bytes, b.fold_grinding)
+        }) {
+            continue;
+        }
+        let bits = beep_level_bits(
+            log_inv_rate,
+            log_msg_cols,
+            folds,
+            eta,
+            &points,
+            fold_grinding,
+            queries,
+            target,
+            log_q,
+        );
+        if bits.fold_bits + fold_grinding as f64 + 1e-9 < target as f64
+            || bits.sample_bits < target as f64 + 1e-9
+        {
+            continue;
+        }
+        let candidate = SolvedLevel {
+            eta,
+            bytes: bytes(&points, queries, fold_grinding),
+            points,
+            fold_grinding,
+            queries,
+            bits,
+        };
+        best = Some(candidate);
     }
     best.ok_or_else(|| {
         format!(
@@ -408,7 +698,8 @@ pub fn beep_ladder(
             queries: s.queries,
             grinding_bits: query_grinding,
             fold_grinding_bits: s.fold_grinding,
-            ood_samples: s.points,
+            ood_samples: *s.points.last().expect("a level folds"),
+            deep_points: s.points,
             target_security_bits: target,
             expected_eps_pg_bits: s.bits.fold_bits,
             expected_eps_query_bits: s.bits.query_bits,
@@ -440,15 +731,57 @@ pub fn is_beep(config: &LigeritoSecurityConfig) -> bool {
         .is_some_and(|level| level.regime == SoundnessRegime::Beep)
 }
 
+/// The DEEP points of each fold of each level, from a config's
+/// `ood_samples`, `deep_points` and fold counts; `None` unless every level
+/// has a valid schedule ([`fold_points`]).
+fn config_fold_points(
+    ood_samples: &[usize],
+    deep_points: &[Vec<usize>],
+    initial_k: usize,
+    recursive_ks: &[usize],
+) -> Option<Vec<Vec<usize>>> {
+    if !deep_points.is_empty() && deep_points.len() != ood_samples.len() {
+        return None;
+    }
+    (0..ood_samples.len())
+        .map(|level| {
+            let folds = level_folds(initial_k, recursive_ks, level)?;
+            let schedule = deep_points.get(level).map_or(&[][..], Vec::as_slice);
+            fold_points(schedule, folds, ood_samples[level])
+        })
+        .collect()
+}
+
+/// The DEEP points of each fold of each level of a BEEP verifier config, or
+/// `None` if they are not valid schedules (see [`fold_points`]).
+pub fn verifier_fold_points(config: &VerifierConfig) -> Option<Vec<Vec<usize>>> {
+    let points = config_fold_points(
+        &config.ood_samples,
+        &config.deep_points,
+        config.initial_k,
+        &config.recursive_ks,
+    )?;
+    (points.len() == config.recursive_steps + 1).then_some(points)
+}
+
+/// [`verifier_fold_points`] for a prover config.
+pub fn prover_fold_points(config: &ProverConfig) -> Option<Vec<Vec<usize>>> {
+    let points = config_fold_points(
+        &config.ood_samples,
+        &config.deep_points,
+        config.initial_k,
+        &config.recursive_ks,
+    )?;
+    (points.len() == config.recursive_steps + 1).then_some(points)
+}
+
 /// The number of DEEP values a proof under `config` carries.
 pub fn deep_value_count(config: &VerifierConfig) -> Option<usize> {
-    let mut total = 0usize;
-    for level in 0..=config.recursive_steps {
-        let k = level_folds(config.initial_k, &config.recursive_ks, level)?;
-        let m = *config.ood_samples.get(level)?;
-        total = total.checked_add(m.checked_mul(k.checked_add(1)?)?)?;
-    }
-    Some(total)
+    verifier_fold_points(config)?
+        .iter()
+        .try_fold(0usize, |total, points| {
+            total.checked_add(level_deep_values(points))
+        })
 }
 
 /// The number of fold proofs of work a proof under `config` carries.
@@ -733,32 +1066,48 @@ fn add_eq_claims_with(basis: &mut [Gf128], points: &[&[Gf128]], gammas: &[Gf128]
     }
 }
 
-/// One level's DEEP claims, prover side: the points, the running claimed
-/// values and the lane vectors [`deep_partial_evals`] gives, folded along.
+/// One level's DEEP claims, prover side: the level's points, their lane
+/// vectors ([`deep_partial_evals`], all made in the level's one pass over
+/// its message) folded along, and the claims of the points in the chain.
 struct DeepProver {
     points: Vec<Vec<Gf128>>,
+    /// The points each fold uses, `m_1 ≤ … ≤ m_k = points.len()`.
+    schedule: Vec<usize>,
     values: Vec<Gf128>,
     lanes: Vec<Vec<Gf128>>,
     folds: usize,
     round: usize,
 }
 
+/// A fold round's DEEP message, prover side.
+struct DeepRound {
+    /// `p_i(0)` of the points that enter the chain at this round.
+    entering: Vec<Gf128>,
+    /// The slopes of all the points the round uses.
+    slopes: Vec<Gf128>,
+}
+
 impl DeepProver {
-    /// Draw `count` points over `f`'s variables, send `MLE(f)(z_i)`.
+    /// Draw the level's `m_k` points over `f`'s variables, evaluate the
+    /// lanes of `f` at all of them in one pass, and send `MLE(f)(z_i)` for
+    /// the first `m_1`. The points that enter later ride in the same pass:
+    /// it is bound by reading `f`, so an extra point costs far less there
+    /// than a pass of its own over a folded message.
     fn sample<Ch: Challenger>(
         challenger: &mut Ch,
         f: &[Gf128],
         folds: usize,
-        count: usize,
+        schedule: &[usize],
         out: &mut Vec<Gf128>,
     ) -> Self {
         let vars = f.len().trailing_zeros() as usize;
-        let points: Vec<Vec<Gf128>> = (0..count)
+        let drawn = *schedule.last().expect("a BEEP level folds");
+        let points: Vec<Vec<Gf128>> = (0..drawn)
             .map(|_| challenger.sample_f128_vec(vars))
             .collect();
         let tails: Vec<&[Gf128]> = points.iter().map(|p| &p[folds..]).collect();
         let lanes = deep_partial_evals(f, folds, &tails);
-        let values: Vec<Gf128> = lanes
+        let values: Vec<Gf128> = lanes[..schedule[0]]
             .iter()
             .zip(&points)
             .map(|(w, p)| mle_at(w, &p[..folds]))
@@ -769,6 +1118,7 @@ impl DeepProver {
         out.extend_from_slice(&values);
         Self {
             points,
+            schedule: schedule.to_vec(),
             values,
             lanes,
             folds,
@@ -776,46 +1126,63 @@ impl DeepProver {
         }
     }
 
-    /// Send this round's slopes (`p_i(1) − p_i(0)`).
-    fn send_slopes<Ch: Challenger>(&self, challenger: &mut Ch, out: &mut Vec<Gf128>) -> Vec<Gf128> {
-        debug_assert!(self.round < self.folds);
+    /// Send this round's DEEP message: the slope `p_i(1) − p_i(0)` of every
+    /// point in the chain, and `p_i(0)` then the slope of every point that
+    /// enters it.
+    fn send<Ch: Challenger>(&self, challenger: &mut Ch, out: &mut Vec<Gf128>) -> DeepRound {
         let j = self.round;
-        let slopes: Vec<Gf128> = self
-            .lanes
-            .iter()
-            .zip(&self.points)
-            .map(|(w, p)| {
-                let diff: Vec<Gf128> = w.chunks_exact(2).map(|c| c[0] + c[1]).collect();
-                mle_at(&diff, &p[j + 1..self.folds])
-            })
-            .collect();
-        for &s in &slopes {
+        debug_assert!(j < self.folds);
+        let before = self.values.len();
+        let now = self.schedule[j];
+        let mut entering = Vec::with_capacity(now - before);
+        let mut slopes = Vec::with_capacity(now);
+        for (i, (w, p)) in self.lanes[..now].iter().zip(&self.points).enumerate() {
+            let rest = &p[j + 1..self.folds];
+            if i >= before {
+                let even: Vec<Gf128> = w.iter().step_by(2).copied().collect();
+                let p0 = mle_at(&even, rest);
+                challenger.observe_f128(p0);
+                out.push(p0);
+                entering.push(p0);
+            }
+            let diff: Vec<Gf128> = w.chunks_exact(2).map(|c| c[0] + c[1]).collect();
+            let s = mle_at(&diff, rest);
             challenger.observe_f128(s);
+            out.push(s);
+            slopes.push(s);
         }
-        out.extend_from_slice(&slopes);
-        slopes
+        DeepRound { entering, slopes }
     }
 
-    /// Fold the claims at the round's challenge.
-    fn fold(&mut self, slopes: &[Gf128], r: Gf128) {
+    /// Fold the claims, and the lane vectors of all the points, at the
+    /// round's challenge.
+    fn fold(&mut self, round: &DeepRound, r: Gf128) {
         let j = self.round;
-        for (((v, w), p), &s) in self
-            .values
-            .iter_mut()
-            .zip(&mut self.lanes)
-            .zip(&self.points)
-            .zip(slopes)
-        {
-            *v += s * (r + p[j]);
-            *w = partial_eval_lsb(w, &[r]);
-            debug_assert_eq!(mle_at(w, &p[j + 1..self.folds]), *v);
+        let before = self.values.len();
+        for (i, &s) in round.slopes.iter().enumerate() {
+            if i < before {
+                self.values[i] += s * (r + self.points[i][j]);
+            } else {
+                self.values.push(round.entering[i - before] + s * r);
+            }
         }
+        for w in &mut self.lanes {
+            *w = partial_eval_lsb(w, &[r]);
+        }
+        debug_assert!(
+            self.values
+                .iter()
+                .zip(&self.lanes)
+                .zip(&self.points)
+                .all(|((&v, w), p)| mle_at(w, &p[j + 1..self.folds]) == v)
+        );
         self.round += 1;
     }
 
-    /// The claims on the folded message: `(tail_i, b_i)`.
+    /// The claims on the folded message: `(tail_i, b_i)` for all the points.
     fn into_claims(self) -> DeepClaims {
         debug_assert_eq!(self.round, self.folds);
+        debug_assert_eq!(self.values.len(), self.points.len());
         DeepClaims {
             points: self.points,
             values: self.values,
@@ -877,10 +1244,11 @@ const P_FINAL: usize = 10;
 
 /// The BEEP-Ligerito opening of `Σ_x f(x)·b(x) = target` for the message `f`
 /// committed as (`l0_codeword`, `l0_tree`) under `config` (whose
-/// `ood_samples[ℓ]` is the number of DEEP points of level `ℓ`, and whose
-/// `fold_grinding_bits[ℓ]` is ground before every fold challenge of level
-/// `ℓ`). `first_msg`, when given, is the first sumcheck message, computed by
-/// the caller while building `b`.
+/// `ood_samples[ℓ]` is the number of DEEP points level `ℓ` draws,
+/// `deep_points[ℓ]` the points each of its folds uses, and
+/// `fold_grinding_bits[ℓ]` the bits ground before every fold challenge of
+/// level `ℓ`). `first_msg`, when given, is the first sumcheck message,
+/// computed by the caller while building `b`.
 #[allow(clippy::too_many_arguments)]
 pub fn recursive_prover_with_basis_beep<'a, Ch: Challenger>(
     config: &ProverConfig,
@@ -906,6 +1274,8 @@ pub fn recursive_prover_with_basis_beep<'a, Ch: Challenger>(
         config.ood_samples.iter().all(|&m| m >= 1),
         "every BEEP level takes DEEP points"
     );
+    let schedules =
+        prover_fold_points(config).expect("a BEEP config with valid DEEP points per fold");
 
     let trace = std::env::var("LIG_PROVE_TRACE").is_ok();
     let t_total = std::time::Instant::now();
@@ -938,7 +1308,7 @@ pub fn recursive_prover_with_basis_beep<'a, Ch: Challenger>(
         challenger,
         &packed_witness,
         initial_k,
-        config.ood_samples[0],
+        &schedules[0],
         &mut deep_values,
     );
     lap(P_DEEP0, &mut tm);
@@ -959,7 +1329,7 @@ pub fn recursive_prover_with_basis_beep<'a, Ch: Challenger>(
     let mut lookahead: Option<FoldLookahead> = None;
     let mut level_rs = Vec::with_capacity(initial_k);
     for _ in 0..initial_k {
-        let slopes = deep.send_slopes(challenger, &mut deep_values);
+        let deep_round = deep.send(challenger, &mut deep_values);
         let bits = fold_bits(0);
         if bits > 0 {
             fold_grinding_nonces.push(challenger.grind_pow(bits));
@@ -980,7 +1350,7 @@ pub fn recursive_prover_with_basis_beep<'a, Ch: Challenger>(
         };
         challenger.observe_f128(msg.u_0);
         challenger.observe_f128(msg.u_2);
-        deep.fold(&slopes, ri);
+        deep.fold(&deep_round, ri);
         level_rs.push(ri);
     }
     sc_prover.drain_pending_fold();
@@ -1025,7 +1395,7 @@ pub fn recursive_prover_with_basis_beep<'a, Ch: Challenger>(
             challenger,
             sc_prover.f(),
             k_level,
-            config.ood_samples[level],
+            &schedules[level],
             &mut deep_values,
         );
         lap(P_DEEP, &mut tm);
@@ -1086,7 +1456,7 @@ pub fn recursive_prover_with_basis_beep<'a, Ch: Challenger>(
         // Level `level`'s folds.
         level_rs = Vec::with_capacity(k_level);
         for _ in 0..k_level {
-            let slopes = deep.send_slopes(challenger, &mut deep_values);
+            let deep_round = deep.send(challenger, &mut deep_values);
             let bits = fold_bits(level);
             if bits > 0 {
                 fold_grinding_nonces.push(challenger.grind_pow(bits));
@@ -1095,7 +1465,7 @@ pub fn recursive_prover_with_basis_beep<'a, Ch: Challenger>(
             let msg = sc_prover.fold(ri);
             challenger.observe_f128(msg.u_0);
             challenger.observe_f128(msg.u_2);
-            deep.fold(&slopes, ri);
+            deep.fold(&deep_round, ri);
             level_rs.push(ri);
         }
         claims = deep.into_claims();
@@ -1181,19 +1551,23 @@ impl Cursor<'_> {
     }
 }
 
-/// A level's DEEP samples, verifier side: the points, then the answers.
+/// A level's DEEP samples, verifier side: all the level's points, then the
+/// answers for the first `schedule[0]`.
 fn verify_samples<Ch: Challenger>(
     challenger: &mut Ch,
     cursor: &mut Cursor<'_>,
     vars: usize,
     folds: usize,
-    count: usize,
+    schedule: &[usize],
 ) -> Option<DeepClaims> {
-    let mut points = Vec::with_capacity(count);
-    for _ in 0..count {
+    let drawn = *schedule.last()?;
+    let mut points = Vec::with_capacity(drawn);
+    for _ in 0..drawn {
         points.push(challenger.try_sample_f128_vec(vars)?);
     }
-    let values = (0..count).map(|_| cursor.deep_value(challenger)).collect();
+    let values = (0..schedule[0])
+        .map(|_| cursor.deep_value(challenger))
+        .collect();
     Some(DeepClaims {
         points,
         values,
@@ -1201,23 +1575,30 @@ fn verify_samples<Ch: Challenger>(
     })
 }
 
-/// A level's fold rounds, verifier side: the slopes, the proof of work, the
-/// challenge, the next sumcheck message; the claims follow the challenge.
-/// Returns the level's challenges.
+/// A level's fold rounds, verifier side: the slopes of the points in the
+/// chain and the `(p_i(0), slope)` of the points that enter it, the proof
+/// of work, the challenge, the next sumcheck message; the claims follow the
+/// challenge. Returns the level's challenges.
 #[allow(clippy::too_many_arguments)]
 fn verify_folds<Ch: Challenger>(
     challenger: &mut Ch,
     cursor: &mut Cursor<'_>,
     bits: u32,
     claims: &mut DeepClaims,
+    schedule: &[usize],
     t_r: &mut Gf128,
     running_quad: &mut RoundQuad,
     ris: &mut Vec<Gf128>,
 ) -> Option<Vec<Gf128>> {
     let mut level_rs = Vec::with_capacity(claims.folds);
-    for j in 0..claims.folds {
-        let slopes: Vec<Gf128> = (0..claims.values.len())
-            .map(|_| cursor.deep_value(challenger))
+    for (j, &now) in schedule.iter().enumerate().take(claims.folds) {
+        let before = claims.values.len();
+        let slopes: Vec<Gf128> = (0..before).map(|_| cursor.deep_value(challenger)).collect();
+        let entering: Vec<(Gf128, Gf128)> = (before..now)
+            .map(|_| {
+                let p0 = cursor.deep_value(challenger);
+                (p0, cursor.deep_value(challenger))
+            })
             .collect();
         if bits > 0 {
             let nonce = cursor.proof.fold_grinding_nonces[cursor.fold_nonce];
@@ -1233,6 +1614,9 @@ fn verify_folds<Ch: Challenger>(
         for ((v, p), &s) in claims.values.iter_mut().zip(&claims.points).zip(&slopes) {
             *v += s * (ri + p[j]);
         }
+        claims
+            .values
+            .extend(entering.iter().map(|&(p0, s)| p0 + s * ri));
         ris.push(ri);
         level_rs.push(ri);
     }
@@ -1297,6 +1681,7 @@ where
     if &proof.initial_root != expected_initial_root {
         return Some(false);
     }
+    let schedules = verifier_fold_points(config)?;
     let shape_ok = proof.ood_values.len() == deep_value_count(config)?
         && proof.fold_grinding_nonces.len() == fold_nonce_count(config)?
         && proof.sumcheck_transcript.len() == sumcheck_message_count(config)?
@@ -1318,13 +1703,7 @@ where
         tx: 0,
         fold_nonce: 0,
     };
-    let mut claims = verify_samples(
-        challenger,
-        &mut cursor,
-        log_n,
-        initial_k,
-        config.ood_samples[0],
-    )?;
+    let mut claims = verify_samples(challenger, &mut cursor, log_n, initial_k, &schedules[0])?;
     let mut t_r = target;
     let start_msg = cursor.message(challenger);
     let mut running_quad = RoundQuad::from_msg(start_msg, t_r);
@@ -1352,6 +1731,7 @@ where
         &mut cursor,
         fold_bits(0),
         &mut claims,
+        &schedules[0],
         &mut t_r,
         &mut running_quad,
         &mut ris,
@@ -1370,7 +1750,7 @@ where
             &mut cursor,
             n_current,
             k_level,
-            config.ood_samples[level],
+            &schedules[level],
         )?;
         if !challenger.verify_pow(
             proof.grinding_nonces[level - 1],
@@ -1427,6 +1807,7 @@ where
             &mut cursor,
             fold_bits(level),
             &mut next_claims,
+            &schedules[level],
             &mut t_r,
             &mut running_quad,
             &mut ris,
@@ -1599,8 +1980,22 @@ mod tests {
     }
 
     fn prove_and_verify(m: usize, target: usize, tamper: impl Fn(&mut LigeritoProof)) -> bool {
+        prove_and_verify_with(m, target, |_, _| {}, tamper).1
+    }
+
+    /// Prove and verify under the ladder of `m` bits with its configs
+    /// edited by `edit` (the same edit on both sides), the proof edited by
+    /// `tamper`: the honest proof and whether the edited one verifies.
+    fn prove_and_verify_with(
+        m: usize,
+        target: usize,
+        edit: impl Fn(&mut Vec<usize>, &mut Vec<Vec<usize>>),
+        tamper: impl Fn(&mut LigeritoProof),
+    ) -> (LigeritoProof, bool) {
         let security = test_ladder(m, target);
-        let (prover, verifier) = security.to_prover_verifier_configs().unwrap();
+        let (mut prover, mut verifier) = security.to_prover_verifier_configs().unwrap();
+        edit(&mut prover.ood_samples, &mut prover.deep_points);
+        edit(&mut verifier.ood_samples, &mut verifier.deep_points);
         let log_n = m - 7;
         let witness = rng_vec(m as u64, 1 << log_n);
         let basis = rng_vec(m as u64 + 1, 1 << log_n);
@@ -1627,10 +2022,11 @@ mod tests {
             None,
             &mut pc,
         );
+        let honest = proof.clone();
         tamper(&mut proof);
         let mut vc = FsChallenger::new(b"beep-test");
         let root = *data.merkle_tree.last().unwrap();
-        recursive_verifier_with_basis_succinct_beep(
+        let ok = recursive_verifier_with_basis_succinct_beep(
             &verifier,
             &proof,
             log_n,
@@ -1642,7 +2038,118 @@ mod tests {
                 partial
             },
             &mut vc,
-        )
+        );
+        (honest, ok)
+    }
+
+    /// Level 0 at `points` (its four folds), every later level at `later`
+    /// (three folds each): an edit for [`prove_and_verify_with`].
+    fn schedule(
+        points: [usize; 4],
+        later: [usize; 3],
+    ) -> impl Fn(&mut Vec<usize>, &mut Vec<Vec<usize>>) {
+        move |ood, deep| {
+            *deep = (0..ood.len())
+                .map(|l| {
+                    if l == 0 {
+                        points.to_vec()
+                    } else {
+                        later.to_vec()
+                    }
+                })
+                .collect();
+            for (o, d) in ood.iter_mut().zip(deep.iter()) {
+                *o = *d.last().unwrap();
+            }
+        }
+    }
+
+    /// Points that enter the chain at every fold, at sizes with and without
+    /// Flock's lookahead folds at level 0 (from `2^14` packed elements):
+    /// honest proofs verify, and changing the value or the slope of an
+    /// entering point is caught.
+    #[test]
+    fn points_that_enter_later_prove_and_verify() {
+        for m in [20usize, 21, 23] {
+            for (points, later) in [
+                ([1, 2, 3, 6], [1, 2, 5]),
+                ([2, 2, 6, 6], [5, 5, 5]),
+                ([6, 6, 6, 6], [1, 1, 5]),
+                ([1, 6, 6, 6], [2, 3, 3]),
+            ] {
+                let (_, ok) = prove_and_verify_with(m, 100, schedule(points, later), |_| {});
+                assert!(ok, "m = {m}, {points:?} then {later:?}");
+            }
+        }
+        // [1, 2, 3, 6]: one answer; fold 1 one slope; fold 2 one slope, then
+        // the entering point's value (index 3) and slope (index 4); ...
+        let flip = |i: usize| move |p: &mut LigeritoProof| p.ood_values[i] += Gf128::ONE;
+        for i in [0usize, 2, 3, 4, 7, 8] {
+            for m in [20usize, 21] {
+                let (_, ok) =
+                    prove_and_verify_with(m, 100, schedule([1, 2, 3, 6], [1, 2, 5]), flip(i));
+                assert!(!ok, "m = {m}: DEEP value {i} changed");
+            }
+        }
+    }
+
+    /// No `deep_points` means every fold uses all the points: the same
+    /// proof as the explicit uniform schedule.
+    #[test]
+    fn an_empty_schedule_is_the_uniform_one() {
+        for m in [20usize, 21] {
+            let (explicit, ok) =
+                prove_and_verify_with(m, 100, schedule([6, 6, 6, 6], [5, 5, 5]), |_| {});
+            assert!(ok);
+            let (implicit, ok) = prove_and_verify_with(
+                m,
+                100,
+                |ood, deep| {
+                    deep.clear();
+                    for (l, o) in ood.iter_mut().enumerate() {
+                        *o = if l == 0 { 6 } else { 5 };
+                    }
+                },
+                |_| {},
+            );
+            assert!(ok);
+            assert_eq!(explicit, implicit, "m = {m}");
+            assert_eq!(
+                explicit.ood_values.len(),
+                30 + 20 * (explicit.recursive_roots.len())
+            );
+        }
+    }
+
+    /// Malformed schedules: refused by the verifier and by validation.
+    #[test]
+    fn malformed_schedules_are_refused() {
+        for bad in [
+            vec![2usize, 1, 3, 6],
+            vec![1, 2, 3, 5],
+            vec![0, 2, 3, 6],
+            vec![1, 2, 6],
+        ] {
+            let edit = |ood: &mut Vec<usize>, deep: &mut Vec<Vec<usize>>| {
+                if deep.is_empty() {
+                    *deep = ood.iter().map(|&o| vec![o; 3]).collect();
+                }
+                deep[0] = bad.clone();
+                ood[0] = 6;
+            };
+            let mut v = test_ladder(20, 100).to_prover_verifier_configs().unwrap().1;
+            edit(&mut v.ood_samples, &mut v.deep_points);
+            assert!(verifier_fold_points(&v).is_none(), "{bad:?}");
+            assert!(deep_value_count(&v).is_none(), "{bad:?}");
+            let mut security = test_ladder(20, 100);
+            security.levels[0].deep_points = bad.clone();
+            security.levels[0].ood_samples = 6;
+            assert!(security.validate().is_err(), "{bad:?}");
+        }
+        // A level of another regime takes no schedule.
+        let mut johnson = test_ladder(20, 100);
+        johnson.levels[0].regime = SoundnessRegime::JohnsonOod;
+        assert!(johnson.validate().is_err());
     }
 
     #[test]
@@ -1720,42 +2227,72 @@ mod tests {
                     "m={m} L{i}: {} points",
                     level.ood_samples
                 );
+                // Each fold uses only the points it needs: the first fold
+                // needs fewer than the last.
+                let points = &level.deep_points;
+                assert_eq!(
+                    fold_points(points, level.k_recursive, level.ood_samples).as_ref(),
+                    Some(points)
+                );
+                assert!(points[0] < level.ood_samples, "m={m} L{i}: {points:?}");
+                assert!(level_deep_values(points) < (level.k_recursive + 1) * level.ood_samples);
             }
             let (p, v) = cfg.to_prover_verifier_configs().unwrap();
             assert_eq!(p.ood_samples, v.ood_samples);
+            assert_eq!(p.deep_points, v.deep_points);
+            assert_eq!(prover_fold_points(&p), verifier_fold_points(&v));
         }
         // 128 bits over GF(2^128): the fold rounds need grinding.
         let cfg = beep_ladder(28, 1, 4, 3, 5, 128, 16, "blake3").expect("128-bit ladder");
         assert!(cfg.levels.iter().all(|l| l.fold_grinding_bits > 0));
     }
 
-    /// The accounting at one point, against the formula written out.
+    /// The accounting at one point, against the formula written out with
+    /// the thresholds it reports.
     #[test]
     fn level_bits_match_the_theorem_at_one_point() {
-        // L0 of m = 28: rate 1/2, 2^17 columns, 4 folds, eta 0.001, 6 points,
-        // no fold grinding, target 100: B = 2^28.
-        let bits = beep_level_bits(1, 17, 4, 0.001, 6, 0, 169, 100, 128.0);
-        assert_eq!(bits.fold_bits, 100.0);
-        let n = 2f64.powi(18);
-        let big_n = 1.0 + (1.0 - 0.5f64.sqrt() - 0.001) * n;
-        let l = beep_list_size(1, 17, 0.001);
-        let a = f64::from(bits.threshold_log);
-        let b = 2f64.powi(28);
-        let mut total = 0.0f64;
-        for j in 1..=4usize {
-            let tm1 = b - (4 - j) as f64 * (a.exp2() - 1.0);
-            let t = tm1 + 1.0;
-            let eps = (2f64.powi(128) * l).powi(3) * ((4 - j + 17) as f64 / 2f64.powi(128)).powi(6)
-                / (t * tm1 * (t - big_n));
-            total += eps * (2f64.powi(128) / a.exp2()).powi(j as i32 - 1);
+        // L0 of m = 28: rate 1/2, 2^17 columns, 4 folds, eta 0.001, no fold
+        // grinding, target 100: B = 2^28.
+        for points in [[6usize; 4], [4, 5, 5, 6], [4, 4, 5, 6]] {
+            let bits = beep_level_bits(1, 17, 4, 0.001, &points, 0, 169, 100, 128.0);
+            assert_eq!(bits.fold_bits, 100.0);
+            assert_eq!(bits.thresholds.len(), 3);
+            let n = 2f64.powi(18);
+            let big_n = 1.0 + (1.0 - 0.5f64.sqrt() - 0.001) * n;
+            let l = beep_list_size(1, 17, 0.001);
+            let q = 2f64.powi(128);
+            // `a[j − 1]` is fold `j`'s exponent (`a[0]` unused).
+            let a: Vec<f64> = std::iter::once(0.0)
+                .chain(bits.thresholds.iter().map(|&x| f64::from(x)))
+                .collect();
+            let b = 2f64.powi(28);
+            let mut total = 0.0f64;
+            for j in 1..=4usize {
+                let tm1 = b - (j + 1..=4).map(|i| a[i - 1].exp2() - 1.0).sum::<f64>();
+                let t = tm1 + 1.0;
+                let eps = (q * l).powi(3) * ((4 - j + 17) as f64 / q).powi(points[j - 1] as i32)
+                    / (t * tm1 * (t - big_n));
+                total += eps * (q / a[j - 1].exp2()).powi(j as i32 - 1);
+            }
+            total += l * l * (21.0 / q).powi(points[0] as i32) / 2.0;
+            assert!(
+                (bits.sample_bits + total.log2()).abs() < 1e-6,
+                "{points:?}: {} vs {}",
+                bits.sample_bits,
+                -total.log2()
+            );
+            // Each fold's own exponent does at least as well as a shared one.
+            for shared in 0..=28u32 {
+                let model = SampleModel::new(1, 17, 4, 0.001, 128.0);
+                if let Some(e) = model.sample_log(&points, &[0, shared, shared, shared], 28.0) {
+                    assert!(-e <= bits.sample_bits + 1e-9);
+                }
+            }
         }
-        total += l * l * (21.0 / 2f64.powi(128)).powi(6) / 2.0;
-        assert!(
-            (bits.sample_bits + total.log2()).abs() < 1e-6,
-            "{} vs {}",
-            bits.sample_bits,
-            -total.log2()
-        );
+        // Fewer DEEP values than all six points at every fold.
+        assert!(level_deep_values(&[4, 5, 5, 6]) < level_deep_values(&[6; 4]));
+        assert_eq!(level_deep_values(&[4, 5, 5, 6]), 26);
+        assert_eq!(level_deep_values(&[6; 4]), 30);
     }
 }
 
@@ -1774,12 +2311,24 @@ mod print_ladders {
             for m in 20usize..=35 {
                 let cfg = beep_ladder(m, r0, 4, 3, 5, 100, 16, "blake3").unwrap();
                 for (l, lv) in cfg.levels.iter().enumerate() {
+                    let bits = beep_level_bits_of(lv, 128.0).unwrap();
+                    let list = |v: &[usize]| {
+                        v.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    let thresholds: Vec<usize> =
+                        bits.thresholds.iter().map(|&a| a as usize).collect();
                     println!(
-                        "LEVEL r0={r0} m={m} level={l} d={} k={} rate={} points={} g={} eta={} Q={} qgrind={} target={}",
+                        "LEVEL r0={r0} m={m} level={l} d={} k={} rate={} points={} schedule={} \
+                         thresholds={} g={} eta={} Q={} qgrind={} target={}",
                         lv.log_msg_cols,
                         lv.log_num_interleaved,
                         lv.log_inv_rate,
                         lv.ood_samples,
+                        list(&lv.deep_points),
+                        list(&thresholds),
                         lv.fold_grinding_bits,
                         lv.eta.unwrap(),
                         lv.queries,
@@ -1796,17 +2345,17 @@ mod print_ladders {
             for lv in &cfg.levels {
                 let b = beep_level_bits_of(lv, 128.0).unwrap();
                 line += &format!(
-                    " d{} k{} r{} m{} g{} eta{} Q{} (s{:.1} f{:.1} a{}) |",
+                    " d{} k{} r{} m{:?} g{} eta{} Q{} (s{:.1} f{:.1} a{:?}) |",
                     lv.log_msg_cols,
                     lv.log_num_interleaved,
                     lv.log_inv_rate,
-                    lv.ood_samples,
+                    lv.deep_points,
                     lv.fold_grinding_bits,
                     lv.eta.unwrap(),
                     lv.queries,
                     b.sample_bits,
                     b.fold_bits,
-                    b.threshold_log,
+                    b.thresholds,
                 );
             }
             println!("{line}");
