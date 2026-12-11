@@ -963,7 +963,8 @@ impl LigeritoLevelConfig {
                 (eps_pg, eps_query)
             }
             SoundnessRegime::Beep => {
-                let bits = beep::beep_level_bits_of(self, log_q).expect("Beep must have eta");
+                let bits = beep::beep_level_bits_of(self, log_q)
+                    .expect("a BEEP level has a slack and valid DEEP points");
                 (bits.fold_bits, bits.query_bits)
             }
         }
@@ -986,7 +987,11 @@ impl LigeritoLevelConfig {
             }
             SoundnessRegime::Udr => None,
             SoundnessRegime::Beep => {
-                Some(beep::beep_level_bits_of(self, log_q).expect("Beep must have eta").sample_bits)
+                Some(
+                    beep::beep_level_bits_of(self, log_q)
+                        .expect("a BEEP level has a slack and valid DEEP points")
+                        .sample_bits,
+                )
             }
         }
     }
@@ -1207,6 +1212,35 @@ impl LigeritoSecurityConfig {
                     PAPER_COMPAT_TOL_BITS,
                     analysis = self.analysis_version,
                 ));
+            }
+
+            // A BEEP level's bits are recomputed above from its parameters
+            // alone, so each of its rounds is checked on the recomputed
+            // value: a declared diagnostic may differ from it by the
+            // tolerance, which would otherwise count as security.
+            if lv.regime == SoundnessRegime::Beep {
+                let target = lv.target_security_bits as f64;
+                let samples = lv
+                    .paper_predicted_ood_bits_at(log_q)
+                    .expect("a BEEP level has a sampling round");
+                for (round, bits) in [
+                    ("the DEEP sampling round", samples),
+                    (
+                        "a fold round with its grinding",
+                        pg_pred + lv.fold_grinding_bits as f64,
+                    ),
+                    (
+                        "the query round with its grinding",
+                        q_pred + lv.grinding_bits as f64,
+                    ),
+                ] {
+                    if bits + 1e-6 < target {
+                        return Err(format!(
+                            "L{i}: {round} has {bits:.4} bits < target ({})",
+                            lv.target_security_bits
+                        ));
+                    }
+                }
             }
 
             // Security: queries cover the gap left by grinding.

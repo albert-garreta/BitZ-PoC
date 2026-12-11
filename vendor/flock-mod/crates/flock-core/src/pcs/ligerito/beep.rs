@@ -41,8 +41,12 @@
 //!
 //! The points of a level are not batched with anything before its folds:
 //! the paper's code switch keeps the claim of its new sample apart from the
-//! batched claims, which makes the batching error `1/|F|` with no list size
-//! (Theorem `t:beep_codeswitch`, `κ'_3`).
+//! batched claims, which leaves the batching error with no list size
+//! (Theorem `t:beep_codeswitch`, `κ'_3`). Here the batching is the one of
+//! Flock's recursion, in two steps: `α` and the `γ_i`, drawn with the
+//! queries, and `β`, drawn after the introduce message (errors
+//! `⌈log₂ Q⌉/|F|` and `1/|F|` in place of the paper's single `1/|F|`, see
+//! [`query_round_bits`]).
 //!
 //! The chain of zero evaders with `m_j` points at fold `j` is the paper's
 //! multilinear chain with the `m_j` allowed to differ (Definition
@@ -68,7 +72,9 @@
 //!   `ε_j = (qL)³((k−j+d)/q)^{m_j} / (t_j(t_j−1)(t_j−N))`, `N = max(2, 1+δn)`;
 //! * fold round `i` has error `(t_i − 1)/q + Σ_{j>i}(⌈p_j q⌉ − 1)/q`,
 //!   before its proof of work;
-//! * the queries of the level have error `(√ρ + η)^Q`, before theirs.
+//! * the queries of the level, with the batching challenges drawn in the
+//!   same round, have error `(√ρ + η)^Q + (⌈log₂ Q⌉ + 1)/q`, before theirs
+//!   ([`query_round_bits`]).
 //!
 //! The thresholds `t_j` and `p_j` belong to the analysis only: the protocol
 //! is the same for all of them. [`beep_level_bits`] takes `p_j = 2^{a_j}/q`
@@ -91,6 +97,7 @@
 
 use super::*;
 use crate::field::Gf128Product;
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "aes"))))]
 use ::field::{Gf128PreparedAcc, PreparedGf128Mul};
 use rayon::prelude::*;
 
@@ -142,7 +149,8 @@ pub struct BeepLevelBits {
     /// The exponents `a_j` of the thresholds `p_j = 2^{a_j}/|F|` of folds
     /// `j = 2, …, k` (see [`beep_level_bits`]).
     pub thresholds: Vec<u32>,
-    /// The level's queries, before their proof of work: `Q·log₂(1/(√ρ+η))`.
+    /// The round with the level's queries and the batching challenges drawn
+    /// with them, before its proof of work ([`query_round_bits`]).
     pub query_bits: f64,
 }
 
@@ -164,6 +172,25 @@ pub fn beep_list_size(log_inv_rate: usize, log_msg_cols: usize, eta: f64) -> f64
         return f64::INFINITY;
     }
     (1.0 / (2.0 * eta * one_minus_distance.sqrt())).max(1.0)
+}
+
+/// `−log₂` of the error of the round with a level's `queries` queries,
+/// before its proof of work: `(√ρ + η)^Q + (⌈log₂ Q⌉ + 1)/q`.
+///
+/// The first term is `κ'_2` of `t:beep_codeswitch`. The second is the
+/// batching of the code switch (its `κ'_3`), which the verifier does with
+/// challenges it draws together with the queries, with no prover message in
+/// between: `α ∈ F^{⌈log₂ Q⌉}` for the query claims (coefficients
+/// `eq(α, i)`) and one `γ_i` per DEEP claim, so the batched claim is wrong
+/// for a multilinear polynomial of degree `max(⌈log₂ Q⌉, 1)` in them. At the
+/// last level `β` is drawn with them too (one more degree, counted here for
+/// every level); elsewhere `β` follows the introduce message and is a round
+/// of its own, with error `1/q` and no proof of work, so no target above
+/// `log₂ q` can be reached.
+pub fn query_round_bits(log_inv_rate: usize, eta: f64, queries: usize, log_q: f64) -> f64 {
+    let miss = -(queries as f64) * paper_per_query_bits(log_inv_rate, eta);
+    let batching = ((ceil_log2(queries) + 1) as f64).log2() - log_q;
+    -log2_sum_exp2(&[miss, batching])
 }
 
 /// The DEEP points of each fold of a level with `folds` folds that draws
@@ -336,7 +363,7 @@ pub fn beep_level_bits(
     let n = ((log_msg_cols + log_inv_rate) as f64).exp2();
     let delta_n = (1.0 - rho.sqrt() - eta) * n;
     let list = beep_list_size(log_inv_rate, log_msg_cols, eta);
-    let query_bits = queries as f64 * paper_per_query_bits(log_inv_rate, eta);
+    let query_bits = query_round_bits(log_inv_rate, eta, queries, log_q);
 
     let budget = log_q - target as f64 + fold_grinding as f64;
     let best = if budget >= 0.0 && budget.fract() == 0.0 {
@@ -567,7 +594,14 @@ fn solve_beep_level(
         }
         let per_q = paper_per_query_bits(log_inv_rate, eta);
         let need = target.saturating_sub(query_grinding) as f64;
-        let queries = ((need / per_q) - 1e-9).ceil().max(1.0) as usize;
+        // The least query count whose round ([`query_round_bits`]) reaches
+        // `need` bits: the batching term moves it by at most one query.
+        let mut queries = ((need / per_q) - 1e-9).ceil().max(1.0) as usize;
+        while queries <= positions
+            && query_round_bits(log_inv_rate, eta, queries, log_q) + 1e-9 < need
+        {
+            queries += 1;
+        }
         if queries > positions {
             continue;
         }
@@ -701,9 +735,14 @@ pub fn beep_ladder(
             ood_samples: *s.points.last().expect("a level folds"),
             deep_points: s.points,
             target_security_bits: target,
-            expected_eps_pg_bits: s.bits.fold_bits,
-            expected_eps_query_bits: s.bits.query_bits,
-            expected_eps_ood_bits: Some(s.bits.sample_bits),
+            // Rounded as the crate's other solvers round them: the
+            // diagnostics are part of the config that callers hash into
+            // their transcripts, and the last bits of a sum of logarithms
+            // are not the same on every platform. Validation recomputes
+            // the bits and checks those against the target.
+            expected_eps_pg_bits: round1(s.bits.fold_bits),
+            expected_eps_query_bits: round1(s.bits.query_bits),
+            expected_eps_ood_bits: Some(round1(s.bits.sample_bits)),
         });
     }
     let cfg = LigeritoSecurityConfig {
@@ -834,16 +873,186 @@ pub(crate) fn mle_at(evals: &[Gf128], point: &[Gf128]) -> Gf128 {
     cur[0]
 }
 
+/// What the two kernels below ([`deep_partial_evals`], [`add_eq_claims`])
+/// are made of: sums `Σ a·b` over GF(2^128), reduced once, in which one
+/// factor of each product is read from a table prepared once ([`Factor`])
+/// and the other stays in registers for several products ([`Loaded`]).
+///
+/// On aarch64 with PMULL a product is Karatsuba's three carryless
+/// multiplications (`lo·lo`, `hi·hi`, `(lo ^ hi)·(lo ^ hi)`): the table
+/// stores its factor's `lo ^ hi`, and the other factor's is computed once
+/// for all its products. The three partial sums are recombined and reduced
+/// once per sum, so each result is the field element that reduced products
+/// give. The field crate's `Gf128PreparedAcc` takes four multiplications
+/// per product, and these kernels run at the rate of the multiplier (a
+/// P-core of an Apple M5 Pro: 0.35 ns per product here against 0.46,
+/// `bench_lane_kernels`).
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+mod sums {
+    use super::Gf128;
+    use ::field::gf128::neon::{pmull_hi, pmull_lo, reduce_256};
+    use core::arch::aarch64::{
+        uint64x2_t, vdupq_n_u64, veorq_u64, vextq_u64, vgetq_lane_u64, vld1q_u64, vmull_p64,
+        vreinterpretq_u64_p128, vst1q_u64,
+    };
+
+    /// A table entry: an element and its `lo ^ hi` (24 bytes).
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub(super) struct Factor {
+        words: [u64; 2],
+        cross: u64,
+    }
+
+    impl Factor {
+        #[inline(always)]
+        pub(super) fn new(value: Gf128) -> Self {
+            Self {
+                words: [value.lo, value.hi],
+                cross: value.lo ^ value.hi,
+            }
+        }
+    }
+
+    /// An element in registers, with its `lo ^ hi` (in the low lane).
+    #[derive(Clone, Copy)]
+    pub(super) struct Loaded {
+        value: uint64x2_t,
+        cross: uint64x2_t,
+    }
+
+    impl Loaded {
+        #[inline(always)]
+        pub(super) fn new(value: &Gf128) -> Self {
+            // SAFETY: NEON is enabled under this module's `cfg`; the two
+            // words are read from an array of two `u64`s.
+            unsafe {
+                let value = vld1q_u64([value.lo, value.hi].as_ptr());
+                Self {
+                    value,
+                    cross: veorq_u64(value, vextq_u64::<1>(value, value)),
+                }
+            }
+        }
+    }
+
+    /// An unreduced sum of products: Karatsuba's three partial sums.
+    #[derive(Clone, Copy)]
+    pub(super) struct Sum {
+        low: uint64x2_t,
+        high: uint64x2_t,
+        cross: uint64x2_t,
+    }
+
+    impl Sum {
+        #[inline(always)]
+        pub(super) fn zero() -> Self {
+            // SAFETY: NEON is enabled under this module's `cfg`.
+            let zero = unsafe { vdupq_n_u64(0) };
+            Self {
+                low: zero,
+                high: zero,
+                cross: zero,
+            }
+        }
+
+        /// `self += a·b`.
+        #[inline(always)]
+        pub(super) fn add(&mut self, a: &Loaded, b: &Factor) {
+            // SAFETY: NEON and PMULL are enabled under this module's `cfg`;
+            // the load reads the two `u64`s of `b.words`.
+            unsafe {
+                let words = vld1q_u64(b.words.as_ptr());
+                self.low = veorq_u64(self.low, pmull_lo(a.value, words));
+                self.high = veorq_u64(self.high, pmull_hi(a.value, words));
+                self.cross = veorq_u64(
+                    self.cross,
+                    vreinterpretq_u64_p128(vmull_p64(vgetq_lane_u64::<0>(a.cross), b.cross)),
+                );
+            }
+        }
+
+        /// The sum as a field element: with `mid = cross ^ low ^ high`, the
+        /// 256-bit product `low ^ mid·X^64 ^ high·X^128`, reduced.
+        #[inline(always)]
+        pub(super) fn reduce(self) -> Gf128 {
+            // SAFETY: NEON and PMULL are enabled under this module's `cfg`;
+            // the store writes the two `u64`s of `out`.
+            unsafe {
+                let zero = vdupq_n_u64(0);
+                let mid = veorq_u64(self.cross, veorq_u64(self.low, self.high));
+                let low = veorq_u64(self.low, vextq_u64::<1>(zero, mid));
+                let high = veorq_u64(self.high, vextq_u64::<1>(mid, zero));
+                let mut out = [0u64; 2];
+                vst1q_u64(out.as_mut_ptr(), reduce_256(low, high));
+                Gf128::new(out[0], out[1])
+            }
+        }
+    }
+}
+
+/// [`sums`] without PMULL: the field crate's prepared multiplier and its
+/// accumulator.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+mod sums {
+    use super::{Gf128, Gf128PreparedAcc, PreparedGf128Mul};
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Factor(PreparedGf128Mul);
+
+    impl Factor {
+        #[inline(always)]
+        pub(super) fn new(value: Gf128) -> Self {
+            Self(PreparedGf128Mul::new(value))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Loaded(Gf128);
+
+    impl Loaded {
+        #[inline(always)]
+        pub(super) fn new(value: &Gf128) -> Self {
+            Self(*value)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Sum(Gf128PreparedAcc);
+
+    impl Sum {
+        #[inline(always)]
+        pub(super) fn zero() -> Self {
+            Self(Gf128PreparedAcc::zero())
+        }
+
+        #[inline(always)]
+        pub(super) fn add(&mut self, a: &Loaded, b: &Factor) {
+            self.0.add_mul(&a.0, &b.0);
+        }
+
+        #[inline(always)]
+        pub(super) fn reduce(self) -> Gf128 {
+            self.0.reduce()
+        }
+    }
+}
+
+use sums::{Factor, Loaded, Sum};
+
 /// Variables of the inner block of [`deep_partial_evals`]: its `eq` table
-/// is split there, and a block (`2^7` columns times the lanes, 32 KiB at 16
-/// lanes) and the block's prepared weights stay in a core's L1.
-const DEEP_LO_VARS: usize = 7;
+/// is split there. A block (`2^8` columns times the lanes, 64 KiB at 16
+/// lanes) and the block's factors (37 KiB at six points) stay in the L1 of
+/// a P-core of an Apple M5 Pro; measured there on all cores
+/// (`bench_deep_kernels`), `2^8` columns are 5 to 10 % faster than `2^7` and
+/// as fast as `2^9` from `2^19` elements on.
+const DEEP_LO_VARS: usize = 8;
 
 /// Below this many elements the kernels below stay on one thread.
 const DEEP_PAR_MIN: usize = 1 << 14;
 
-/// Points whose accumulators [`deep_partial_evals`] keeps in registers at
-/// once (two NEON registers each).
+/// Points whose sums [`deep_partial_evals`] keeps in registers at once
+/// (three NEON registers each).
 const DEEP_GROUP: usize = 8;
 
 /// Elements from which [`deep_partial_evals`] and [`add_eq_claims`] run on
@@ -869,24 +1078,27 @@ fn deep_use_all_cores(len: usize) -> bool {
 
 /// `Σ_c x_c·w_{c,j}` over one lane of one block, for `G` points: `rows` are
 /// the block's rows (`lanes` elements each), `weights` the prepared weights
-/// `[c][j]` of the `G` points (`stride` apart per column). One read of each
-/// element serves the `G` points, whose accumulators stay in registers.
+/// `[c][j]` of the `G` points (`stride` apart per column), from the first
+/// of the `G` points on: when that is not a column's first point, the last
+/// column's chunk is short, and still holds the `G` weights. One read of
+/// each element serves the `G` points, whose accumulators stay in registers.
 #[inline(always)]
 fn lane_sums<const G: usize>(
     rows: &[Gf128],
     lanes: usize,
     lane: usize,
-    weights: &[PreparedGf128Mul],
+    weights: &[Factor],
     stride: usize,
 ) -> [Gf128; G] {
-    let mut acc = [Gf128PreparedAcc::zero(); G];
-    for (row, w) in rows.chunks_exact(lanes).zip(weights.chunks_exact(stride)) {
-        let x = row[lane];
+    let mut acc = [Sum::zero(); G];
+    debug_assert_eq!(weights.chunks(stride).len(), rows.len() / lanes);
+    for (row, w) in rows.chunks_exact(lanes).zip(weights.chunks(stride)) {
+        let x = Loaded::new(&row[lane]);
         for (a, p) in acc.iter_mut().zip(&w[..G]) {
-            a.add_mul(&x, p);
+            a.add(&x, p);
         }
     }
-    acc.map(Gf128PreparedAcc::reduce)
+    acc.map(Sum::reduce)
 }
 
 /// For every point `i`, the lane vector
@@ -896,7 +1108,7 @@ fn lane_sums<const G: usize>(
 ///
 /// One pass over `f`, `m` products per element. The `eq` tables are split
 /// after [`DEEP_LO_VARS`] variables: the low factors are prepared once
-/// ([`PreparedGf128Mul`], reused by every block), each block of `2^7`
+/// ([`Factor`], reused by every block), each block of `2^7`
 /// columns is summed lane by lane against them with the points'
 /// accumulators in registers ([`lane_sums`]), and each block's sums are
 /// scaled by the high factors.
@@ -933,17 +1145,22 @@ fn deep_partial_evals_with(
     let eq_lo: Vec<Vec<Gf128>> = tails.iter().map(|t| build_eq_table(&t[..d_lo])).collect();
     let mut prepared = Vec::with_capacity(m << d_lo);
     for c in 0..1usize << d_lo {
-        prepared.extend(eq_lo.iter().map(|eq| PreparedGf128Mul::new(eq[c])));
+        prepared.extend(eq_lo.iter().map(|eq| Factor::new(eq[c])));
     }
     let eq_hi: Vec<Vec<Gf128>> = tails.iter().map(|t| build_eq_table(&t[d_lo..])).collect();
     let block = lanes << d_lo;
     let width = m * lanes;
     // Adds block `h`'s contribution to `outer` (`[i][lane]`, unreduced).
+    // The points in groups of at most `DEEP_GROUP`, of sizes as equal as
+    // can be (nine points are five and four, not eight and one: a group
+    // costs a read of the block, and one point alone has the cost of its
+    // products not shared).
+    let groups = m.div_ceil(DEEP_GROUP);
     let body = |h: usize, outer: &mut [Gf128Product]| {
         let rows = &f[h * block..(h + 1) * block];
         let mut g0 = 0;
-        while g0 < m {
-            let g = (m - g0).min(DEEP_GROUP);
+        for group in 0..groups {
+            let g = m / groups + usize::from(group < m % groups);
             let weights = &prepared[g0..];
             for lane in 0..lanes {
                 let mut sums = [Gf128::ZERO; DEEP_GROUP];
@@ -1002,13 +1219,16 @@ fn deep_partial_evals_with(
         .collect()
 }
 
-/// Variables of the inner block of [`add_eq_claims`].
-const ADD_LO_VARS: usize = 10;
+/// Variables of the inner block of [`add_eq_claims`]: its low factors (74
+/// KiB at six points) stay in a P-core's L1. Measured with
+/// `bench_deep_kernels`: the fastest split up to `2^19` elements, where a
+/// level's basis is, and within 5 % of the best above.
+const ADD_LO_VARS: usize = 9;
 
 /// `basis[x] += Σ_i γ_i · eq(point_i, x)`, in one pass: the `eq` tables are
-/// split after [`ADD_LO_VARS`] variables, each block's `m` coefficients
-/// `γ_i·eq_hi_i(h)` prepared once and applied to the low tables (`m`
-/// products per element, one reduction).
+/// split after [`ADD_LO_VARS`] variables, the low tables prepared once
+/// ([`Factor`]) and each block's `m` coefficients `γ_i·eq_hi_i(h)` loaded
+/// once and applied to them (`m` products per element, one reduction).
 pub(crate) fn add_eq_claims(basis: &mut [Gf128], points: &[&[Gf128]], gammas: &[Gf128]) {
     if deep_use_all_cores(basis.len()) {
         crate::all_core_pool().install(|| add_eq_claims_with(basis, points, gammas, ADD_LO_VARS));
@@ -1027,10 +1247,11 @@ fn add_eq_claims_with(basis: &mut [Gf128], points: &[&[Gf128]], gammas: &[Gf128]
     let n = basis.len().trailing_zeros() as usize;
     assert!(points.iter().all(|p| p.len() == n), "claim point arity");
     let lo = n.min(lo_vars);
-    let mut eq_lo_t = vec![Gf128::ZERO; m << lo];
+    // Low factors, `[c][i]`: one element's `m` factors adjacent.
+    let mut eq_lo_t = vec![Factor::new(Gf128::ZERO); m << lo];
     for (i, p) in points.iter().enumerate() {
         for (c, v) in build_eq_table(&p[..lo]).into_iter().enumerate() {
-            eq_lo_t[c * m + i] = v;
+            eq_lo_t[c * m + i] = Factor::new(v);
         }
     }
     let eq_hi: Vec<Vec<Gf128>> = points
@@ -1044,12 +1265,11 @@ fn add_eq_claims_with(basis: &mut [Gf128], points: &[&[Gf128]], gammas: &[Gf128]
         })
         .collect();
     let body = |h: usize, chunk: &mut [Gf128]| {
-        let coeffs: Vec<PreparedGf128Mul> =
-            eq_hi.iter().map(|e| PreparedGf128Mul::new(e[h])).collect();
+        let coeffs: Vec<Loaded> = eq_hi.iter().map(|e| Loaded::new(&e[h])).collect();
         for (slot, w) in chunk.iter_mut().zip(eq_lo_t.chunks_exact(m)) {
-            let mut acc = Gf128PreparedAcc::zero();
-            for (e, c) in w.iter().zip(&coeffs) {
-                acc.add_mul(e, c);
+            let mut acc = Sum::zero();
+            for (c, e) in coeffs.iter().zip(w) {
+                acc.add(c, e);
             }
             *slot += acc.reduce();
         }
@@ -1145,7 +1365,7 @@ impl DeepProver {
                 out.push(p0);
                 entering.push(p0);
             }
-            let diff: Vec<Gf128> = w.chunks_exact(2).map(|c| c[0] + c[1]).collect();
+            let diff: Vec<Gf128> = w.as_chunks::<2>().0.iter().map(|c| c[0] + c[1]).collect();
             let s = mle_at(&diff, rest);
             challenger.observe_f128(s);
             out.push(s);
@@ -1945,6 +2165,11 @@ mod tests {
             (16, 4, 2),
             (9, 9, 2),
             (14, 0, 3),
+            // More points than one group of accumulators ([`DEEP_GROUP`]).
+            (12, 4, 9),
+            (13, 3, 12),
+            (16, 4, 17),
+            (6, 2, 11),
         ] {
             let f = rng_vec(n as u64 * 31 + k as u64, 1 << n);
             let points: Vec<Vec<Gf128>> = (0..m).map(|i| rng_vec(1000 + i as u64, n)).collect();
@@ -1983,6 +2208,89 @@ mod tests {
         prove_and_verify_with(m, target, |_, _| {}, tamper).1
     }
 
+    /// A statement under the ladder of `m` bits: configs, a committed
+    /// witness, a basis and their inner product.
+    struct Fixture {
+        prover: ProverConfig,
+        verifier: VerifierConfig,
+        log_n: usize,
+        witness: Vec<Gf128>,
+        basis: Vec<Gf128>,
+        target: Gf128,
+        data: crate::pcs::commit::ProverData,
+    }
+
+    impl Fixture {
+        /// The ladder of `m` bits with its configs edited by `edit` (the
+        /// same edit on both sides).
+        fn new(
+            m: usize,
+            target: usize,
+            edit: impl Fn(&mut Vec<usize>, &mut Vec<Vec<usize>>),
+        ) -> Self {
+            let security = test_ladder(m, target);
+            let (mut prover, mut verifier) = security.to_prover_verifier_configs().unwrap();
+            edit(&mut prover.ood_samples, &mut prover.deep_points);
+            edit(&mut verifier.ood_samples, &mut verifier.deep_points);
+            let log_n = m - 7;
+            let witness = rng_vec(m as u64, 1 << log_n);
+            let basis = rng_vec(m as u64 + 1, 1 << log_n);
+            let target_value = witness
+                .iter()
+                .zip(&basis)
+                .fold(Gf128::ZERO, |a, (&f, &b)| a + f * b);
+            let params = PcsParams {
+                m,
+                log_inv_rate: security.levels[0].log_inv_rate,
+                log_batch_size: security.initial_k,
+                profile: LigeritoProfile::Fast,
+                merkle_hash: HashKind::Sha256,
+            };
+            let (_, data) = commit(&witness, &params);
+            Self {
+                prover,
+                verifier,
+                log_n,
+                witness,
+                basis,
+                target: target_value,
+                data,
+            }
+        }
+
+        fn prove(&self) -> LigeritoProof {
+            let mut pc = FsChallenger::new(b"beep-test");
+            recursive_prover_with_basis_beep(
+                &self.prover,
+                &self.witness[..],
+                self.basis.clone(),
+                self.target,
+                &self.data.codeword,
+                &self.data.merkle_tree,
+                None,
+                &mut pc,
+            )
+        }
+
+        fn verify(&self, proof: &LigeritoProof) -> bool {
+            let mut vc = FsChallenger::new(b"beep-test");
+            let root = *self.data.merkle_tree.last().unwrap();
+            recursive_verifier_with_basis_succinct_beep(
+                &self.verifier,
+                proof,
+                self.log_n,
+                self.target,
+                &root,
+                |ris, yr_log_n| {
+                    let partial = partial_eval_lsb(&self.basis, ris);
+                    assert_eq!(partial.len(), 1 << yr_log_n);
+                    partial
+                },
+                &mut vc,
+            )
+        }
+    }
+
     /// Prove and verify under the ladder of `m` bits with its configs
     /// edited by `edit` (the same edit on both sides), the proof edited by
     /// `tamper`: the honest proof and whether the edited one verifies.
@@ -1992,53 +2300,11 @@ mod tests {
         edit: impl Fn(&mut Vec<usize>, &mut Vec<Vec<usize>>),
         tamper: impl Fn(&mut LigeritoProof),
     ) -> (LigeritoProof, bool) {
-        let security = test_ladder(m, target);
-        let (mut prover, mut verifier) = security.to_prover_verifier_configs().unwrap();
-        edit(&mut prover.ood_samples, &mut prover.deep_points);
-        edit(&mut verifier.ood_samples, &mut verifier.deep_points);
-        let log_n = m - 7;
-        let witness = rng_vec(m as u64, 1 << log_n);
-        let basis = rng_vec(m as u64 + 1, 1 << log_n);
-        let target_value = witness
-            .iter()
-            .zip(&basis)
-            .fold(Gf128::ZERO, |a, (&f, &b)| a + f * b);
-        let params = PcsParams {
-            m,
-            log_inv_rate: security.levels[0].log_inv_rate,
-            log_batch_size: security.initial_k,
-            profile: LigeritoProfile::Fast,
-            merkle_hash: HashKind::Sha256,
-        };
-        let (_, data) = commit(&witness, &params);
-        let mut pc = FsChallenger::new(b"beep-test");
-        let mut proof = recursive_prover_with_basis_beep(
-            &prover,
-            &witness[..],
-            basis.clone(),
-            target_value,
-            &data.codeword,
-            &data.merkle_tree,
-            None,
-            &mut pc,
-        );
-        let honest = proof.clone();
+        let fixture = Fixture::new(m, target, edit);
+        let honest = fixture.prove();
+        let mut proof = honest.clone();
         tamper(&mut proof);
-        let mut vc = FsChallenger::new(b"beep-test");
-        let root = *data.merkle_tree.last().unwrap();
-        let ok = recursive_verifier_with_basis_succinct_beep(
-            &verifier,
-            &proof,
-            log_n,
-            target_value,
-            &root,
-            |ris, yr_log_n| {
-                let partial = partial_eval_lsb(&basis, ris);
-                assert_eq!(partial.len(), 1 << yr_log_n);
-                partial
-            },
-            &mut vc,
-        );
+        let ok = fixture.verify(&proof);
         (honest, ok)
     }
 
@@ -2076,6 +2342,9 @@ mod tests {
                 ([2, 2, 6, 6], [5, 5, 5]),
                 ([6, 6, 6, 6], [1, 1, 5]),
                 ([1, 6, 6, 6], [2, 3, 3]),
+                // More points than one group of the DEEP pass (8).
+                ([2, 9, 9, 11], [1, 9, 10]),
+                ([17, 17, 17, 17], [9, 9, 9]),
             ] {
                 let (_, ok) = prove_and_verify_with(m, 100, schedule(points, later), |_| {});
                 assert!(ok, "m = {m}, {points:?} then {later:?}");
@@ -2150,6 +2419,267 @@ mod tests {
         let mut johnson = test_ladder(20, 100);
         johnson.levels[0].regime = SoundnessRegime::JohnsonOod;
         assert!(johnson.validate().is_err());
+    }
+
+    /// Every single change of a proof is rejected, and none makes the
+    /// verifier panic: each DEEP value, sumcheck coefficient, nonce, root
+    /// and `yr` entry, one element and one hash of every opening, and
+    /// every vector one entry shorter or longer. Under the ladder's own
+    /// schedule and under one whose points enter at every fold.
+    #[test]
+    fn every_single_change_is_rejected() {
+        type Edit = Box<dyn Fn(&mut LigeritoProof)>;
+        let one = Gf128::ONE;
+        for (m, entering) in [(20usize, false), (21, true)] {
+            let fixture = if entering {
+                Fixture::new(m, 100, schedule([1, 2, 3, 6], [1, 2, 5]))
+            } else {
+                Fixture::new(m, 100, |_, _| {})
+            };
+            let honest = fixture.prove();
+            assert!(fixture.verify(&honest));
+            let mut edits: Vec<(String, Edit)> = Vec::new();
+            for i in 0..honest.ood_values.len() {
+                edits.push((
+                    format!("DEEP value {i}"),
+                    Box::new(move |p| p.ood_values[i] += one),
+                ));
+            }
+            for i in 0..honest.ood_values.len() - 1 {
+                if honest.ood_values[i] != honest.ood_values[i + 1] {
+                    edits.push((
+                        format!("DEEP values {i} and {} swapped", i + 1),
+                        Box::new(move |p| p.ood_values.swap(i, i + 1)),
+                    ));
+                }
+            }
+            for i in 0..honest.sumcheck_transcript.len() {
+                // The message after the last fold is absorbed (the changed
+                // transcript moves the last queries), like every other.
+                edits.push((
+                    format!("u_0 of message {i}"),
+                    Box::new(move |p| {
+                        p.sumcheck_transcript[i].u_0 += one;
+                    }),
+                ));
+                edits.push((
+                    format!("u_2 of message {i}"),
+                    Box::new(move |p| {
+                        p.sumcheck_transcript[i].u_2 += one;
+                    }),
+                ));
+            }
+            for i in 0..honest.fold_grinding_nonces.len() {
+                edits.push((
+                    format!("fold nonce {i}"),
+                    Box::new(move |p| {
+                        p.fold_grinding_nonces[i] ^= 1;
+                    }),
+                ));
+            }
+            for i in 0..honest.grinding_nonces.len() {
+                edits.push((
+                    format!("query nonce {i}"),
+                    Box::new(move |p| {
+                        p.grinding_nonces[i] ^= 1;
+                    }),
+                ));
+            }
+            for i in 0..honest.final_proof.yr.len() {
+                edits.push((
+                    format!("yr[{i}]"),
+                    Box::new(move |p| p.final_proof.yr[i] += one),
+                ));
+            }
+            edits.push(("initial root".into(), Box::new(|p| p.initial_root[0] ^= 1)));
+            for i in 0..honest.recursive_roots.len() {
+                edits.push((
+                    format!("root {i}"),
+                    Box::new(move |p| p.recursive_roots[i][31] ^= 1),
+                ));
+            }
+            // The openings: level 0's, the recursive ones, the last.
+            let openings = honest.recursive_proofs.len() + 2;
+            fn opening(
+                p: &mut LigeritoProof,
+                which: usize,
+            ) -> (&mut Vec<Vec<Gf128>>, &mut Vec<Hash>) {
+                if which == 0 {
+                    (
+                        &mut p.initial_proof.opened_rows,
+                        &mut p.initial_proof.merkle_proof,
+                    )
+                } else if which <= p.recursive_proofs.len() {
+                    let r = &mut p.recursive_proofs[which - 1];
+                    (&mut r.opened_rows, &mut r.merkle_proof)
+                } else {
+                    (
+                        &mut p.final_proof.opened_rows,
+                        &mut p.final_proof.merkle_proof,
+                    )
+                }
+            }
+            for which in 0..openings {
+                edits.push((
+                    format!("opening {which}: an element"),
+                    Box::new(move |p| {
+                        let (rows, _) = opening(p, which);
+                        let (r, c) = (rows.len() / 2, rows[0].len() - 1);
+                        rows[r][c] += one;
+                    }),
+                ));
+                edits.push((
+                    format!("opening {which}: a hash"),
+                    Box::new(move |p| {
+                        let (_, hashes) = opening(p, which);
+                        let h = hashes.len() / 2;
+                        hashes[h][7] ^= 0x80;
+                    }),
+                ));
+                edits.push((
+                    format!("opening {which}: a row less"),
+                    Box::new(move |p| {
+                        opening(p, which).0.pop();
+                    }),
+                ));
+                edits.push((
+                    format!("opening {which}: a row more"),
+                    Box::new(move |p| {
+                        let (rows, _) = opening(p, which);
+                        let row = rows[0].clone();
+                        rows.push(row);
+                    }),
+                ));
+                edits.push((
+                    format!("opening {which}: a short row"),
+                    Box::new(move |p| {
+                        opening(p, which).0[0].pop();
+                    }),
+                ));
+                edits.push((
+                    format!("opening {which}: a hash less"),
+                    Box::new(move |p| {
+                        opening(p, which).1.pop();
+                    }),
+                ));
+                edits.push((
+                    format!("opening {which}: two rows swapped"),
+                    Box::new(move |p| {
+                        let (rows, _) = opening(p, which);
+                        if rows[0] != rows[1] {
+                            rows.swap(0, 1);
+                        } else {
+                            rows[0][0] += Gf128::ONE;
+                        }
+                    }),
+                ));
+            }
+            // Vectors one entry shorter or longer.
+            edits.push((
+                "a DEEP value less".into(),
+                Box::new(|p| p.ood_values.truncate(p.ood_values.len() - 1)),
+            ));
+            edits.push((
+                "a DEEP value more".into(),
+                Box::new(|p| p.ood_values.push(Gf128::ZERO)),
+            ));
+            edits.push(("no DEEP values".into(), Box::new(|p| p.ood_values.clear())));
+            edits.push((
+                "a message less".into(),
+                Box::new(|p| {
+                    p.sumcheck_transcript
+                        .truncate(p.sumcheck_transcript.len() - 1)
+                }),
+            ));
+            edits.push((
+                "a message more".into(),
+                Box::new(|p| {
+                    let last = *p.sumcheck_transcript.last().unwrap();
+                    p.sumcheck_transcript.push(last);
+                }),
+            ));
+            edits.push((
+                "a fold nonce less".into(),
+                Box::new(|p| {
+                    p.fold_grinding_nonces
+                        .truncate(p.fold_grinding_nonces.len() - 1);
+                }),
+            ));
+            edits.push((
+                "a fold nonce more".into(),
+                Box::new(|p| p.fold_grinding_nonces.push(0)),
+            ));
+            edits.push((
+                "a query nonce less".into(),
+                Box::new(|p| p.grinding_nonces.truncate(p.grinding_nonces.len() - 1)),
+            ));
+            edits.push((
+                "a query nonce more".into(),
+                Box::new(|p| p.grinding_nonces.push(0)),
+            ));
+            edits.push((
+                "a root less".into(),
+                Box::new(|p| p.recursive_roots.truncate(p.recursive_roots.len() - 1)),
+            ));
+            edits.push((
+                "a root more".into(),
+                Box::new(|p| p.recursive_roots.push([0; 32])),
+            ));
+            edits.push((
+                "a recursive opening less".into(),
+                Box::new(|p| {
+                    p.recursive_proofs.truncate(p.recursive_proofs.len() - 1);
+                }),
+            ));
+            edits.push((
+                "a recursive opening more".into(),
+                Box::new(|p| {
+                    let last = p.initial_proof.clone();
+                    p.recursive_proofs.push(last);
+                }),
+            ));
+            edits.push((
+                "yr one entry shorter".into(),
+                Box::new(|p| p.final_proof.yr.truncate(p.final_proof.yr.len() - 1)),
+            ));
+            edits.push((
+                "yr twice as long".into(),
+                Box::new(|p| {
+                    let yr = p.final_proof.yr.clone();
+                    p.final_proof.yr.extend(yr);
+                }),
+            ));
+            edits.push(("yr empty".into(), Box::new(|p| p.final_proof.yr.clear())));
+            assert!(edits.len() > 150, "{} edits", edits.len());
+            for (what, edit) in &edits {
+                let mut proof = honest.clone();
+                edit(&mut proof);
+                assert!(proof != honest, "m = {m}: {what} changes nothing");
+                assert!(!fixture.verify(&proof), "m = {m}: {what} accepted");
+            }
+        }
+    }
+
+    /// Validation checks a BEEP level on its recomputed bits: one query
+    /// fewer at level 0 leaves the declared query bits within the
+    /// tolerance of the recomputed ones, and the level below its target.
+    #[test]
+    fn validation_checks_the_recomputed_bits() {
+        let honest = beep_ladder(28, 1, 4, 3, 5, 100, 16, "blake3").unwrap();
+        honest.validate().unwrap();
+        let mut short = honest.clone();
+        short.levels[0].queries -= 1;
+        let l0 = &short.levels[0];
+        let bits = beep_level_bits_of(l0, 128.0).unwrap();
+        assert!((bits.query_bits - l0.expected_eps_query_bits).abs() < 0.6);
+        assert!(bits.query_bits + (l0.grinding_bits as f64) < 100.0);
+        let error = short.validate().unwrap_err();
+        assert!(error.contains("query round"), "{error}");
+        // The query round counts the batching challenges drawn with it.
+        let miss = 169.0 * paper_per_query_bits(1, 0.001);
+        let round = query_round_bits(1, 0.001, 169, 128.0);
+        assert!(round < miss && miss - round < 1e-9);
+        assert!((query_round_bits(1, 0.001, 1000, 128.0) - (128.0 - 11f64.log2())).abs() < 1e-9);
     }
 
     #[test]
@@ -2300,6 +2830,27 @@ mod tests {
 mod print_ladders {
     use super::*;
 
+    /// The time [`beep_ladder`] and a validation of its ladder take.
+    /// `cargo test --release -p flock-core --lib time_beep_ladders -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn time_beep_ladders() {
+        for m in [20usize, 28, 35] {
+            let t = std::time::Instant::now();
+            let cfg = beep_ladder(m, 1, 4, 3, 5, 100, 16, "blake3").unwrap();
+            let solve = t.elapsed().as_secs_f64() * 1e3;
+            let t = std::time::Instant::now();
+            for _ in 0..10 {
+                cfg.validate().unwrap();
+            }
+            let validate = t.elapsed().as_secs_f64() * 1e2;
+            println!(
+                "m={m}: beep_ladder {solve:.2} ms ({} levels), validate {validate:.3} ms",
+                cfg.levels.len()
+            );
+        }
+    }
+
     /// `cargo test --release -p flock-core --lib print_beep_ladders -- --ignored --nocapture`
     ///
     /// Also prints one `LEVEL` line per level of the ladders at rates 1/2
@@ -2435,6 +2986,69 @@ mod kernel_bench {
             println!(
                 "log_n={log_n:2} k={k} m={m} (median): deep 6 threads {:.3} ms, all cores {:.3} ms | add 6 threads {:.3} ms, all cores {:.3} ms",
                 best[0], best[1], best[2], best[3]
+            );
+        }
+    }
+
+    /// One block of the DEEP pass (2^7 columns of 16 lanes, in L1) on one
+    /// thread: nanoseconds per product of [`lane_sums`] and of the same
+    /// loop on the field crate's [`Gf128PreparedAcc`] (four PMULL per
+    /// product), whose sums it must equal.
+    /// `cargo test --release -p flock-core --lib bench_lane_kernels -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_lane_kernels() {
+        #[inline(always)]
+        fn prepared<const G: usize>(
+            rows: &[Gf128],
+            lanes: usize,
+            lane: usize,
+            weights: &[PreparedGf128Mul],
+            stride: usize,
+        ) -> [Gf128; G] {
+            let mut acc = [Gf128PreparedAcc::zero(); G];
+            for (row, w) in rows.chunks_exact(lanes).zip(weights.chunks(stride)) {
+                let x = row[lane];
+                for (a, p) in acc.iter_mut().zip(&w[..G]) {
+                    a.add_mul(&x, p);
+                }
+            }
+            acc.map(Gf128PreparedAcc::reduce)
+        }
+        const LANES: usize = 16;
+        const COLS: usize = 128;
+        let rows = rng_vec(3, LANES * COLS);
+        for g in [1usize, 4, 6, 8] {
+            let table = rng_vec(7 + g as u64, COLS * g);
+            let old: Vec<PreparedGf128Mul> =
+                table.iter().map(|&w| PreparedGf128Mul::new(w)).collect();
+            let new: Vec<Factor> = table.iter().map(|&w| Factor::new(w)).collect();
+            macro_rules! run {
+                ($f:ident, $w:expr) => {{
+                    let mut out = vec![Gf128::ZERO; LANES * g];
+                    let mut best = f64::INFINITY;
+                    for _ in 0..4000 {
+                        let t = std::time::Instant::now();
+                        for lane in 0..LANES {
+                            let slot = &mut out[lane * g..][..g];
+                            match g {
+                                1 => slot.copy_from_slice(&$f::<1>(&rows, LANES, lane, $w, g)),
+                                4 => slot.copy_from_slice(&$f::<4>(&rows, LANES, lane, $w, g)),
+                                6 => slot.copy_from_slice(&$f::<6>(&rows, LANES, lane, $w, g)),
+                                _ => slot.copy_from_slice(&$f::<8>(&rows, LANES, lane, $w, g)),
+                            }
+                        }
+                        best = best.min(t.elapsed().as_secs_f64() * 1e9);
+                        std::hint::black_box(&out);
+                    }
+                    (best / (LANES * COLS * g) as f64, out)
+                }};
+            }
+            let (before, a) = run!(prepared, &old);
+            let (now, b) = run!(lane_sums, &new);
+            assert_eq!(a, b, "the two kernels agree");
+            println!(
+                "{g} points: lane_sums {now:.3} ns/product, Gf128PreparedAcc {before:.3} ns/product"
             );
         }
     }
