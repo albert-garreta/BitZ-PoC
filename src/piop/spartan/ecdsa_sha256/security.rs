@@ -230,6 +230,9 @@ impl Sha256EcdsaSecurity {
                 Ok(OodRoundParams {
                     grinding_bits: work,
                     extension: ligerito.extension(),
+                    // A BEEP ladder has no atomic work plan, so none gets
+                    // this far (`GrindingPlan::resolve` below refuses it).
+                    deep: None,
                 })
             })
             .transpose()?;

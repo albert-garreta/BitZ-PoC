@@ -272,7 +272,15 @@ impl IopSecurityParams {
     /// decoding) leaves the round off; otherwise the grinding topping it up
     /// to the target is derived under the usual economic cap and the term
     /// `step0:ood-draw` joins the accounting.
-    pub fn adopt_ood_round(&mut self, ood_bits: Option<f64>) -> Result<(), ProfileError> {
+    ///
+    /// `deep` is the round's shape when the ladder is a BEEP ladder
+    /// ([`crate::ligerito_flock::DeepRoundShape`]): the round then draws
+    /// level 0's DEEP points, and `ood_bits` are that level's sampling bits.
+    pub fn adopt_ood_round(
+        &mut self,
+        ood_bits: Option<f64>,
+        deep: Option<crate::ligerito_flock::DeepRoundShape>,
+    ) -> Result<(), ProfileError> {
         self.accounting
             .terms
             .retain(|term| term.name != "step0:ood-draw");
@@ -295,7 +303,7 @@ impl IopSecurityParams {
             grinding_bits,
             floor: false,
         });
-        self.ood = Some(OodRoundParams { grinding_bits, extension: false });
+        self.ood = Some(OodRoundParams { grinding_bits, extension: false, deep });
         Ok(())
     }
 }

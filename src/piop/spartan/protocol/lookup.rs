@@ -554,7 +554,7 @@ impl LookupProof {
         (self.logup.payload_elements() + 3 * self.merge.round_polynomials.len()) * 16
             + 8 * (1 + self.piop_nonces.len())
             + 32
-            + self.multiplicity_ood.map_or(0, |round| 16 + 8 * usize::from(round.nonce.is_some()))
+            + self.multiplicity_ood.as_ref().map_or(0, |round| 16 + 8 * usize::from(round.nonce.is_some()))
             + self.multiplicity_gkr.narg_string.len()
             + self.multiplicity_gkr.hints.len()
             + 16 * (2 * joint.sumcheck_rounds.len() + 1)

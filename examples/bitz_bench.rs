@@ -199,7 +199,7 @@ fn main() {
         );
         proof_digest = Some(digest);
         let total = encoded.len();
-        let ood = proof.ood.map_or(0, |round| 16 + round.nonce.map_or(0, |_| 8));
+        let ood = proof.ood.as_ref().map_or(0, |round| round.payload_bytes());
         sizes = (
             proof.transcript.narg_string.len(),
             proof.transcript.hints.len(),

@@ -20,6 +20,9 @@
 //!    opening's target and root) the verifier draws `m_k` points
 //!    `z_1, …, z_{m_k} ∈ F^μ` (`μ` the level message's variable count), and
 //!    the prover answers `b_i = MLE(f)(z_i)` for the first `m_1` of them.
+//!    Level 0's samples can also be the caller's, made right after the
+//!    commitment and before the claim that is opened exists
+//!    ([`EarlyClaim`]): they then bind the commitment as well.
 //! 2. Fold `j` of the level's `k` uses the first `m_j` points
 //!    (`m_1 ≤ … ≤ m_k`, the level's `deep_points`). Next to the sumcheck
 //!    message, the prover sends for each point `i` the slope
@@ -93,7 +96,8 @@
 //! order (level 0's `m_1` answers, then for each of its folds a slope per
 //! point already in the chain and a value and a slope per point that
 //! enters, then level 1's answers, …), `Σ_ℓ (m_{ℓ,1} + … + m_{ℓ,k} + m_{ℓ,k})`
-//! values in all ([`deep_value_count`]).
+//! values in all ([`deep_value_count`]); with an [`EarlyClaim`] level 0's
+//! answers are the caller's and are not among them.
 
 use super::*;
 use crate::field::Gf128Product;
@@ -140,9 +144,10 @@ pub struct BeepLevelBits {
     pub list_size: f64,
     /// `δ·n` with `δ = 1 − √ρ − η`.
     pub delta_n: f64,
-    /// The round with the DEEP samples (`κ'_1` of `t:beep_codeswitch`; at
-    /// level 0 its term `L²ε_0/2` is kept although `t:beep_soundness` does
-    /// not need it).
+    /// The round with the DEEP samples (`κ'_1` of `t:beep_codeswitch`). At
+    /// level 0 its term `L²ε_0/2` is the binding of the commitment when the
+    /// level's samples are made ahead of the opening ([`EarlyClaim`]);
+    /// `t:beep_soundness` does not need it otherwise, and it is kept.
     pub sample_bits: f64,
     /// Each fold round, before its proof of work.
     pub fold_bits: f64,
@@ -814,13 +819,27 @@ pub fn prover_fold_points(config: &ProverConfig) -> Option<Vec<Vec<usize>>> {
     (points.len() == config.recursive_steps + 1).then_some(points)
 }
 
-/// The number of DEEP values a proof under `config` carries.
-pub fn deep_value_count(config: &VerifierConfig) -> Option<usize> {
-    verifier_fold_points(config)?
-        .iter()
-        .try_fold(0usize, |total, points| {
-            total.checked_add(level_deep_values(points))
-        })
+/// The number of DEEP values a proof under `config` carries. With `early`
+/// (level 0's samples made ahead of the opening, [`EarlyClaim`]) the
+/// answers of level 0 are the caller's and not among them.
+pub fn deep_value_count(config: &VerifierConfig, early: bool) -> Option<usize> {
+    let schedules = verifier_fold_points(config)?;
+    let total = schedules.iter().try_fold(0usize, |total, points| {
+        total.checked_add(level_deep_values(points))
+    })?;
+    if early {
+        total.checked_sub(*schedules.first()?.first()?)
+    } else {
+        Some(total)
+    }
+}
+
+/// The DEEP points level 0 draws and the ones it answers before its folds
+/// (`m_k` and `m_1` of its schedule): the shape of an [`EarlyClaim`].
+pub fn level0_points(config: &VerifierConfig) -> Option<(usize, usize)> {
+    let schedules = verifier_fold_points(config)?;
+    let level0 = schedules.first()?;
+    Some((*level0.last()?, *level0.first()?))
 }
 
 /// The number of fold proofs of work a proof under `config` carries.
@@ -1286,6 +1305,66 @@ fn add_eq_claims_with(basis: &mut [Gf128], points: &[&[Gf128]], gammas: &[Gf128]
     }
 }
 
+/// Level 0's DEEP samples when they are made ahead of the opening: the
+/// level's `m_k` points (each of the message's `log₂|f|` coordinates) and
+/// the answers `MLE(f)(z_i)` to the first `m_1` of them
+/// ([`level0_points`]).
+///
+/// [`recursive_prover_with_basis_beep`] otherwise draws the points itself,
+/// right after the target and the root. A caller that opens a commitment
+/// against a claim made after it (a polynomial commitment inside a larger
+/// protocol) can draw them right after the commitment instead, before
+/// anything else depends on the committed message, and give them back here.
+/// The answers then pin the message among those whose codewords are close
+/// to the committed word, with the binding term `L²((k+d)/q)^{m_1}/2` of
+/// `t:beep_codeswitch` that [`beep_level_bits`] counts at level 0, so the
+/// commitment needs no other out-of-domain sample; and the folds are sound
+/// as before, because the events that the sampling error bounds depend on
+/// the committed word, on the points and on the fold challenges, not on the
+/// claim that is opened (the paper's remark after `t:beep_codeswitch`).
+///
+/// The caller draws the points with its own verifier, sends the answers
+/// ([`early_samples`]) before any later challenge, and binds both in the
+/// transcript of the opening before its first challenge.
+#[derive(Clone, Copy, Debug)]
+pub struct EarlyClaim<'a> {
+    pub points: &'a [Vec<Gf128>],
+    pub answers: &'a [Gf128],
+}
+
+/// The prover's side of an [`EarlyClaim`]: the claim and the lane vectors
+/// of its points ([`early_samples`]).
+#[derive(Clone, Copy, Debug)]
+pub struct EarlySamples<'a> {
+    pub claim: EarlyClaim<'a>,
+    pub lanes: &'a [Vec<Gf128>],
+}
+
+/// The prover's work for an [`EarlyClaim`], one pass over `message` (level
+/// 0's, of `2^folds` lanes): the lane vectors of all the `points`, and the
+/// answers `MLE(message)(z_i)` to the first `answered` of them.
+pub fn early_samples(
+    message: &[Gf128],
+    folds: usize,
+    points: &[Vec<Gf128>],
+    answered: usize,
+) -> (Vec<Vec<Gf128>>, Vec<Gf128>) {
+    assert!(answered <= points.len(), "more answers than points");
+    let vars = message.len().trailing_zeros() as usize;
+    assert!(
+        points.iter().all(|p| p.len() == vars) && folds <= vars,
+        "DEEP point arity"
+    );
+    let tails: Vec<&[Gf128]> = points.iter().map(|p| &p[folds..]).collect();
+    let lanes = deep_partial_evals(message, folds, &tails);
+    let answers = lanes[..answered]
+        .iter()
+        .zip(points)
+        .map(|(w, p)| mle_at(w, &p[..folds]))
+        .collect();
+    (lanes, answers)
+}
+
 /// One level's DEEP claims, prover side: the level's points, their lane
 /// vectors ([`deep_partial_evals`], all made in the level's one pass over
 /// its message) folded along, and the claims of the points in the chain.
@@ -1341,6 +1420,39 @@ impl DeepProver {
             schedule: schedule.to_vec(),
             values,
             lanes,
+            folds,
+            round: 0,
+        }
+    }
+
+    /// Level 0's samples as the caller made them ([`EarlySamples`], for a
+    /// message of `vars` variables): nothing is drawn and nothing is sent.
+    fn given(early: EarlySamples<'_>, vars: usize, folds: usize, schedule: &[usize]) -> Self {
+        let EarlySamples { claim, lanes } = early;
+        let drawn = *schedule.last().expect("a BEEP level folds");
+        assert_eq!(claim.points.len(), drawn, "early DEEP points");
+        assert_eq!(claim.answers.len(), schedule[0], "early DEEP answers");
+        assert!(
+            claim.points.iter().all(|p| p.len() == vars),
+            "early DEEP point arity"
+        );
+        assert!(
+            lanes.len() == drawn && lanes.iter().all(|w| w.len() == 1usize << folds),
+            "early DEEP lane vectors"
+        );
+        debug_assert!(
+            claim
+                .answers
+                .iter()
+                .zip(lanes)
+                .zip(claim.points)
+                .all(|((&v, w), p)| mle_at(w, &p[..folds]) == v)
+        );
+        Self {
+            points: claim.points.to_vec(),
+            schedule: schedule.to_vec(),
+            values: claim.answers.to_vec(),
+            lanes: lanes.to_vec(),
             folds,
             round: 0,
         }
@@ -1468,7 +1580,10 @@ const P_FINAL: usize = 10;
 /// `deep_points[ℓ]` the points each of its folds uses, and
 /// `fold_grinding_bits[ℓ]` the bits ground before every fold challenge of
 /// level `ℓ`). `first_msg`, when given, is the first sumcheck message,
-/// computed by the caller while building `b`.
+/// computed by the caller while building `b`. `early`, when given, is level
+/// 0's DEEP samples as the caller made them ahead of the opening
+/// ([`EarlySamples`]): level 0 then draws no points here and the proof's
+/// DEEP values start at its first fold.
 #[allow(clippy::too_many_arguments)]
 pub fn recursive_prover_with_basis_beep<'a, Ch: Challenger>(
     config: &ProverConfig,
@@ -1478,6 +1593,7 @@ pub fn recursive_prover_with_basis_beep<'a, Ch: Challenger>(
     l0_codeword: &[Gf128],
     l0_tree: &[Hash],
     first_msg: Option<SumcheckMessage>,
+    early: Option<EarlySamples<'_>>,
     challenger: &mut Ch,
 ) -> LigeritoProof {
     let packed_witness = packed_witness.into();
@@ -1523,14 +1639,18 @@ pub fn recursive_prover_with_basis_beep<'a, Ch: Challenger>(
     let mut deep_values: Vec<Gf128> = Vec::new();
     let mut fold_grinding_nonces: Vec<u64> = Vec::new();
 
-    // Level 0: the DEEP samples, before any fold challenge.
-    let mut deep = DeepProver::sample(
-        challenger,
-        &packed_witness,
-        initial_k,
-        &schedules[0],
-        &mut deep_values,
-    );
+    // Level 0: the DEEP samples, before any fold challenge (the caller's,
+    // when it made them ahead of the opening).
+    let mut deep = match early {
+        Some(early) => DeepProver::given(early, log_n, initial_k, &schedules[0]),
+        None => DeepProver::sample(
+            challenger,
+            &packed_witness,
+            initial_k,
+            &schedules[0],
+            &mut deep_values,
+        ),
+    };
     lap(P_DEEP0, &mut tm);
 
     let (mut sc_prover, start_msg) = match first_msg {
@@ -1846,13 +1966,17 @@ fn verify_folds<Ch: Challenger>(
 /// Verifier of [`recursive_prover_with_basis_beep`]. `eval_b_residual` is
 /// called once, as in [`super::recursive_verifier_with_basis_succinct`]:
 /// with all fold challenges and `yr_log_n`, it returns `b` at the residual
-/// for every `yr` position.
+/// for every `yr` position. `early` is level 0's DEEP samples when the
+/// caller made them ahead of the opening ([`EarlyClaim`]), which its
+/// transcript binds.
+#[allow(clippy::too_many_arguments)]
 pub fn recursive_verifier_with_basis_succinct_beep<Ch, F>(
     config: &VerifierConfig,
     proof: &LigeritoProof,
     log_n: usize,
     target: Gf128,
     expected_initial_root: &Hash,
+    early: Option<EarlyClaim<'_>>,
     eval_b_residual: F,
     challenger: &mut Ch,
 ) -> bool
@@ -1866,18 +1990,21 @@ where
         log_n,
         target,
         expected_initial_root,
+        early,
         eval_b_residual,
         challenger,
     )
     .unwrap_or(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_beep<Ch, F>(
     config: &VerifierConfig,
     proof: &LigeritoProof,
     log_n: usize,
     target: Gf128,
     expected_initial_root: &Hash,
+    early: Option<EarlyClaim<'_>>,
     eval_b_residual: F,
     challenger: &mut Ch,
 ) -> Option<bool>
@@ -1902,7 +2029,7 @@ where
         return Some(false);
     }
     let schedules = verifier_fold_points(config)?;
-    let shape_ok = proof.ood_values.len() == deep_value_count(config)?
+    let shape_ok = proof.ood_values.len() == deep_value_count(config, early.is_some())?
         && proof.fold_grinding_nonces.len() == fold_nonce_count(config)?
         && proof.sumcheck_transcript.len() == sumcheck_message_count(config)?
         && proof.grinding_nonces.len() == r + 1
@@ -1923,7 +2050,23 @@ where
         tx: 0,
         fold_nonce: 0,
     };
-    let mut claims = verify_samples(challenger, &mut cursor, log_n, initial_k, &schedules[0])?;
+    let mut claims = match early {
+        Some(early) => {
+            let schedule = &schedules[0];
+            if early.points.len() != *schedule.last()?
+                || early.answers.len() != schedule[0]
+                || early.points.iter().any(|p| p.len() != log_n)
+            {
+                return Some(false);
+            }
+            DeepClaims {
+                points: early.points.to_vec(),
+                values: early.answers.to_vec(),
+                folds: initial_k,
+            }
+        }
+        None => verify_samples(challenger, &mut cursor, log_n, initial_k, &schedules[0])?,
+    };
     let mut t_r = target;
     let start_msg = cursor.message(challenger);
     let mut running_quad = RoundQuad::from_msg(start_msg, t_r);
@@ -2218,6 +2361,34 @@ mod tests {
         basis: Vec<Gf128>,
         target: Gf128,
         data: crate::pcs::commit::ProverData,
+        /// Level 0's samples made ahead of the opening ([`Fixture::early`]).
+        early: Option<Early>,
+    }
+
+    /// An early claim with the prover's lane vectors.
+    #[derive(Clone)]
+    struct Early {
+        points: Vec<Vec<Gf128>>,
+        answers: Vec<Gf128>,
+        lanes: Vec<Vec<Gf128>>,
+    }
+
+    impl Early {
+        fn claim(&self) -> EarlyClaim<'_> {
+            EarlyClaim {
+                points: &self.points,
+                answers: &self.answers,
+            }
+        }
+
+        /// What a caller's transcript has to bind before the opening.
+        fn bind(&self, challenger: &mut FsChallenger) {
+            challenger.observe_label(b"beep-test-early");
+            for point in &self.points {
+                challenger.observe_f128_slice(point);
+            }
+            challenger.observe_f128_slice(&self.answers);
+        }
     }
 
     impl Fixture {
@@ -2255,11 +2426,33 @@ mod tests {
                 basis,
                 target: target_value,
                 data,
+                early: None,
             }
+        }
+
+        /// With level 0's samples made ahead of the opening: the points
+        /// drawn as a caller's verifier would draw them after the
+        /// commitment, and the prover's answers and lane vectors.
+        fn early(mut self) -> Self {
+            let (drawn, answered) = level0_points(&self.verifier).unwrap();
+            let points: Vec<Vec<Gf128>> = (0..drawn)
+                .map(|i| rng_vec(7000 + i as u64, self.log_n))
+                .collect();
+            let (lanes, answers) =
+                early_samples(&self.witness, self.prover.initial_k, &points, answered);
+            self.early = Some(Early {
+                points,
+                answers,
+                lanes,
+            });
+            self
         }
 
         fn prove(&self) -> LigeritoProof {
             let mut pc = FsChallenger::new(b"beep-test");
+            if let Some(early) = &self.early {
+                early.bind(&mut pc);
+            }
             recursive_prover_with_basis_beep(
                 &self.prover,
                 &self.witness[..],
@@ -2268,12 +2461,24 @@ mod tests {
                 &self.data.codeword,
                 &self.data.merkle_tree,
                 None,
+                self.early.as_ref().map(|early| EarlySamples {
+                    claim: early.claim(),
+                    lanes: &early.lanes,
+                }),
                 &mut pc,
             )
         }
 
         fn verify(&self, proof: &LigeritoProof) -> bool {
+            self.verify_against(proof, self.early.as_ref())
+        }
+
+        /// Verify with `early` as the claim the caller holds.
+        fn verify_against(&self, proof: &LigeritoProof, early: Option<&Early>) -> bool {
             let mut vc = FsChallenger::new(b"beep-test");
+            if let Some(early) = early {
+                early.bind(&mut vc);
+            }
             let root = *self.data.merkle_tree.last().unwrap();
             recursive_verifier_with_basis_succinct_beep(
                 &self.verifier,
@@ -2281,6 +2486,7 @@ mod tests {
                 self.log_n,
                 self.target,
                 &root,
+                early.map(Early::claim),
                 |ris, yr_log_n| {
                     let partial = partial_eval_lsb(&self.basis, ris);
                     assert_eq!(partial.len(), 1 << yr_log_n);
@@ -2409,7 +2615,8 @@ mod tests {
             let mut v = test_ladder(20, 100).to_prover_verifier_configs().unwrap().1;
             edit(&mut v.ood_samples, &mut v.deep_points);
             assert!(verifier_fold_points(&v).is_none(), "{bad:?}");
-            assert!(deep_value_count(&v).is_none(), "{bad:?}");
+            assert!(deep_value_count(&v, false).is_none(), "{bad:?}");
+            assert!(level0_points(&v).is_none(), "{bad:?}");
             let mut security = test_ladder(20, 100);
             security.levels[0].deep_points = bad.clone();
             security.levels[0].ood_samples = 6;
@@ -2430,12 +2637,18 @@ mod tests {
     fn every_single_change_is_rejected() {
         type Edit = Box<dyn Fn(&mut LigeritoProof)>;
         let one = Gf128::ONE;
-        for (m, entering) in [(20usize, false), (21, true)] {
+        for (m, entering, early) in [
+            (20usize, false, false),
+            (21, true, false),
+            (20, false, true),
+            (21, true, true),
+        ] {
             let fixture = if entering {
                 Fixture::new(m, 100, schedule([1, 2, 3, 6], [1, 2, 5]))
             } else {
                 Fixture::new(m, 100, |_, _| {})
             };
+            let fixture = if early { fixture.early() } else { fixture };
             let honest = fixture.prove();
             assert!(fixture.verify(&honest));
             let mut edits: Vec<(String, Edit)> = Vec::new();
@@ -2656,6 +2869,65 @@ mod tests {
                 edit(&mut proof);
                 assert!(proof != honest, "m = {m}: {what} changes nothing");
                 assert!(!fixture.verify(&proof), "m = {m}: {what} accepted");
+            }
+        }
+    }
+
+    /// Level 0's samples made ahead of the opening ([`EarlyClaim`]): honest
+    /// proofs verify and carry `m_1` DEEP values fewer, and the opening is
+    /// tied to the claim (its points, its answers, and whether there is one).
+    #[test]
+    fn early_samples_prove_and_verify() {
+        for m in [20usize, 21, 23] {
+            for entering in [false, true] {
+                let make = || {
+                    if entering {
+                        Fixture::new(m, 100, schedule([2, 3, 9, 11], [1, 2, 5]))
+                    } else {
+                        Fixture::new(m, 100, |_, _| {})
+                    }
+                };
+                let late = make();
+                let fixture = make().early();
+                let early = fixture.early.clone().unwrap();
+                let (drawn, answered) = level0_points(&fixture.verifier).unwrap();
+                assert_eq!((early.points.len(), early.answers.len()), (drawn, answered));
+                let proof = fixture.prove();
+                assert!(fixture.verify(&proof), "m = {m}, entering = {entering}");
+                assert_eq!(
+                    proof.ood_values.len(),
+                    deep_value_count(&fixture.verifier, true).unwrap()
+                );
+                assert_eq!(
+                    proof.ood_values.len() + answered,
+                    deep_value_count(&fixture.verifier, false).unwrap()
+                );
+                // The answers are the message's values at the points.
+                for (p, &a) in early.points.iter().zip(&early.answers) {
+                    assert_eq!(mle_at(&fixture.witness, p), a);
+                }
+                // An opening with samples of its own is not one with an
+                // early claim, nor the other way round.
+                let late_proof = late.prove();
+                assert!(late.verify(&late_proof));
+                assert!(!fixture.verify(&late_proof));
+                assert!(!late.verify(&proof));
+                // Another answer, another point, or a claim of another
+                // shape: each is refused.
+                let changed = |edit: &dyn Fn(&mut Early)| {
+                    let mut other = early.clone();
+                    edit(&mut other);
+                    fixture.verify_against(&proof, Some(&other))
+                };
+                assert!(!changed(&|e| e.answers[0] += Gf128::ONE));
+                assert!(!changed(&|e| *e.answers.last_mut().unwrap() += Gf128::ONE));
+                assert!(!changed(&|e| e.points[0][0] += Gf128::ONE));
+                assert!(!changed(&|e| e.points[drawn - 1][m - 8] += Gf128::ONE));
+                assert!(!changed(&|e| e.points.truncate(drawn - 1)));
+                assert!(!changed(&|e| e.answers.truncate(answered - 1)));
+                assert!(!changed(&|e| e.answers.push(Gf128::ZERO)));
+                assert!(!changed(&|e| e.points[0].truncate(m - 8)));
+                assert!(changed(&|_| {}));
             }
         }
     }
@@ -2892,7 +3164,10 @@ mod print_ladders {
         for m in [20usize, 22, 24, 26, 28, 30, 32, 35] {
             let cfg = beep_ladder(m, 1, 4, 3, 5, 100, 16, "blake3").unwrap();
             let (_, v) = cfg.to_prover_verifier_configs().unwrap();
-            let mut line = format!("m={m:2} values={:3} |", deep_value_count(&v).unwrap());
+            let mut line = format!(
+                "m={m:2} values={:3} |",
+                deep_value_count(&v, false).unwrap()
+            );
             for lv in &cfg.levels {
                 let b = beep_level_bits_of(lv, 128.0).unwrap();
                 line += &format!(

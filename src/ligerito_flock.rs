@@ -1620,13 +1620,55 @@ pub struct OodRoundParams {
     /// Round 0 of an opener whose Ligerito challenges live in the extension
     /// (`field = "f256"`, the `ext:` profiles).
     pub extension: bool,
+    /// A BEEP ladder's round: in place of the one evaluation at `ζ⃗`, the
+    /// verifier draws level 0's DEEP points and the prover answers the
+    /// first of them ([`DeepRoundShape`]). `None` for every other ladder.
+    pub deep: Option<DeepRoundShape>,
+}
+
+/// The shape of a BEEP ladder's Round 0: level 0's DEEP samples
+/// ([`flock_core::pcs::ligerito::beep::EarlyClaim`]), made right after the
+/// commitment instead of at the start of the opening.
+///
+/// The answers pin the committed message among those whose codewords are
+/// close to the committed word, with the error of level 0's sampling round
+/// ([`ood_round_bits`]): for the ladders of the crate no proof of work is
+/// needed, where the single point `ζ⃗` of the other list-decoding ladders
+/// needs some. The claim is not batched into the opening: the opening's
+/// folds carry it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeepRoundShape {
+    /// The points drawn: level 0's `ood_samples`.
+    pub points: u32,
+    /// The points answered in the round: those level 0's first fold uses.
+    pub answered: u32,
+    /// Level 0's lane folds.
+    pub folds: u32,
+}
+
+impl DeepRoundShape {
+    /// The Round-0 shape of a BEEP ladder; `None` for any other ladder.
+    pub fn of(cfg: &LigeritoSecurityConfig) -> Option<Self> {
+        let l0 = cfg.levels.first()?;
+        if l0.regime != SoundnessRegime::Beep {
+            return None;
+        }
+        let schedule =
+            ligerito::beep::fold_points(&l0.deep_points, l0.k_recursive, l0.ood_samples)?;
+        Some(Self {
+            points: u32::try_from(*schedule.last()?).ok()?,
+            answered: u32::try_from(*schedule.first()?).ok()?,
+            folds: u32::try_from(l0.k_recursive).ok()?,
+        })
+    }
 }
 
 /// The prover's Round-0 messages.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OodRound {
     /// `y = MLE[P](ζ⃗)`, the packed message's out-of-domain evaluation
-    /// (its base coordinate when the round runs over GF(2^256)).
+    /// (its base coordinate when the round runs over GF(2^256)). Zero in a
+    /// BEEP ladder's round, whose messages are `deep`.
     pub y: Gf,
     /// The `Y` coordinate of `y` when `ζ` is drawn from GF(2^256)
     /// ([`OodRoundParams::extension`]); `None` over GF(2^128).
@@ -1634,6 +1676,22 @@ pub struct OodRound {
     /// The proof-of-work nonce preceding the `ζ` draw (`Some` iff the
     /// round's difficulty is nonzero).
     pub nonce: Option<u64>,
+    /// A BEEP ladder's round ([`OodRoundParams::deep`]): the answers
+    /// `MLE[P](z_i)` to the points it answers. Empty in every other round.
+    pub deep: Vec<Gf>,
+}
+
+impl OodRound {
+    /// The bytes the round's messages take in a proof (the values and the
+    /// nonce, without framing).
+    pub fn payload_bytes(&self) -> usize {
+        let values = if self.deep.is_empty() {
+            1 + usize::from(self.y_ext.is_some())
+        } else {
+            self.deep.len()
+        };
+        16 * values + 8 * usize::from(self.nonce.is_some())
+    }
 }
 
 /// The Round-0 proof-of-work domain.
@@ -1654,12 +1712,23 @@ const OOD_BLOCK_LOG: usize = 12;
 /// parameters, with the Johnson list size `L_δ ≤ 1/(2η√ρ)` (paper
 /// `t:thm_core_IOPP` and `l:ood_collision`); `None` when level 0 runs in
 /// the unique-decoding regime (`L_δ = 1`, no round).
+///
+/// For a BEEP ladder the round draws level 0's DEEP points instead
+/// ([`DeepRoundShape`]), and the bits are those of that level's sampling
+/// round ([`flock_core::pcs::ligerito::beep::beep_level_bits`]): the binding
+/// of the commitment, `L²((k+d)/q)^{m_1}/2`, and the sampling error of the
+/// level's folds.
 pub fn ood_round_bits(cfg: &LigeritoSecurityConfig, packed_vars: usize) -> Option<f64> {
     let l0 = cfg.levels.first()?;
     let eta = match l0.regime {
-        // BEEP's level-0 DEEP samples come after the opened claim, so the
-        // commitment still needs Round 0 at level 0's slack.
-        SoundnessRegime::JohnsonOod | SoundnessRegime::Beep => l0.eta?,
+        SoundnessRegime::JohnsonOod => l0.eta?,
+        // A BEEP ladder's Round 0 is level 0's DEEP samples
+        // ([`DeepRoundShape`]): its error is that level's sampling round's,
+        // which has the binding term of the commitment in it.
+        SoundnessRegime::Beep => {
+            let log_q = ligerito::analysis_log_q(&cfg.field).ok()?;
+            return Some(ligerito::beep::beep_level_bits_of(l0, log_q)?.sample_bits);
+        }
         SoundnessRegime::Udr => return None,
     };
     let rho = (-(l0.log_inv_rate as f64)).exp2();
@@ -1671,7 +1740,8 @@ pub fn ood_round_bits(cfg: &LigeritoSecurityConfig, packed_vars: usize) -> Optio
     Some(log_q - pairs.log2() - degree.log2())
 }
 
-/// Round-0 parameters at target `lambda`: in the Johnson regime, the
+/// Round-0 parameters at target `lambda`: in the Johnson regime and for a
+/// BEEP ladder (whose round has the shape of [`DeepRoundShape::of`]), the
 /// grinding that tops [`ood_round_bits`] up to `lambda`; `None` in the
 /// unique-decoding regime.
 pub fn ood_round_params(
@@ -1689,6 +1759,7 @@ pub fn ood_round_params(
     Some(OodRoundParams {
         grinding_bits,
         extension: cfg.field == "f256",
+        deep: DeepRoundShape::of(cfg),
     })
 }
 
@@ -1786,6 +1857,25 @@ fn absorb_ood_round_header(
     if params.extension {
         transcript.absorb_slice(OOD_ROUND_EXT_DOMAIN);
     }
+    if let Some(shape) = params.deep {
+        transcript.absorb_slice(OOD_ROUND_DEEP_DOMAIN);
+        for value in [shape.points, shape.answered, shape.folds] {
+            transcript.absorb_slice(&value.to_le_bytes());
+        }
+    }
+}
+
+/// Marks a Round 0 that draws a BEEP ladder's level-0 DEEP points.
+const OOD_ROUND_DEEP_DOMAIN: &[u8] = b"bitz/core/ood-round/beep-deep/v1";
+
+/// A BEEP ladder's Round-0 claim: level 0's DEEP points and the answers
+/// `MLE[P](z_i)` to the first of them.
+#[derive(Clone, Debug)]
+pub struct DeepRoundClaim {
+    pub(crate) points: Vec<Vec<Gf>>,
+    pub(crate) answers: Vec<Gf>,
+    /// The prover's lane vectors of the points (`None` on the verifier).
+    pub(crate) lanes: Option<Vec<Vec<Gf>>>,
 }
 
 /// Marks a Round 0 whose `ζ` is drawn from GF(2^256).
@@ -1797,24 +1887,35 @@ const OOD_ROUND_EXT_DOMAIN: &[u8] = b"bitz/core/ood-round/gf2-256/v1";
 pub enum OodClaim<'a> {
     Base(&'a [Gf], Gf),
     Ext(&'a [Gf256], Gf256),
+    /// A BEEP ladder's round: level 0's DEEP points and answers.
+    Deep(&'a DeepRoundClaim),
 }
 
 impl<'a> OodClaim<'a> {
-    /// The point's number of coordinates (the packed message's variables).
+    /// The points' number of coordinates (the packed message's variables).
     pub(crate) fn vars(&self) -> usize {
         match self {
             Self::Base(point, _) => point.len(),
             Self::Ext(point, _) => point.len(),
+            Self::Deep(claim) => claim.points.first().map_or(0, Vec::len),
         }
     }
 
-    /// The base-field claim; `None` over the extension (for the openings
-    /// that only run GF(2^128) Ligerito).
+    /// The base-field claim; `None` over the extension and for a BEEP
+    /// ladder's round (for the openings that only run Flock's GF(2^128)
+    /// Ligerito).
     pub(crate) fn base(self) -> Option<(&'a [Gf], Gf)> {
         match self {
             Self::Base(point, y) => Some((point, y)),
-            Self::Ext(..) => None,
+            Self::Ext(..) | Self::Deep(..) => None,
         }
+    }
+
+    /// Whether the opening batches the claim into its own with a scalar
+    /// `η_ood`: every claim but a BEEP ladder's, which the opening's folds
+    /// carry.
+    pub(crate) fn batched(&self) -> bool {
+        !matches!(self, Self::Deep(..))
     }
 }
 
@@ -1829,6 +1930,7 @@ impl<'a> From<(&'a [Gf], Gf)> for OodClaim<'a> {
 pub(crate) enum OodPoint {
     Base { point: Vec<Gf>, y: Gf },
     Ext { point: Vec<Gf256>, y: Gf256 },
+    Deep(DeepRoundClaim),
 }
 
 impl OodPoint {
@@ -1839,6 +1941,7 @@ impl OodPoint {
         match self {
             Self::Base { point, y } => (point, *y),
             Self::Ext { .. } => panic!("Round 0 over GF(2^256) where GF(2^128) is configured"),
+            Self::Deep(..) => panic!("a BEEP ladder's Round 0 where an OOD point is configured"),
         }
     }
 
@@ -1846,6 +1949,7 @@ impl OodPoint {
         match self {
             Self::Base { point, y } => OodClaim::Base(point, *y),
             Self::Ext { point, y } => OodClaim::Ext(point, *y),
+            Self::Deep(claim) => OodClaim::Deep(claim),
         }
     }
 }
@@ -1928,6 +2032,29 @@ pub(crate) fn ood_residual_evals_ext(
     build_eq_scaled_ext(&point[bound..], scalar)
 }
 
+/// A BEEP ladder's Round-0 points: `shape.points` points of `vars`
+/// coordinates each, read from one sampling request of the transcript (the
+/// round is one verifier message), 16 bytes per coordinate: every value of
+/// them is a field element.
+fn draw_deep_points(
+    transcript: &mut impl Transcript,
+    shape: DeepRoundShape,
+    vars: usize,
+) -> Vec<Vec<Gf>> {
+    let mut bytes = vec![0u8; 16 * vars * shape.points as usize];
+    transcript.begin_sampling();
+    transcript.fill_sampling_bytes(&mut bytes);
+    bytes
+        .chunks_exact((16 * vars).max(1))
+        .map(|point| {
+            point
+                .chunks_exact(16)
+                .map(|word| Gf::from_bytes(word.try_into().expect("sixteen bytes")))
+                .collect()
+        })
+        .collect()
+}
+
 /// The prover's view of the round: the point (kept, the eq table is
 /// rebuilt scaled by `η_ood` at batching time), the value, and the
 /// messages that go on the wire.
@@ -1975,6 +2102,40 @@ pub(crate) fn prove_ood_round_packed(
             .expect("Round-0 grinding difficulty is validated by the profile"),
         )
     };
+    if let Some(shape) = params.deep {
+        // A BEEP ladder: level 0's DEEP points, and the answers to the
+        // first of them from one pass over the message, which also leaves
+        // the lane vectors the opening's folds need.
+        assert!(
+            !params.extension,
+            "a BEEP ladder's round runs over GF(2^128)"
+        );
+        let points = draw_deep_points(transcript, shape, vars);
+        // The pass runs as the opening's passes do: from the crate's
+        // pool, where flock hops to all the cores for a large message.
+        let (lanes, answers) = crate::utils::parallel::in_pool(|| {
+            ligerito::beep::early_samples(
+                p_msg,
+                shape.folds as usize,
+                &points,
+                shape.answered as usize,
+            )
+        });
+        crate::ligerito::absorb_deep_answers(transcript, &answers);
+        return OodProverClaim {
+            value: OodPoint::Deep(DeepRoundClaim {
+                points,
+                answers: answers.clone(),
+                lanes: Some(lanes),
+            }),
+            round: OodRound {
+                y: Gf::zero(),
+                y_ext: None,
+                nonce,
+                deep: answers,
+            },
+        };
+    }
     if params.extension {
         let a: Gf = transcript.get_field_challenge(&());
         let b: Gf = transcript.get_field_challenge(&());
@@ -1987,6 +2148,7 @@ pub(crate) fn prove_ood_round_packed(
                 y: y.a,
                 y_ext: Some(y.b),
                 nonce,
+                deep: Vec::new(),
             },
         };
     }
@@ -2000,6 +2162,7 @@ pub(crate) fn prove_ood_round_packed(
             y,
             y_ext: None,
             nonce,
+            deep: Vec::new(),
         },
     }
 }
@@ -2034,6 +2197,28 @@ pub(crate) fn verify_ood_round(
             nonce,
         )
         .map_err(|_| FlockRsError::OodRound)?,
+    }
+    if let Some(shape) = params.deep {
+        // A BEEP ladder: the same draws, the prover's answers absorbed.
+        if params.extension
+            || round.y_ext.is_some()
+            || round.y != Gf::zero()
+            || round.deep.len() != shape.answered as usize
+        {
+            return Err(FlockRsError::OodRound);
+        }
+        let points = draw_deep_points(transcript, shape, packed_vars);
+        crate::ligerito::absorb_deep_answers(transcript, &round.deep);
+        return Ok(OodVerifierClaim {
+            value: OodPoint::Deep(DeepRoundClaim {
+                points,
+                answers: round.deep.clone(),
+                lanes: None,
+            }),
+        });
+    }
+    if !round.deep.is_empty() {
+        return Err(FlockRsError::OodRound);
     }
     match (params.extension, round.y_ext) {
         (true, Some(y_ext)) => {
@@ -2397,16 +2582,28 @@ mod support_tests {
         assert!((bits - (128.0 - 11.267 - 15.0)).abs() < 0.05, "{bits}");
         assert_eq!(
             ood_round_params(&johnson, 15, 100),
-            Some(OodRoundParams { grinding_bits: 0, extension: false })
+            Some(OodRoundParams {
+                grinding_bits: 0,
+                extension: false,
+                deep: None
+            })
         );
         assert_eq!(
             ood_round_params(&johnson, 15, 110),
-            Some(OodRoundParams { grinding_bits: 9, extension: false })
+            Some(OodRoundParams {
+                grinding_bits: 9,
+                extension: false,
+                deep: None
+            })
         );
         // The paper's schedule ⌈log ℓ − 23.7⌉ at ℓ = 2^30 (m_p = 23): 7 bits.
         assert_eq!(
             ood_round_params(&johnson, 23, 100),
-            Some(OodRoundParams { grinding_bits: 7, extension: false })
+            Some(OodRoundParams {
+                grinding_bits: 7,
+                extension: false,
+                deep: None
+            })
         );
         let udr = custom_udr_config_bits(22, 3, 4, None);
         assert_eq!(ood_round_bits(&udr, 15), None);
@@ -2416,10 +2613,121 @@ mod support_tests {
         // config runs without the round.
         assert_eq!(
             sha_lig_ood_params(15),
-            Some(OodRoundParams { grinding_bits: 0, extension: false })
+            Some(OodRoundParams {
+                grinding_bits: 0,
+                extension: false,
+                deep: None
+            })
         );
         assert!(sha_lig_configs(10).is_err());
     }
+    /// A BEEP ladder's Round 0: the verifier draws level 0's DEEP points,
+    /// the prover answers the first of them with the message's values
+    /// there, and both sides end in the same state with the same claim; the
+    /// round's bits are those of level 0's sampling round, so it needs no
+    /// proof of work at the ladder's target and takes one above it.
+    #[test]
+    fn a_beep_ladders_round_0_is_level_0s_deep_samples() {
+        let mut rng = Xorshift(0x5eed_beef);
+        let config = try_beep_ladder(22, 1, 4, 3, 5, 100).unwrap();
+        let vars = 15;
+        let shape = DeepRoundShape::of(&config).expect("a BEEP ladder");
+        assert_eq!((shape.points, shape.answered, shape.folds), (6, 4, 4));
+        assert_eq!(DeepRoundShape::of(&custom_johnson_config(22, 1, 4)), None);
+        let bits = ood_round_bits(&config, vars).unwrap();
+        assert_eq!(Some(bits), config.levels[0].paper_predicted_ood_bits());
+        assert!(bits >= 100.0, "{bits}");
+        let params = ood_round_params(&config, vars, 100).unwrap();
+        assert_eq!(
+            params,
+            OodRoundParams {
+                grinding_bits: 0,
+                extension: false,
+                deep: Some(shape)
+            }
+        );
+        let above = ood_round_params(&config, vars, bits.ceil() as u32 + 5).unwrap();
+        assert!((5..=6).contains(&above.grinding_bits) && above.deep == Some(shape));
+
+        let p_msg: Vec<Gf128> = (0..1usize << vars).map(|_| rng.gf()).collect();
+        for grinding_bits in [0u32, 3] {
+            let params = OodRoundParams {
+                grinding_bits,
+                ..params
+            };
+            let mut prover = Blake3Transcript::new();
+            let proved = prove_ood_round_packed(&mut prover, &p_msg, params);
+            let OodPoint::Deep(claim) = &proved.value else {
+                panic!("a BEEP ladder's claim")
+            };
+            assert_eq!((claim.points.len(), claim.answers.len()), (6, 4));
+            assert!(claim.points.iter().all(|point| point.len() == vars));
+            let lanes = claim.lanes.as_ref().expect("the prover's lane vectors");
+            assert!(lanes.len() == 6 && lanes.iter().all(|lane| lane.len() == 16));
+            // The answers are the message's multilinear extension at the
+            // points, by this module's own evaluation.
+            for (point, &answer) in claim.points.iter().zip(&claim.answers) {
+                assert_eq!(ood_eval(&p_msg, point), answer);
+            }
+            let round = &proved.round;
+            assert_eq!(round.deep, claim.answers);
+            assert_eq!(round.nonce.is_some(), grinding_bits > 0);
+            assert_eq!(
+                round.payload_bytes(),
+                64 + 8 * usize::from(grinding_bits > 0)
+            );
+            assert!(matches!(proved.as_claim(), OodClaim::Deep(_)));
+            assert!(proved.as_claim().base().is_none() && !proved.as_claim().batched());
+            assert_eq!(proved.as_claim().vars(), vars);
+
+            let mut verifier = Blake3Transcript::new();
+            let verified = verify_ood_round(&mut verifier, vars, params, round).unwrap();
+            let OodPoint::Deep(seen) = &verified.value else {
+                panic!("a BEEP ladder's claim")
+            };
+            assert_eq!(seen.points, claim.points);
+            assert_eq!(seen.answers, claim.answers);
+            assert!(seen.lanes.is_none());
+            assert_eq!(prover.state_digest(), verifier.state_digest());
+
+            // A changed answer is another claim, bound as such: the opening
+            // refuses it, and every later challenge differs.
+            let mut other = round.clone();
+            other.deep[0] += Gf::one();
+            let mut changed = Blake3Transcript::new();
+            assert!(verify_ood_round(&mut changed, vars, params, &other).is_ok());
+            assert_ne!(changed.state_digest(), prover.state_digest());
+            // Records of another shape or form are refused.
+            let refused = |params: OodRoundParams, edit: &dyn Fn(&mut OodRound)| {
+                let mut record = round.clone();
+                edit(&mut record);
+                matches!(
+                    verify_ood_round(&mut Blake3Transcript::new(), vars, params, &record),
+                    Err(FlockRsError::OodRound)
+                )
+            };
+            assert!(refused(params, &|r| r.deep.truncate(3)));
+            assert!(refused(params, &|r| r.deep.push(Gf::zero())));
+            assert!(refused(params, &|r| r.y = Gf::one()));
+            assert!(refused(params, &|r| r.y_ext = Some(Gf::zero())));
+            assert!(refused(params, &|r| {
+                r.nonce = if r.nonce.is_some() { None } else { Some(0) };
+            }));
+            // An out-of-domain point's round takes no DEEP answers, and a
+            // BEEP ladder's round takes no out-of-domain value.
+            let point_round = OodRoundParams {
+                deep: None,
+                ..params
+            };
+            assert!(refused(point_round, &|_| {}));
+            assert!(refused(params, &|r| {
+                r.y = r.deep[0];
+                r.deep.clear();
+            }));
+            assert!(!refused(params, &|_| {}));
+        }
+    }
+
     /// The presence rule an opener outside this module applies through
     /// `opening_claim`: where no round is due, nothing is absorbed and a
     /// Round-0 record is rejected, whether the state was bound before the
@@ -2430,6 +2738,7 @@ mod support_tests {
             y: Gf::one(),
             y_ext: None,
             nonce: None,
+            deep: Vec::new(),
         };
         let mut transcript = Blake3Transcript::new();
         let fresh = transcript.state_digest();

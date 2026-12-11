@@ -813,7 +813,7 @@ impl<S: RelationSpec> PreparedRelation<S> {
             }
             let lookup_geometry =
                 lookup::LookupGeometry::new(&prefix.spec, lookup_spec, ligerito.prover())?;
-            prefix.security.adopt_ood_round(ligerito.ood_bits())?;
+            prefix.security.adopt_ood_round(ligerito.ood_bits(), ligerito.deep_round())?;
             let geometry = relation_native_geometry(&prefix.spec);
             prefix.security.adopt_native_opening(geometry)?;
             let multiplicity = lookup_geometry.multiplicity.params;
@@ -835,7 +835,7 @@ impl<S: RelationSpec> PreparedRelation<S> {
         let ligerito = selection
             .resolve(packed_variables(&p)?, prefix.security.ligerito_target_bits)
             .map_err(ProtocolError::LigeritoConfig)?;
-        prefix.security.adopt_ood_round(ligerito.ood_bits())?;
+        prefix.security.adopt_ood_round(ligerito.ood_bits(), ligerito.deep_round())?;
         prefix.security.adopt_ligerito_field(ligerito.extension());
         let geometry = relation_native_geometry(&prefix.spec);
         prefix.security.adopt_native_opening(geometry)?;

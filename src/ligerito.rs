@@ -72,6 +72,12 @@ pub(crate) fn absorb_ood_value(transcript: &mut impl Transcript, y: Gf) {
     absorb_gf_slice(transcript, 0x50, &[y]);
 }
 
+/// A BEEP ladder's Round-0 answers (domain tag 0x52): the DEEP values of the
+/// points level 0's first fold uses.
+pub(crate) fn absorb_deep_answers(transcript: &mut impl Transcript, answers: &[Gf]) {
+    absorb_gf_slice(transcript, 0x52, answers);
+}
+
 /// [`absorb_ood_value`] for a GF(2^256) value (domain tag 0x51): both
 /// coordinates, `a` then `b`.
 pub(crate) fn absorb_ood_value_ext(transcript: &mut impl Transcript, y: flock_core::field::Gf256) {

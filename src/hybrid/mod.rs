@@ -944,7 +944,7 @@ mod tests {
         assert!(prepared.verify(committed.statement(), &changed).is_err());
         let mut changed = proof.clone();
         changed.opening.ood.as_mut().unwrap().nonce =
-            changed.opening.ood.unwrap().nonce.map(|nonce| nonce ^ 1);
+            changed.opening.ood.as_ref().unwrap().nonce.map(|nonce| nonce ^ 1);
         assert!(prepared.verify(committed.statement(), &changed).is_err());
         let mut changed = proof.clone();
         changed.opening.ood = None;

@@ -28,7 +28,11 @@ pub enum LigeritoSelection {
     /// BEEP-Ligerito ([`flock_core::pcs::ligerito::beep`]): the ladder shape
     /// of [`Self::CustomJohnson`], every level folded with DEEP samples
     /// drawn once before its folds, with no fold-challenge MCA term and no
-    /// per-level OOD binding. Profile `beep:r:k` (`beep` = `beep:1:4`).
+    /// per-level OOD binding. Level 0's samples are drawn in Round 0, right
+    /// after the commitment, where they also bind it: the ladder has no
+    /// out-of-domain point of its own
+    /// ([`crate::ligerito_flock::DeepRoundShape`]). Profile `beep:r:k`
+    /// (`beep` = `beep:1:4`).
     Beep {
         log_inv_rate: usize,
         initial_k: usize,
@@ -201,8 +205,9 @@ impl LigeritoSelection {
         security.hash = "blake3".into();
         security.validate()?;
         let ood_bits = ood_round_bits(&security, packed_vars);
-        // Both list-decoding regimes need the commitment's Round 0: a BEEP
-        // ladder's DEEP samples of level 0 come after the opened claim.
+        // Both list-decoding regimes run Round 0 on the commitment: an
+        // out-of-domain point for a Johnson ladder, level 0's DEEP samples
+        // for a BEEP ladder.
         let list_decoding = security.levels.iter().any(|level| {
             matches!(
                 level.regime,
@@ -274,6 +279,11 @@ impl ResolvedLigerito {
     pub fn beep(&self) -> bool {
         ligerito::beep::is_beep(&self.security)
     }
+    /// The shape of the ladder's Round 0 when it is a BEEP ladder's (level
+    /// 0's DEEP samples); `None` for every other ladder.
+    pub fn deep_round(&self) -> Option<super::DeepRoundShape> {
+        super::DeepRoundShape::of(&self.security)
+    }
     pub fn round0(&self, target: u32) -> Result<Option<OodRoundParams>, String> {
         self.ood_bits
             .map(|bits| {
@@ -281,7 +291,11 @@ impl ResolvedLigerito {
                 if grinding_bits > crate::piop::spartan::profile::MAX_DERIVED_GRINDING_BITS {
                     return Err("Round 0 exceeds the 24-bit derived grinding cap".into());
                 }
-                Ok(OodRoundParams { grinding_bits, extension: self.extension() })
+                Ok(OodRoundParams {
+                    grinding_bits,
+                    extension: self.extension(),
+                    deep: self.deep_round(),
+                })
             })
             .transpose()
     }
@@ -351,6 +365,7 @@ impl ResolvedLigerito {
             Some(OodRoundParams {
                 grinding_bits: grinding_bits as u32,
                 extension: resolved.extension(),
+                deep: resolved.deep_round(),
             })
         } else {
             None
@@ -415,9 +430,10 @@ mod tests {
     }
 
     /// `beep`, `beep:r:k[:target]` select BEEP ladders; at every supported
-    /// size the ladder resolves with Round 0 (its level-0 slack) under the
-    /// derived grinding cap, DEEP points at every level, and the Johnson
-    /// ladder's shape.
+    /// size the ladder resolves with DEEP points at every level and the
+    /// Johnson ladder's shape, and its Round 0 is level 0's DEEP samples,
+    /// with no proof of work at the ladder's target (at 128 bits too, where
+    /// an out-of-domain point would need more than the cap allows).
     #[test]
     fn beep_ladders_resolve_at_every_size() {
         assert_eq!(
@@ -445,11 +461,26 @@ mod tests {
                 .resolve(m - LOG_PACKING, 100)
                 .unwrap();
             assert!(beep.beep() && !johnson.beep());
-            assert!(beep.ood_bits().is_some());
-            assert!(
-                beep.round0(100).unwrap().is_some(),
-                "m={m}: Round 0 under the cap"
+            // Round 0: level 0's DEEP samples, their bits the level's
+            // sampling round's, no grinding; none of it for a Johnson ladder.
+            let level0 = &beep.security().levels[0];
+            let shape = beep.deep_round().expect("a BEEP ladder's round");
+            assert_eq!(shape.points as usize, level0.ood_samples);
+            assert_eq!(shape.answered as usize, level0.deep_points[0]);
+            assert_eq!(shape.folds as usize, level0.k_recursive);
+            assert_eq!(beep.ood_bits(), level0.paper_predicted_ood_bits());
+            assert!(beep.ood_bits().unwrap() >= 100.0, "m={m}");
+            assert_eq!(
+                beep.round0(100).unwrap(),
+                Some(OodRoundParams {
+                    grinding_bits: 0,
+                    extension: false,
+                    deep: Some(shape)
+                }),
+                "m={m}"
             );
+            assert_eq!(johnson.deep_round(), None);
+            assert_eq!(johnson.round0(100).unwrap().unwrap().deep, None);
             assert!(beep.prover().ood_samples.iter().all(|&points| points >= 1));
             // Each fold uses only the DEEP points it needs (Remark
             // `r:sampling_schedule` of the BEEP paper): the first fold of a
@@ -475,5 +506,23 @@ mod tests {
             .unwrap()
             .resolve(21, 100)
             .unwrap();
+        // At 128 bits the round still needs no grinding: level 0 draws the
+        // points its target takes. An out-of-domain point at that level's
+        // slack would be 2^-97 or worse there (`C(L, 2)·2^vars/2^128`),
+        // more grinding than the 24-bit cap allows. (Below 2^22 bits the
+        // ladder's last level has too few positions for its queries at 128
+        // bits, and no ladder resolves.)
+        for m in [22usize, 24, 28] {
+            let beep = LigeritoSelection::BEEP
+                .resolve(m - LOG_PACKING, 128)
+                .unwrap();
+            let round = beep.round0(128).unwrap().expect("a BEEP ladder's round");
+            assert_eq!(round.grinding_bits, 0, "m={m}");
+            assert!(round.deep.is_some() && beep.ood_bits().unwrap() >= 128.0);
+            let level0 = &beep.security().levels[0];
+            let list = 1.0 / (2.0 * level0.eta.unwrap() * 0.5f64.sqrt());
+            let point_bits = 128.0 - (list * (list - 1.0) / 2.0).log2() - (m - LOG_PACKING) as f64;
+            assert!(128.0 - point_bits > 24.0, "m={m}: {point_bits}");
+        }
     }
 }

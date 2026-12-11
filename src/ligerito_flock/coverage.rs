@@ -65,7 +65,7 @@ fn check(params: crate::pcs::IntegerMatrixLayout, facts: spartan::IopInstanceFac
             .resolve(crate::ligerito::packed_vars(&params), 100)
             .unwrap();
         let mut security = Lambda100::instantiate(&facts).unwrap();
-        security.adopt_ood_round(resolved.ood_bits()).unwrap();
+        security.adopt_ood_round(resolved.ood_bits(), resolved.deep_round()).unwrap();
         assert_eq!(
             security.ood.is_some(),
             selection == LigeritoSelection::JOHNSON

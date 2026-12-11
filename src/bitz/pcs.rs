@@ -36,8 +36,8 @@ use super::grinding::{Geometry, Policy, Schedule, Stage};
 use super::transcript::{ProverState, PublicTranscript, VerifierState};
 use crate::ligerito::xi_combined_rows_packed;
 use crate::ligerito_flock::{
-    FlockCommitHint, OodClaim, add_ood_basis, add_ood_basis_ext, commit_rs_ligerito_rows,
-    ood_basis_factors, ood_residual_evals, ood_residual_evals_ext,
+    DeepRoundClaim, FlockCommitHint, OodClaim, add_ood_basis, add_ood_basis_ext,
+    commit_rs_ligerito_rows, ood_basis_factors, ood_residual_evals, ood_residual_evals_ext,
 };
 use crate::pcs::IntegerMatrixLayout;
 use field::{Gf128 as Gf, Gf128Product};
@@ -62,6 +62,7 @@ const CHALLENGES_LABEL: &[u8] = b"bitz/pcs/ring-switch-challenges/v1";
 const OOD_CLAIM_LABEL: &[u8] = b"bitz/bitz/round0-claim/v1";
 /// [`OOD_CLAIM_LABEL`] for a Round-0 claim over GF(2^256).
 const OOD_CLAIM_EXT_LABEL: &[u8] = b"bitz/bitz/round0-claim/gf2-256/v1";
+const DEEP_CLAIM_LABEL: &[u8] = b"bitz/bitz/round0-claim/beep-deep/v1";
 const PROOF_HINT_LIMIT: usize = 64 * 1024 * 1024;
 
 const VECTOR_SQUEEZE_TAG: &[u8] = b"pcs/flock/sample-vector/v1";
@@ -158,7 +159,9 @@ pub struct Pcs {
     extension: bool,
     /// The ladder is a BEEP ladder ([`flock_core::pcs::ligerito::beep`]):
     /// the opening runs [`recursive_prover_with_basis_beep`], with DEEP
-    /// samples at every level (level 0 included).
+    /// samples at every level. Level 0's are made in Round 0, right after
+    /// the commitment, and reach the opening as its Round-0 claim
+    /// ([`OodClaim::Deep`]).
     beep: bool,
 }
 
@@ -190,10 +193,17 @@ impl Pcs {
         if ood.is_some_and(|claim| claim.vars() != self.params.m - LOG_PACKING) {
             return Err(ConfigError::Invalid("OOD point arity"));
         }
-        Schedule::new(self.native_policy, Geometry {
-            integer: integer.map(|shape| (shape.log_rows(), shape.log_columns())),
-            binary, ring: true, ood: ood.is_some(),
-        }).map_err(|_| ConfigError::Invalid("native opening schedule"))
+        Schedule::new(
+            self.native_policy,
+            Geometry {
+                integer: integer.map(|shape| (shape.log_rows(), shape.log_columns())),
+                // A BEEP ladder's Round-0 claim is not batched: no `η_ood`.
+                binary,
+                ring: true,
+                ood: ood.is_some_and(|claim| claim.batched()),
+            },
+        )
+        .map_err(|_| ConfigError::Invalid("native opening schedule"))
     }
 
     /// Their scheme as shipped: flock's embedded `fast` ladder for the size.
@@ -979,6 +989,17 @@ impl Pcs {
         let _: Gf = transcript.verifier_message();
     }
 
+    /// Whether a BEEP ladder's Round-0 claim has the shape level 0 draws:
+    /// its points (each of `vars` coordinates) and the answers to the first
+    /// of them.
+    fn deep_claim_fits(&self, claim: &DeepRoundClaim, vars: usize) -> bool {
+        beep::level0_points(&self.verifier_config).is_some_and(|(drawn, answered)| {
+            claim.points.len() == drawn
+                && claim.answers.len() == answered
+                && claim.points.iter().all(|point| point.len() == vars)
+        })
+    }
+
     /// Their `prove_mle`: the 128 ring-switch claims, seven batching
     /// challenges, the dense packed basis, then Ligerito. The suffix eq
     /// table that the claims and the basis are folded against stays split
@@ -1064,10 +1085,27 @@ impl Pcs {
             return self.prove_mle_ext(hint, ring_switch, packed_basis, packed_target, transcript, ood, started_rs);
         }
 
+        // A BEEP ladder's Round-0 claim is level 0's DEEP samples: the
+        // opening binds it and its folds carry it. Such a ladder takes no
+        // other claim, and no other ladder takes this one.
+        let deep = match ood {
+            Some(OodClaim::Deep(claim)) => Some(claim),
+            _ => None,
+        };
+        if self.beep != deep.is_some() {
+            return Err(ProveError::Internal);
+        }
+        if let Some(claim) = deep {
+            if !self.deep_claim_fits(claim, ring_switch.suffix_dimension()) || claim.lanes.is_none()
+            {
+                return Err(ProveError::Internal);
+            }
+            bind_deep_claim(transcript, claim);
+        }
         // The caller's Round-0 claim joins the batch: `η_ood·eq(·, point)`
         // into the basis, `η_ood·y` into the target. The basis enters no
         // transcript, so it can be built once `η_ood` is drawn.
-        let ood = match ood {
+        let ood = match ood.filter(|claim| claim.batched()) {
             Some(claim) => {
                 let (point, y) = claim.base().ok_or(ProveError::Internal)?;
                 if point.len() != ring_switch.suffix_dimension() {
@@ -1105,10 +1143,17 @@ impl Pcs {
         let started_lig = std::time::Instant::now();
         let data = hint.flock_prover_data();
         transcript.finish_native().map_err(|_| ProveError::Internal)?;
-        if self.beep {
+        if let Some(claim) = deep {
             let raw = ProverChallenger::new_ligerito_beep(transcript, packed_target);
             let mut challenger = AtomicChallenger::new(raw, None);
             let first_msg = round0.map(|(u_0, u_2)| SumcheckMessage { u_0, u_2 });
+            let early = beep::EarlySamples {
+                claim: beep::EarlyClaim {
+                    points: &claim.points,
+                    answers: &claim.answers,
+                },
+                lanes: claim.lanes.as_deref().ok_or(ProveError::Internal)?,
+            };
             let ligerito = recursive_prover_with_basis_beep(
                 &self.prover_config,
                 packed,
@@ -1117,6 +1162,7 @@ impl Pcs {
                 &data.codeword,
                 &data.merkle_tree,
                 first_msg,
+                Some(early),
                 &mut challenger,
             );
             if !challenger.finish() {
@@ -1212,7 +1258,22 @@ impl Pcs {
         let batching_weights = build_eq(&batching_point);
         let mut packed_target = batch_claims(&claims, &batching_weights);
         let suffix_point = &ring_switch.point[LOG_PACKING..];
-        let ood = match ood {
+        // A BEEP ladder's Round-0 claim (level 0's DEEP samples), bound as
+        // the prover binds it; such a ladder takes no other claim.
+        let deep = match ood {
+            Some(OodClaim::Deep(claim)) => Some(claim),
+            _ => None,
+        };
+        if self.beep != deep.is_some() {
+            return Err(VerifyError::VerificationFailed);
+        }
+        if let Some(claim) = deep {
+            if !self.deep_claim_fits(claim, ring_switch.suffix_dimension()) {
+                return Err(VerifyError::VerificationFailed);
+            }
+            bind_deep_claim(transcript, claim);
+        }
+        let ood = match ood.filter(|claim| claim.batched()) {
             Some(claim) => {
                 let (point, y) = claim.base().ok_or(VerifyError::VerificationFailed)?;
                 if point.len() != ring_switch.suffix_dimension() {
@@ -1252,7 +1313,7 @@ impl Pcs {
         transcript.finish_native().map_err(|_| VerifyError::VerificationFailed)?;
         let valid;
         let mut challenger;
-        if self.beep {
+        if let Some(claim) = deep {
             let raw = VerifierChallenger::new_ligerito_beep(transcript, packed_target);
             challenger = AtomicChallenger::new(raw, None);
             valid = recursive_verifier_with_basis_succinct_beep(
@@ -1261,6 +1322,10 @@ impl Pcs {
                 ring_switch.suffix_dimension(),
                 packed_target,
                 &commitment.0,
+                Some(beep::EarlyClaim {
+                    points: &claim.points,
+                    answers: &claim.answers,
+                }),
                 evaluate_basis,
                 &mut challenger,
             );
@@ -1363,6 +1428,7 @@ impl Pcs {
         let mut packed_target = Gf256::from_base(state.packed_target);
         let ood = match ood {
             None => None,
+            Some(OodClaim::Deep(..)) => return Err(VerifyError::VerificationFailed),
             Some(OodClaim::Ext(point, y)) => {
                 if point.len() != ring_switch.suffix_dimension() {
                     return Err(VerifyError::VerificationFailed);
@@ -1785,6 +1851,29 @@ fn bind_ood_claim(transcript: &mut impl PublicTranscript, point: &[Gf], y: Gf) {
         transcript.public_message(coordinate);
     }
     transcript.public_message(&y);
+}
+
+/// Binds a BEEP ladder's Round-0 claim: a BLAKE3 digest of level 0's DEEP
+/// points (their count, each one's arity and coordinates) and of the
+/// answers to the first of them, as one message (a claim of ten points is
+/// two hundred field elements). No scalar follows: the claim is not batched
+/// (see [`Pcs::prove_mle`]).
+fn bind_deep_claim(transcript: &mut impl PublicTranscript, claim: &DeepRoundClaim) {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DEEP_CLAIM_LABEL);
+    hasher.update(&(claim.points.len() as u64).to_le_bytes());
+    hasher.update(&(claim.answers.len() as u64).to_le_bytes());
+    for point in &claim.points {
+        hasher.update(&(point.len() as u64).to_le_bytes());
+        for coordinate in point {
+            hasher.update(&coordinate.to_bytes());
+        }
+    }
+    for answer in &claim.answers {
+        hasher.update(&answer.to_bytes());
+    }
+    transcript.public_message(DEEP_CLAIM_LABEL);
+    transcript.public_message(hasher.finalize().as_bytes());
 }
 
 /// [`bind_ood_claim`] for a GF(2^256) claim: each value as its two
@@ -2368,7 +2457,8 @@ fn validate_ligerito_proof_shape(
 
 /// [`validate_ligerito_proof_shape`] for a BEEP proof: the DEEP values
 /// (`Σ_ℓ (m_{ℓ,1} + … + m_{ℓ,k_ℓ} + m_{ℓ,k_ℓ})` for the points `m_{ℓ,j}` of
-/// fold `j` of level `ℓ`, level 0 included), one sumcheck message per fold
+/// fold `j` of level `ℓ`, level 0 included, less level 0's `m_{0,1}`
+/// answers, which are the Round-0 claim's), one sumcheck message per fold
 /// and per introduce, and one fold nonce per fold round of a level that
 /// grinds (BEEP's fold grind does not taper).
 fn validate_ligerito_proof_shape_beep(
@@ -2382,7 +2472,7 @@ fn validate_ligerito_proof_shape_beep(
     }
     let r = config.recursive_steps;
     let expected = (
-        beep::deep_value_count(config).ok_or(VerifyError::Internal)?,
+        beep::deep_value_count(config, true).ok_or(VerifyError::Internal)?,
         beep::fold_nonce_count(config).ok_or(VerifyError::Internal)?,
         beep::sumcheck_message_count(config).ok_or(VerifyError::Internal)?,
     );

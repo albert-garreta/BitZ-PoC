@@ -163,7 +163,7 @@ impl BitZOpener {
         spec.validate_geometry()?;
         let mut opener = Self::new(spec.committed_layout(), ligerito, target_bits)?;
         let mut security = instantiate_profile::<P, S>(&spec)?;
-        security.adopt_ood_round(opener.ood_bits())?;
+        security.adopt_ood_round(opener.ood_bits(), opener.deep_round())?;
         security.adopt_native_opening(super::relation_native_geometry(&spec))?;
         opener.pcs = opener.pcs.with_native_policy(security.native_policy()?);
         let prefix = PreparedRelationPrefix::with_security(spec, security)?;
@@ -171,9 +171,17 @@ impl BitZOpener {
     }
 
     /// The theorem's Round-0 collision bound at the ladder's level 0
-    /// ([`ood_round_bits`]); `None` in unique decoding (no round).
+    /// ([`ood_round_bits`]); `None` in unique decoding (no round). For a
+    /// BEEP ladder, the bits of level 0's DEEP sampling round, which is its
+    /// Round 0 ([`Self::deep_round`]).
     pub fn ood_bits(&self) -> Option<f64> {
         ood_round_bits(&self.security, self.packed_vars)
+    }
+
+    /// The shape of a BEEP ladder's Round 0 (level 0's DEEP samples);
+    /// `None` for every other ladder.
+    pub fn deep_round(&self) -> Option<crate::ligerito_flock::DeepRoundShape> {
+        crate::ligerito_flock::DeepRoundShape::of(&self.security)
     }
 
     pub fn layout(&self) -> &IntegerMatrixLayout {
@@ -232,7 +240,8 @@ impl BitZOpener {
     }
 
     /// Round 0 as it runs under `ood` (the executed parameters): the
-    /// collision bound plus that grinding, the profile's `step0:ood-draw`
+    /// collision bound (for a BEEP ladder, the bits of level 0's DEEP
+    /// sampling round) plus that grinding, the profile's `step0:ood-draw`
     /// term; `None` when no round runs.
     fn round_0_bits(&self, ood: Option<crate::ligerito_flock::OodRoundParams>) -> Option<f64> {
         Some(self.ood_bits()? + f64::from(ood?.grinding_bits))
@@ -247,9 +256,9 @@ impl BitZOpener {
         &self,
         ood: Option<crate::ligerito_flock::OodRoundParams>,
     ) -> (f64, &'static str) {
-        // Round 0 runs exactly for a Johnson ladder; any other pairing is
-        // inconsistent (as a Ligerito report is, `validate_report`), and
-        // nothing is credited.
+        // Round 0 runs exactly for a list-decoding ladder (Johnson, BEEP);
+        // any other pairing is inconsistent (as a Ligerito report is,
+        // `validate_report`), and nothing is credited.
         if self.ood_bits().is_some() != ood.is_some() {
             return (0.0, "round 0 inconsistent with the ladder");
         }
@@ -274,7 +283,8 @@ impl BitZOpener {
                 weakest = (samples, "ligerito DEEP samples");
             }
         }
-        // Round 0 (a Johnson ladder): the collision bound plus its grinding.
+        // Round 0 (a Johnson ladder's out-of-domain point, a BEEP ladder's
+        // level-0 DEEP samples): its bound plus its grinding.
         if let Some(bits) = self.round_0_bits(ood) {
             if bits < weakest.0 {
                 weakest = (bits, "round 0 (ood collision)");
@@ -304,9 +314,10 @@ pub struct BitZOpeningProof {
 
 impl BitZOpeningProof {
     /// Both streams, each with a `u64` length, then the Round-0 messages:
-    /// a tag byte (0 = no round, 1 = round, 2 = round over GF(2^256)), `y`
-    /// (16 bytes; 32 for tag 2, base coordinate first) and the grinding
-    /// nonce (a presence byte, then 8 bytes).
+    /// a tag byte (0 = no round, 1 = round, 2 = round over GF(2^256), 3 = a
+    /// BEEP ladder's round), `y` (16 bytes; 32 for tag 2, base coordinate
+    /// first; for tag 3 a `u16` count and that many 16-byte answers) and
+    /// the grinding nonce (a presence byte, then 8 bytes).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(
             16 + self.transcript.narg_string.len() + self.transcript.hints.len() + 26,
@@ -318,10 +329,19 @@ impl BitZOpeningProof {
         match &self.ood {
             None => bytes.push(0),
             Some(round) => {
-                bytes.push(if round.y_ext.is_some() { 2 } else { 1 });
-                bytes.extend_from_slice(&round.y.to_bytes());
-                if let Some(y_ext) = round.y_ext {
-                    bytes.extend_from_slice(&y_ext.to_bytes());
+                if round.deep.is_empty() {
+                    bytes.push(if round.y_ext.is_some() { 2 } else { 1 });
+                    bytes.extend_from_slice(&round.y.to_bytes());
+                    if let Some(y_ext) = round.y_ext {
+                        bytes.extend_from_slice(&y_ext.to_bytes());
+                    }
+                } else {
+                    let count = u16::try_from(round.deep.len()).expect("a round's DEEP answers");
+                    bytes.push(3);
+                    bytes.extend_from_slice(&count.to_le_bytes());
+                    for answer in &round.deep {
+                        bytes.extend_from_slice(&answer.to_bytes());
+                    }
                 }
                 match round.nonce {
                     None => bytes.push(0),
@@ -364,19 +384,35 @@ impl BitZOpeningProof {
         let hints = read(None)?;
         let ood = match read(Some(1))?[0] {
             0 => None,
-            tag @ (1 | 2) => {
-                let y = field::Gf128::from_bytes(read(Some(16))?.try_into().ok()?);
-                let y_ext = if tag == 2 {
-                    Some(field::Gf128::from_bytes(read(Some(16))?.try_into().ok()?))
+            tag @ (1..=3) => {
+                let mut y = field::Gf128::ZERO;
+                let mut y_ext = None;
+                let mut deep = Vec::new();
+                if tag == 3 {
+                    let count = u16::from_le_bytes(read(Some(2))?.try_into().ok()?);
+                    if count == 0 {
+                        return None;
+                    }
+                    for _ in 0..count {
+                        deep.push(field::Gf128::from_bytes(read(Some(16))?.try_into().ok()?));
+                    }
                 } else {
-                    None
-                };
+                    y = field::Gf128::from_bytes(read(Some(16))?.try_into().ok()?);
+                    if tag == 2 {
+                        y_ext = Some(field::Gf128::from_bytes(read(Some(16))?.try_into().ok()?));
+                    }
+                }
                 let nonce = match read(Some(1))?[0] {
                     0 => None,
                     1 => Some(u64::from_le_bytes(read(Some(8))?.try_into().ok()?)),
                     _ => return None,
                 };
-                Some(OodRound { y, y_ext, nonce })
+                Some(OodRound {
+                    y,
+                    y_ext,
+                    nonce,
+                    deep,
+                })
             }
             _ => return None,
         };
@@ -1090,12 +1126,15 @@ mod tests {
             );
             let mut tampered = proof.clone();
             match tampered.ood.as_mut() {
+                // A BEEP ladder's round: one of its DEEP answers.
+                Some(round) if !round.deep.is_empty() => round.deep[0] += field::Gf128::ONE,
                 Some(round) => round.y = round.y + field::Gf128::ONE,
                 None => {
                     tampered.ood = Some(OodRound {
                         y: field::Gf128::ONE,
                         y_ext: None,
                         nonce: None,
+                        deep: Vec::new(),
                     })
                 }
             }
@@ -1112,12 +1151,16 @@ mod tests {
         }
     }
 
-    /// A BEEP opening (`beep:1:4`) runs Round 0, reaches its target, and
-    /// rejects a changed DEEP value: the Ligerito proof is the opening's
-    /// last hint, and its bincode encoding ends with the DEEP values (16
-    /// bytes each) and then the fold nonces (a `u64` count, 8 bytes each).
+    /// A BEEP opening (`beep:1:4`): its Round 0 is level 0's DEEP samples
+    /// (the answers to the points the first fold uses, no proof of work at
+    /// the ladder's target, no out-of-domain point), it reaches its target,
+    /// and it rejects a changed answer, a round of another form and a
+    /// changed DEEP value of the opening. The Ligerito proof is the
+    /// opening's last hint, and its bincode encoding ends with the DEEP
+    /// values (16 bytes each) and then the fold nonces (a `u64` count, 8
+    /// bytes each).
     #[test]
-    fn beep_opening_rejects_changed_deep_values() {
+    fn beep_opening_runs_deep_round_0_and_rejects_changes() {
         use flock_core::pcs::ligerito::beep;
         for log_bits in [20usize, 22, 25] {
             let shape = Shape::reference(log_bits).unwrap();
@@ -1137,15 +1180,89 @@ mod tests {
                 100,
             )
             .unwrap();
-            assert!(opener.ood_bits().is_some(), "a BEEP ladder runs Round 0");
-            let (bits, term) = opener.opening_bits(opener.standalone_ood());
+            // The round: level 0's points, no grinding at the ladder's
+            // target, its bits those of level 0's sampling round.
+            let config = opener.pcs.verifier_config();
+            let (drawn, answered) = beep::level0_points(config).unwrap();
+            let round = opener.deep_round().expect("a BEEP ladder's round");
+            assert_eq!(
+                (round.points as usize, round.answered as usize),
+                (drawn, answered)
+            );
+            assert_eq!(round.folds as usize, config.initial_k);
+            let params = opener.standalone_ood().expect("a BEEP ladder runs Round 0");
+            assert_eq!((params.grinding_bits, params.deep), (0, Some(round)));
+            let level0 = &opener.security.levels[0];
+            assert_eq!(opener.ood_bits(), level0.paper_predicted_ood_bits());
+            assert!(opener.ood_bits().unwrap() >= 100.0);
+            let (bits, term) = opener.opening_bits(Some(params));
             assert!(bits >= 100.0, "2^{log_bits}: {bits} bits ({term})");
+            // A round at a target above its bits is topped up by grinding.
+            let above = crate::ligerito_flock::ood_round_params(
+                opener.security(),
+                opener.packed_vars,
+                opener.ood_bits().unwrap().ceil() as u32 + 3,
+            )
+            .unwrap();
+            assert!((3..=4).contains(&above.grinding_bits) && above.deep == Some(round));
+
             let hint = opener.commit(rows).unwrap();
             let claimed = standalone_evaluation(&opener, &hint).unwrap();
             let proof = prove_standalone(&opener, &hint, claimed).unwrap();
             verify_standalone(&opener, &hint.commitment, claimed, &proof).unwrap();
-            let config = opener.pcs.verifier_config();
-            let deep = beep::deep_value_count(config).unwrap();
+            let record = proof.ood.as_ref().expect("the round's messages");
+            assert_eq!(record.deep.len(), answered);
+            assert!(record.nonce.is_none() && record.y_ext.is_none());
+            assert_eq!(record.y, field::Gf128::ZERO);
+            assert_eq!(record.payload_bytes(), 16 * answered);
+            let decoded = BitZOpeningProof::from_bytes(&proof.to_bytes()).unwrap();
+            assert_eq!(decoded, proof);
+            verify_standalone(&opener, &hint.commitment, claimed, &decoded).unwrap();
+
+            // The round's messages.
+            let rejects = |what: &str, edit: &dyn Fn(&mut OodRound)| {
+                let mut tampered = proof.clone();
+                edit(tampered.ood.as_mut().unwrap());
+                assert!(
+                    verify_standalone(&opener, &hint.commitment, claimed, &tampered).is_err(),
+                    "2^{log_bits}: {what}"
+                );
+            };
+            for i in 0..answered {
+                rejects("a changed answer", &|round| {
+                    round.deep[i] += field::Gf128::ONE
+                });
+            }
+            rejects("an answer less", &|round| round.deep.truncate(answered - 1));
+            rejects("an answer more", &|round| {
+                round.deep.push(field::Gf128::ZERO)
+            });
+            rejects("a nonce that is not due", &|round| round.nonce = Some(0));
+            rejects("an out-of-domain value", &|round| {
+                round.y = field::Gf128::ONE
+            });
+            rejects("a round over the extension", &|round| {
+                round.y_ext = Some(field::Gf128::ZERO);
+            });
+            rejects("an out-of-domain point's round", &|round| {
+                *round = OodRound {
+                    y: round.deep[0],
+                    y_ext: None,
+                    nonce: None,
+                    deep: Vec::new(),
+                };
+            });
+            let mut none = proof.clone();
+            none.ood = None;
+            assert!(verify_standalone(&opener, &hint.commitment, claimed, &none).is_err());
+
+            // The opening's DEEP values: level 0's answers are the round's,
+            // so the proof holds the others.
+            let deep = beep::deep_value_count(config, true).unwrap();
+            assert_eq!(
+                deep + answered,
+                beep::deep_value_count(config, false).unwrap()
+            );
             let nonces = beep::fold_nonce_count(config).unwrap();
             let end = proof.transcript.hints.len() - 8 - 8 * nonces;
             for (what, at) in [
@@ -1160,6 +1277,64 @@ mod tests {
                     "2^{log_bits}: the {what} DEEP value"
                 );
             }
+        }
+    }
+
+    /// A BEEP opening at 128 bits (2^22 and 2^24 committed bits): its Round
+    /// 0 takes no proof of work, and the proof verifies. Prints the ladder's
+    /// grinding and the time of a proof.
+    /// `cargo test --release --lib beep_opening_at_128_bits -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn beep_opening_at_128_bits() {
+        for log_bits in [22usize, 24] {
+            let shape = Shape::reference(log_bits).unwrap();
+            let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ log_bits as u64;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let rows: Vec<Vec<u64>> = (0..shape.columns())
+                .map(|_| (0..shape.rows() / 64).map(|_| next()).collect())
+                .collect();
+            let opener = BitZOpener::new(
+                shape.layout(),
+                BitZLigerito::parse("beep:1:4", 128).unwrap(),
+                128,
+            )
+            .unwrap();
+            let params = opener.standalone_ood().expect("a BEEP ladder runs Round 0");
+            assert_eq!(params.grinding_bits, 0);
+            let levels: Vec<String> = opener
+                .security
+                .levels
+                .iter()
+                .map(|l| {
+                    format!(
+                        "{:?} fold grind {} query grind {} Q {}",
+                        l.deep_points, l.fold_grinding_bits, l.grinding_bits, l.queries
+                    )
+                })
+                .collect();
+            println!(
+                "2^{log_bits}: round 0 {:.1} bits + {} grinding, levels: {}",
+                opener.ood_bits().unwrap(),
+                params.grinding_bits,
+                levels.join(" | ")
+            );
+            let hint = opener.commit(rows).unwrap();
+            let claimed = standalone_evaluation(&opener, &hint).unwrap();
+            let mut times = Vec::new();
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                let proof = prove_standalone(&opener, &hint, claimed).unwrap();
+                times.push(started.elapsed().as_secs_f64() * 1e3);
+                verify_standalone(&opener, &hint.commitment, claimed, &proof).unwrap();
+                assert!(proof.ood.as_ref().unwrap().nonce.is_none());
+            }
+            println!("2^{log_bits}: prove {times:.1?} ms");
         }
     }
 
