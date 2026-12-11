@@ -1170,6 +1170,11 @@ impl Pcs {
             }
             super::trace("  ligerito", started_lig);
             super::size_mark("ligerito echo", transcript);
+            // The challenger wrote every DEEP value into the transcript as
+            // the prover sent it, and the verifier reads them there
+            // (`Challenger::receive_f128`): the hint does not repeat them.
+            let mut ligerito = ligerito;
+            ligerito.ood_values = Vec::new();
             write_opening_proof(&ligerito, transcript)?;
             super::size_mark("ligerito proof", transcript);
             return Ok(());
@@ -2455,10 +2460,9 @@ fn validate_ligerito_proof_shape(
     check_ligerito_proof_shape!(lig, config, final_log_n, expected_root)
 }
 
-/// [`validate_ligerito_proof_shape`] for a BEEP proof: the DEEP values
-/// (`Σ_ℓ (m_{ℓ,1} + … + m_{ℓ,k_ℓ} + m_{ℓ,k_ℓ})` for the points `m_{ℓ,j}` of
-/// fold `j` of level `ℓ`, level 0 included, less level 0's `m_{0,1}`
-/// answers, which are the Round-0 claim's), one sumcheck message per fold
+/// [`validate_ligerito_proof_shape`] for a BEEP proof: no DEEP values (the
+/// opening's are in the transcript, where the verifier reads them, and
+/// level 0's answers are the Round-0 claim's), one sumcheck message per fold
 /// and per introduce, and one fold nonce per fold round of a level that
 /// grinds (BEEP's fold grind does not taper).
 fn validate_ligerito_proof_shape_beep(
@@ -2471,8 +2475,10 @@ fn validate_ligerito_proof_shape_beep(
         return Err(VerifyError::VerificationFailed);
     }
     let r = config.recursive_steps;
+    // The DEEP values are in the transcript, where the verifier reads
+    // them: the hint holds none.
     let expected = (
-        beep::deep_value_count(config, true).ok_or(VerifyError::Internal)?,
+        0,
         beep::fold_nonce_count(config).ok_or(VerifyError::Internal)?,
         beep::sumcheck_message_count(config).ok_or(VerifyError::Internal)?,
     );
@@ -2784,6 +2790,17 @@ impl Challenger for VerifierChallenger<'_, '_> {
             Ok(observed) if observed == bytes => {}
             Ok(_) | Err(_) => self.failed = true,
         }
+    }
+
+    /// The prover's next field element, from the proof stream: what
+    /// [`Self::observe_f128`] would compare a given value with. Not before
+    /// the opening's prefix (its label and target) has been observed.
+    fn receive_f128(&mut self) -> Option<Gf> {
+        if self.opening_target.is_some() {
+            self.failed = true;
+            return None;
+        }
+        self.read::<Gf>()
     }
 
     fn sample_f128(&mut self) -> Gf {

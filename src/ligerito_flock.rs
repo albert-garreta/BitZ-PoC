@@ -1750,17 +1750,35 @@ pub fn ood_round_params(
     lambda: u32,
 ) -> Option<OodRoundParams> {
     let bits = ood_round_bits(cfg, packed_vars)?;
-    let deficit = f64::from(lambda) - bits;
-    let grinding_bits = if deficit <= 0.0 {
-        0
-    } else {
-        deficit.ceil() as u32
-    };
-    Some(OodRoundParams {
-        grinding_bits,
-        extension: cfg.field == "f256",
-        deep: DeepRoundShape::of(cfg),
-    })
+    Some(OodRoundParams::at_target(
+        bits,
+        lambda,
+        cfg.field == "f256",
+        DeepRoundShape::of(cfg),
+    ))
+}
+
+impl OodRoundParams {
+    /// The round of `bits` bits ([`ood_round_bits`]) at target `lambda`:
+    /// the grinding that tops it up, over the field and in the form given.
+    pub fn at_target(
+        bits: f64,
+        lambda: u32,
+        extension: bool,
+        deep: Option<DeepRoundShape>,
+    ) -> Self {
+        let deficit = f64::from(lambda) - bits;
+        let grinding_bits = if deficit <= 0.0 {
+            0
+        } else {
+            deficit.ceil() as u32
+        };
+        Self {
+            grinding_bits,
+            extension,
+            deep,
+        }
+    }
 }
 
 /// Number of packed variables of a committed message (`2^{m_p}` elements).

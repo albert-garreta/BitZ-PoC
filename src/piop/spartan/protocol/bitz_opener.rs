@@ -88,6 +88,11 @@ pub struct BitZOpener {
     resolved: Option<ResolvedLigerito>,
     /// `log₂` of the packed message (`m − 7`): the Round-0 point's arity.
     packed_vars: usize,
+    /// Round 0's bits before its grinding ([`ood_round_bits`]) and, for a
+    /// BEEP ladder, its shape: computed once, here (a BEEP ladder's bits
+    /// take a search over the analysis' thresholds, too long to repeat in
+    /// every proof and verification).
+    round_0: (Option<f64>, Option<crate::ligerito_flock::DeepRoundShape>),
 }
 
 impl BitZOpener {
@@ -135,6 +140,11 @@ impl BitZOpener {
             0,
         )
         .map_err(|_| ProtocolError::UnsupportedProfile)?;
+        let packed_vars = packed_variables(&layout)?;
+        let round_0 = (
+            ood_round_bits(&security, packed_vars),
+            crate::ligerito_flock::DeepRoundShape::of(&security),
+        );
         Ok(Self {
             layout,
             shape,
@@ -143,7 +153,8 @@ impl BitZOpener {
             security,
             digest,
             resolved,
-            packed_vars: packed_variables(&layout)?,
+            packed_vars,
+            round_0,
         })
     }
 
@@ -175,13 +186,13 @@ impl BitZOpener {
     /// BEEP ladder, the bits of level 0's DEEP sampling round, which is its
     /// Round 0 ([`Self::deep_round`]).
     pub fn ood_bits(&self) -> Option<f64> {
-        ood_round_bits(&self.security, self.packed_vars)
+        self.round_0.0
     }
 
     /// The shape of a BEEP ladder's Round 0 (level 0's DEEP samples);
     /// `None` for every other ladder.
     pub fn deep_round(&self) -> Option<crate::ligerito_flock::DeepRoundShape> {
-        crate::ligerito_flock::DeepRoundShape::of(&self.security)
+        self.round_0.1
     }
 
     pub fn layout(&self) -> &IntegerMatrixLayout {
@@ -776,11 +787,12 @@ impl BitZOpener {
     /// Round 0 at the ladder's own target (`None` for a unique-decoding
     /// ladder), as the crate's standalone opener runs it.
     fn standalone_ood(&self) -> Option<crate::ligerito_flock::OodRoundParams> {
-        crate::ligerito_flock::ood_round_params(
-            &self.security,
-            self.packed_vars,
+        Some(crate::ligerito_flock::OodRoundParams::at_target(
+            self.ood_bits()?,
             self.security.target_security_bits as u32,
-        )
+            self.security.field == "f256",
+            self.deep_round(),
+        ))
     }
 }
 
@@ -1155,10 +1167,8 @@ mod tests {
     /// (the answers to the points the first fold uses, no proof of work at
     /// the ladder's target, no out-of-domain point), it reaches its target,
     /// and it rejects a changed answer, a round of another form and a
-    /// changed DEEP value of the opening. The Ligerito proof is the
-    /// opening's last hint, and its bincode encoding ends with the DEEP
-    /// values (16 bytes each) and then the fold nonces (a `u64` count, 8
-    /// bytes each).
+    /// changed DEEP value of the opening, which the transcript holds and
+    /// the hint does not repeat.
     #[test]
     fn beep_opening_runs_deep_round_0_and_rejects_changes() {
         use flock_core::pcs::ligerito::beep;
@@ -1257,25 +1267,51 @@ mod tests {
             assert!(verify_standalone(&opener, &hint.commitment, claimed, &none).is_err());
 
             // The opening's DEEP values: level 0's answers are the round's,
-            // so the proof holds the others.
+            // and the others are in the transcript alone. The Ligerito proof
+            // (the last hint) holds none: its bincode encoding ends with
+            // their count, zero, and the fold nonces (a `u64` count, 8
+            // bytes each).
             let deep = beep::deep_value_count(config, true).unwrap();
             assert_eq!(
                 deep + answered,
                 beep::deep_value_count(config, false).unwrap()
             );
             let nonces = beep::fold_nonce_count(config).unwrap();
-            let end = proof.transcript.hints.len() - 8 - 8 * nonces;
+            let hints = &proof.transcript.hints;
+            let end = hints.len() - 8 - 8 * nonces;
+            assert_eq!(hints[end - 8..end], 0u64.to_le_bytes());
+            assert_eq!(hints[end..end + 8], (nonces as u64).to_le_bytes());
+            // In the transcript the last fold's last slope precedes that
+            // fold's nonce (when the level grinds), the next sumcheck
+            // message, the final message and the last query nonce.
+            let narg = &proof.transcript.narg_string;
+            let last = opener.security.levels.last().unwrap();
+            let tail = 8
+                + 16 * (1usize << opener.security.final_block.yr_log_n)
+                + 32
+                + 8 * usize::from(last.fold_grinding_bits > 0);
             for (what, at) in [
-                ("first", end - 16 * deep),
-                ("middle", end - 8 * deep),
-                ("last", end - 16),
+                ("the last slope", narg.len() - tail - 1),
+                ("the last slope's first byte", narg.len() - tail - 16),
+                ("a slope before it", narg.len() - tail - 17),
+                ("the final message", narg.len() - 9),
             ] {
                 let mut tampered = proof.clone();
-                tampered.transcript.hints[at] ^= 1;
+                tampered.transcript.narg_string[at] ^= 1;
                 assert!(
                     verify_standalone(&opener, &hint.commitment, claimed, &tampered).is_err(),
-                    "2^{log_bits}: the {what} DEEP value"
+                    "2^{log_bits}: {what}"
                 );
+            }
+            // A proof cut short in either stream is refused.
+            for cut_narg in [true, false] {
+                let mut cut = proof.clone();
+                if cut_narg {
+                    cut.transcript.narg_string.truncate(narg.len() - 16);
+                } else {
+                    cut.transcript.hints.truncate(hints.len() - 8);
+                }
+                assert!(verify_standalone(&opener, &hint.commitment, claimed, &cut).is_err());
             }
         }
     }

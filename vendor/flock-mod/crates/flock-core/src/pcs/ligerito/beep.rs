@@ -97,7 +97,11 @@
 //! point already in the chain and a value and a slope per point that
 //! enters, then level 1's answers, …), `Σ_ℓ (m_{ℓ,1} + … + m_{ℓ,k} + m_{ℓ,k})`
 //! values in all ([`deep_value_count`]); with an [`EarlyClaim`] level 0's
-//! answers are the caller's and are not among them.
+//! answers are the caller's and are not among them. A proof may also carry
+//! none of them, for a verifier whose challenger holds the prover's
+//! messages and hands them over as they are due
+//! ([`Challenger::receive_f128`]): a transcript that stores every message
+//! of the prover has no use for a second copy.
 
 use super::*;
 use crate::field::Gf128Product;
@@ -1872,14 +1876,23 @@ struct Cursor<'p> {
     deep: usize,
     tx: usize,
     fold_nonce: usize,
+    /// The proof carries no DEEP values: they are read from the
+    /// challenger's stream of prover messages.
+    deep_from_stream: bool,
 }
 
 impl Cursor<'_> {
-    fn deep_value<Ch: Challenger>(&mut self, challenger: &mut Ch) -> Gf128 {
-        let v = self.proof.ood_values[self.deep];
+    /// The next DEEP value, absorbed: the proof's, or the next field
+    /// element of the challenger's stream ([`Challenger::receive_f128`];
+    /// `None` when it has none left, or no stream).
+    fn deep_value<Ch: Challenger>(&mut self, challenger: &mut Ch) -> Option<Gf128> {
+        if self.deep_from_stream {
+            return challenger.receive_f128();
+        }
+        let v = *self.proof.ood_values.get(self.deep)?;
         self.deep += 1;
         challenger.observe_f128(v);
-        v
+        Some(v)
     }
 
     fn message<Ch: Challenger>(&mut self, challenger: &mut Ch) -> SumcheckMessage {
@@ -1907,7 +1920,7 @@ fn verify_samples<Ch: Challenger>(
     }
     let values = (0..schedule[0])
         .map(|_| cursor.deep_value(challenger))
-        .collect();
+        .collect::<Option<_>>()?;
     Some(DeepClaims {
         points,
         values,
@@ -1933,13 +1946,17 @@ fn verify_folds<Ch: Challenger>(
     let mut level_rs = Vec::with_capacity(claims.folds);
     for (j, &now) in schedule.iter().enumerate().take(claims.folds) {
         let before = claims.values.len();
-        let slopes: Vec<Gf128> = (0..before).map(|_| cursor.deep_value(challenger)).collect();
+        let slopes: Vec<Gf128> = (0..before)
+            .map(|_| cursor.deep_value(challenger))
+            .collect::<Option<_>>()?;
         let entering: Vec<(Gf128, Gf128)> = (before..now)
             .map(|_| {
-                let p0 = cursor.deep_value(challenger);
-                (p0, cursor.deep_value(challenger))
+                Some((
+                    cursor.deep_value(challenger)?,
+                    cursor.deep_value(challenger)?,
+                ))
             })
-            .collect();
+            .collect::<Option<_>>()?;
         if bits > 0 {
             let nonce = cursor.proof.fold_grinding_nonces[cursor.fold_nonce];
             cursor.fold_nonce += 1;
@@ -2029,7 +2046,11 @@ where
         return Some(false);
     }
     let schedules = verifier_fold_points(config)?;
-    let shape_ok = proof.ood_values.len() == deep_value_count(config, early.is_some())?
+    // A proof holds its DEEP values, or none of them: the challenger then
+    // has them in its stream of prover messages.
+    let deep_values = deep_value_count(config, early.is_some())?;
+    let deep_from_stream = proof.ood_values.is_empty() && deep_values > 0;
+    let shape_ok = (deep_from_stream || proof.ood_values.len() == deep_values)
         && proof.fold_grinding_nonces.len() == fold_nonce_count(config)?
         && proof.sumcheck_transcript.len() == sumcheck_message_count(config)?
         && proof.grinding_nonces.len() == r + 1
@@ -2049,6 +2070,7 @@ where
         deep: 0,
         tx: 0,
         fold_nonce: 0,
+        deep_from_stream,
     };
     let mut claims = match early {
         Some(early) => {
@@ -2929,6 +2951,104 @@ mod tests {
                 assert!(!changed(&|e| e.points[0].truncate(m - 8)));
                 assert!(changed(&|_| {}));
             }
+        }
+    }
+
+    /// A verifier-side challenger that holds the prover's DEEP values as a
+    /// stream: [`Challenger::receive_f128`] pops and absorbs the next one.
+    struct Streamed {
+        inner: FsChallenger,
+        values: std::collections::VecDeque<Gf128>,
+    }
+
+    impl Challenger for Streamed {
+        fn observe_label(&mut self, label: &[u8]) {
+            self.inner.observe_label(label);
+        }
+        fn observe_f128(&mut self, value: Gf128) {
+            self.inner.observe_f128(value);
+        }
+        fn observe_f128_slice(&mut self, values: &[Gf128]) {
+            self.inner.observe_f128_slice(values);
+        }
+        fn observe_bytes(&mut self, bytes: &[u8]) {
+            self.inner.observe_bytes(bytes);
+        }
+        fn sample_f128(&mut self) -> Gf128 {
+            self.inner.sample_f128()
+        }
+        fn sample_f128_vec(&mut self, n: usize) -> Vec<Gf128> {
+            self.inner.sample_f128_vec(n)
+        }
+        fn grind_pow(&mut self, bits: u32) -> u64 {
+            self.inner.grind_pow(bits)
+        }
+        fn verify_pow(&mut self, nonce: u64, bits: u32) -> bool {
+            self.inner.verify_pow(nonce, bits)
+        }
+        fn hash_kind(&self) -> HashKind {
+            self.inner.hash_kind()
+        }
+        fn receive_f128(&mut self) -> Option<Gf128> {
+            let value = self.values.pop_front()?;
+            self.inner.observe_f128(value);
+            Some(value)
+        }
+    }
+
+    /// A proof may leave its DEEP values to the challenger's stream of
+    /// prover messages: it then carries none, and the verifier reads them
+    /// there. A challenger with no stream refuses such a proof.
+    #[test]
+    fn deep_values_can_come_from_the_challengers_stream() {
+        for early in [false, true] {
+            let fixture = Fixture::new(21, 100, schedule([1, 2, 3, 6], [1, 2, 5]));
+            let fixture = if early { fixture.early() } else { fixture };
+            let proof = fixture.prove();
+            assert!(fixture.verify(&proof));
+            let mut bare = proof.clone();
+            bare.ood_values.clear();
+            assert!(!fixture.verify(&bare), "no stream to read them from");
+            let verify = |proof: &LigeritoProof, values: Vec<Gf128>| {
+                let mut challenger = Streamed {
+                    inner: FsChallenger::new(b"beep-test"),
+                    values: values.into(),
+                };
+                if let Some(early) = &fixture.early {
+                    early.bind(&mut challenger.inner);
+                }
+                let root = *fixture.data.merkle_tree.last().unwrap();
+                let ok = recursive_verifier_with_basis_succinct_beep(
+                    &fixture.verifier,
+                    proof,
+                    fixture.log_n,
+                    fixture.target,
+                    &root,
+                    fixture.early.as_ref().map(Early::claim),
+                    |ris, _| partial_eval_lsb(&fixture.basis, ris),
+                    &mut challenger,
+                );
+                (ok, challenger.values.len())
+            };
+            let values = proof.ood_values.clone();
+            assert_eq!(verify(&bare, values.clone()), (true, 0), "early = {early}");
+            // A proof with its values does not touch the stream.
+            assert_eq!(verify(&proof, values.clone()), (true, values.len()));
+            // Changed, missing and surplus stream values.
+            for i in [0, values.len() / 2, values.len() - 1] {
+                let mut changed = values.clone();
+                changed[i] += Gf128::ONE;
+                assert!(!verify(&bare, changed).0, "stream value {i} changed");
+            }
+            assert!(!verify(&bare, values[..values.len() - 1].to_vec()).0);
+            assert!(!verify(&bare, Vec::new()).0);
+            let mut surplus = values.clone();
+            surplus.push(Gf128::ZERO);
+            assert_eq!(
+                verify(&bare, surplus),
+                (true, 1),
+                "the verifier reads what it needs"
+            );
         }
     }
 
