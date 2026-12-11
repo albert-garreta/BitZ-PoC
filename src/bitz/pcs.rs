@@ -197,9 +197,9 @@ impl Pcs {
             self.native_policy,
             Geometry {
                 integer: integer.map(|shape| (shape.log_rows(), shape.log_columns())),
-                // A BEEP ladder's Round-0 claim is not batched: no `η_ood`.
                 binary,
                 ring: true,
+                // A BEEP ladder's Round-0 claim is not batched: no `η_ood`.
                 ood: ood.is_some_and(|claim| claim.batched()),
             },
         )
