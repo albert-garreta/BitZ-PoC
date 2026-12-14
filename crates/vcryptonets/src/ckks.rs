@@ -107,11 +107,7 @@ impl Crt {
     #[inline]
     pub fn lift_centered(&self, residues: &[u64]) -> i128 {
         let value = self.lift(residues);
-        if value > self.product / 2 {
-            value as i128 - self.product as i128
-        } else {
-            value as i128
-        }
+        if value > self.product / 2 { value as i128 - self.product as i128 } else { value as i128 }
     }
 }
 
@@ -200,8 +196,7 @@ pub fn fft(re: &mut [f64], im: &mut [f64], sign: f64) {
     while len <= n {
         let angle = sign * 2.0 * std::f64::consts::PI / len as f64;
         let half = len / 2;
-        let roots: Vec<(f64, f64)> =
-            (0..half).map(|k| ((angle * k as f64).cos(), (angle * k as f64).sin())).collect();
+        let roots: Vec<(f64, f64)> = (0..half).map(|k| ((angle * k as f64).cos(), (angle * k as f64).sin())).collect();
         for start in (0..n).step_by(len) {
             for k in 0..half {
                 let (wr, wi) = roots[k];
@@ -357,15 +352,7 @@ impl Scheme {
             }
             evk.push(EvaluationKey { key: [key0, key1] });
         }
-        Self {
-            encoder: Encoder::new(n),
-            params,
-            ring,
-            secret,
-            public: PublicKeys { evk },
-            seed,
-            encryptions: 0,
-        }
+        Self { encoder: Encoder::new(n), params, ring, secret, public: PublicKeys { evk }, seed, encryptions: 0 }
     }
 
     /// Encrypts integer coefficients at level 0: `2 × U × N` residues.
@@ -388,8 +375,7 @@ impl Scheme {
                 *slot = rng.below(p);
             }
         }
-        let noisy: Vec<i64> =
-            coeffs.iter().map(|&c| c + rng.gaussian(self.params.sigma)).collect();
+        let noisy: Vec<i64> = coeffs.iter().map(|&c| c + rng.gaussian(self.params.sigma)).collect();
         let mut c0 = self.ring.from_signed(&noisy, &set);
         let s = self.ring.from_signed(&self.secret, &set);
         let product = self.ring.mul(&c1, &s, &set);
@@ -448,11 +434,9 @@ mod tests {
         let params = small_params(1024);
         let crt = Crt::new(&params.primes);
         let value = 0x1234_5678_9abc_def0_1122_3344u128 % crt.product;
-        let residues: Vec<u64> =
-            params.primes.iter().map(|&p| (value % u128::from(p)) as u64).collect();
+        let residues: Vec<u64> = params.primes.iter().map(|&p| (value % u128::from(p)) as u64).collect();
         assert_eq!(crt.lift(&residues), value);
-        let negative: Vec<u64> =
-            params.primes.iter().map(|&p| ((crt.product - 5) % u128::from(p)) as u64).collect();
+        let negative: Vec<u64> = params.primes.iter().map(|&p| ((crt.product - 5) % u128::from(p)) as u64).collect();
         assert_eq!(crt.lift_centered(&negative), -5);
     }
 

@@ -138,11 +138,7 @@ impl Model {
         let mut layers = Vec::new();
         let (mut in_bits, mut in_pos) = (0, Vec::new());
         for (i, layer) in net.layers.iter().enumerate() {
-            let log_scale = if i == 0 {
-                params.delta_in - layer.scale.log2()
-            } else {
-                params.pres[i - 1]
-            };
+            let log_scale = if i == 0 { params.delta_in - layer.scale.log2() } else { params.pres[i - 1] };
             let factor = 2f64.powf(log_scale);
             let bias: Vec<i128> = layer.bias.iter().map(|b| (b * factor).round() as i128).collect();
             let (out_bits, out_pos, conv) = match layer.kind {
@@ -292,8 +288,7 @@ pub fn encrypt_batch(scheme: &Scheme, net: &Net, batch: &[usize]) -> Wires {
     let stride = wires.stride();
     let width = set.len() * n;
     wires.data.par_chunks_mut(stride).enumerate().for_each(|(i, dst)| {
-        let values: Vec<f64> =
-            batch.iter().map(|&k| f64::from(net.x_test[k * features + i]) / 255.0).collect();
+        let values: Vec<f64> = batch.iter().map(|&k| f64::from(net.x_test[k * features + i]) / 255.0).collect();
         let coeffs = scheme.encoder.encode(&values, params.delta_in);
         let ct = scheme.encrypt_at(&coeffs, i as u64);
         let full = scheme.ring.len();
@@ -325,8 +320,7 @@ fn linear(ring: &Ring, rows: &[Vec<(u32, i32)>], input: &Wires) -> Wires {
                 let src = &input.data[feature as usize * stride + poly * n..][..n];
                 let size = u64::from(weight.unsigned_abs());
                 assert!(size <= limit, "a weight too large for lazy accumulation");
-                let (acc, mass) =
-                    if weight > 0 { (&mut plus, &mut mass_plus) } else { (&mut minus, &mut mass_minus) };
+                let (acc, mass) = if weight > 0 { (&mut plus, &mut mass_plus) } else { (&mut minus, &mut mass_minus) };
                 if *mass + size > limit {
                     for value in acc.iter_mut() {
                         *value = modulus.reduce(*value);
@@ -482,10 +476,8 @@ pub fn evaluate(scheme: &Scheme, model: &Model, inputs: Wires) -> Trace {
                         let digit: &[u64] = if i == k {
                             l3.poly(g, 2, k)
                         } else {
-                            let mut poly: Vec<u64> = digit_dst[i * n..(i + 1) * n]
-                                .iter()
-                                .map(|&w| modulus.reduce_i64(w))
-                                .collect();
+                            let mut poly: Vec<u64> =
+                                digit_dst[i * n..(i + 1) * n].iter().map(|&w| modulus.reduce_i64(w)).collect();
                             ntt.forward(&mut poly);
                             transformed = poly;
                             &transformed
@@ -608,8 +600,7 @@ pub(crate) mod tests {
                 Rescale::Standard => (26.0, vec![17.0], 40.0),
                 Rescale::Rational => (22.0, vec![16.0], 33.0),
             };
-            let (net, scheme, _, trace) =
-                small_instance(net, 256, delta_in, deltas, min_bits, rescale, 8, 3.2);
+            let (net, scheme, _, trace) = small_instance(net, 256, delta_in, deltas, min_bits, rescale, 8, 3.2);
             assert_eq!(trace.lc.len(), 2);
             assert_eq!(trace.digits.len(), 1);
             check_outputs(&net, &scheme, &trace, 8, 2e-2);

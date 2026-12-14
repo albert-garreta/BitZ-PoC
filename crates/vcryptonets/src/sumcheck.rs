@@ -189,33 +189,28 @@ mod tests {
             };
             let sum = (0..len).fold(H::ZERO, |acc, j| hq.add(&acc, &form(&a[j], &x0[j], &x1[j])));
             let mut prover = Blake3Transcript::new();
-            let (rounds, point, finals) =
-                prove_form(&hq, &mut prover, a.clone(), x0.clone(), x1.clone(), &k);
+            let (rounds, point, finals) = prove_form(&hq, &mut prover, a.clone(), x0.clone(), x1.clone(), &k);
             let mut verifier = Blake3Transcript::new();
-            let (last, verifier_point) =
-                verify_rounds(&hq, &mut verifier, sum, &rounds, variables).unwrap();
+            let (last, verifier_point) = verify_rounds(&hq, &mut verifier, sum, &rounds, variables).unwrap();
             assert_eq!(point, verifier_point);
             assert_eq!(last, form(&finals[0], &finals[1], &finals[2]));
             assert_eq!(finals[0], hq.mle(&a, &point));
             assert_eq!(finals[2], hq.mle(&x1, &point));
             if variables > 0 {
                 let mut verifier = Blake3Transcript::new();
-                let (last, _) =
-                    verify_rounds(&hq, &mut verifier, hq.add(&sum, &hq.one()), &rounds, variables).unwrap();
+                let (last, _) = verify_rounds(&hq, &mut verifier, hq.add(&sum, &hq.one()), &rounds, variables).unwrap();
                 assert_ne!(last, form(&finals[0], &finals[1], &finals[2]));
             }
 
-            let pairs: Vec<(Vec<H>, Vec<H>)> = (0..3)
-                .map(|_| (random_table(&hq, &mut rng, len), random_table(&hq, &mut rng, len)))
-                .collect();
-            let sum = pairs.iter().fold(H::ZERO, |acc, (f, z)| {
-                (0..len).fold(acc, |acc, j| hq.add(&acc, &hq.mul(&f[j], &z[j])))
-            });
+            let pairs: Vec<(Vec<H>, Vec<H>)> =
+                (0..3).map(|_| (random_table(&hq, &mut rng, len), random_table(&hq, &mut rng, len))).collect();
+            let sum = pairs
+                .iter()
+                .fold(H::ZERO, |acc, (f, z)| (0..len).fold(acc, |acc, j| hq.add(&acc, &hq.mul(&f[j], &z[j]))));
             let mut prover = Blake3Transcript::new();
             let (rounds, point, finals) = prove_products(&hq, &mut prover, pairs.clone());
             let mut verifier = Blake3Transcript::new();
-            let (last, verifier_point) =
-                verify_rounds(&hq, &mut verifier, sum, &rounds, variables).unwrap();
+            let (last, verifier_point) = verify_rounds(&hq, &mut verifier, sum, &rounds, variables).unwrap();
             assert_eq!(point, verifier_point);
             let expected = finals.iter().fold(H::ZERO, |acc, (f, z)| hq.add(&acc, &hq.mul(f, z)));
             assert_eq!(last, expected);

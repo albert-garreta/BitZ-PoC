@@ -1,0 +1,6 @@
+  RESULT mnist-16 threads=18 prove_s=0.084 verify_s=0.014 proof_kib=485.6 log_bits=25 batch=2048 ligerito=fast peak_rss_gib=0.52
+  RESULT mnist-32 threads=18 prove_s=0.109 verify_s=0.015 proof_kib=521.5 log_bits=26 batch=2048 ligerito=fast peak_rss_gib=0.60
+  RESULT mnist-100 threads=18 prove_s=0.201 verify_s=0.018 proof_kib=597.1 log_bits=28 batch=2048 ligerito=fast peak_rss_gib=0.99
+  RESULT cifar-128 threads=18 prove_s=0.603 verify_s=0.040 proof_kib=653.4 log_bits=28 batch=2048 ligerito=fast peak_rss_gib=4.87
+  RESULT cifar-256 threads=18 prove_s=0.590 verify_s=0.040 proof_kib=763.2 log_bits=29 batch=2048 ligerito=fast peak_rss_gib=5.48
+  RESULT cifar-512 threads=18 prove_s=0.791 verify_s=0.048 proof_kib=941.7 log_bits=30 batch=2048 ligerito=fast peak_rss_gib=5.33

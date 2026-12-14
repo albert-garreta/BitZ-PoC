@@ -90,9 +90,9 @@ impl Params {
 
     /// The product of the primes with the given indices.
     pub fn product(&self, indices: &[usize]) -> u128 {
-        indices.iter().fold(1u128, |acc, &i| {
-            acc.checked_mul(u128::from(self.primes[i])).expect("a modulus below 2^128")
-        })
+        indices
+            .iter()
+            .fold(1u128, |acc, &i| acc.checked_mul(u128::from(self.primes[i])).expect("a modulus below 2^128"))
     }
 
     /// The product of all primes.
@@ -200,15 +200,10 @@ impl Params {
     }
 
     pub fn report(&self) -> String {
-        let mut lines = vec![format!(
-            "N = {}, U = {} primes, log Delta_in = {}",
-            self.n,
-            self.num_primes(),
-            self.delta_in
-        )];
+        let mut lines =
+            vec![format!("N = {}, U = {} primes, log Delta_in = {}", self.n, self.num_primes(), self.delta_in)];
         for (l, set) in self.levels.iter().enumerate() {
-            let bits: Vec<String> =
-                set.iter().map(|&i| format!("{:.2}", (self.primes[i] as f64).log2())).collect();
+            let bits: Vec<String> = set.iter().map(|&i| format!("{:.2}", (self.primes[i] as f64).log2())).collect();
             lines.push(format!(
                 "  level {l}: primes [{}] bits, log q = {:.1} (needs {:.1}), pre {:.1}",
                 bits.join(", "),
@@ -217,11 +212,7 @@ impl Params {
                 self.pres[l]
             ));
         }
-        lines.push(format!(
-            "  log q_top = {:.1} (128-bit bound {:?})",
-            self.log_q_top(),
-            he_standard_log_q(self.n)
-        ));
+        lines.push(format!("  log q_top = {:.1} (128-bit bound {:?})", self.log_q_top(), he_standard_log_q(self.n)));
         lines.join("\n")
     }
 }
@@ -285,9 +276,7 @@ pub fn choose(sizing: &Sizing) -> Result<Params, ParameterError> {
     let (mut drop, mut pres) = (Vec::new(), Vec::new());
     for l in 0..levels {
         let pre = 2.0 * sc - sizing.layer_scales[l + 1].log2();
-        need[l] = need[l]
-            .max(2.0 * sc + 2.0 * lg(sizing.maxima[l]) + 1.0)
-            .max(pre + lg(sizing.maxima[l + 1]) + 1.0);
+        need[l] = need[l].max(2.0 * sc + 2.0 * lg(sizing.maxima[l]) + 1.0).max(pre + lg(sizing.maxima[l + 1]) + 1.0);
         pres.push(pre);
         if l < levels - 1 {
             drop.push(pre - sizing.deltas[l]);
@@ -300,8 +289,7 @@ pub fn choose(sizing: &Sizing) -> Result<Params, ParameterError> {
     }
     need[levels - 1] = need[levels - 1].max(min_bits);
     let rest: Vec<f64> = (0..levels).map(|l| drop[l..].iter().sum()).collect();
-    let mut log_q_last =
-        (0..levels).map(|l| need[l] - rest[l]).fold(f64::NEG_INFINITY, f64::max);
+    let mut log_q_last = (0..levels).map(|l| need[l] - rest[l]).fold(f64::NEG_INFINITY, f64::max);
     let k_last = (log_q_last / max_bits).ceil();
     if k_last * min_bits > log_q_last {
         log_q_last = k_last * min_bits;
@@ -385,9 +373,7 @@ mod tests {
             // Disjoint level sets multiply up: the rational chain is sized
             // smaller so that the product of all primes stays below 2^126.
             let mut sizing = match rescale {
-                Rescale::Standard => {
-                    Sizing::new(vec![0.16, 0.23, 0.22], vec![4.0, 20.0, 30.0], 27.5, vec![17.0])
-                }
+                Rescale::Standard => Sizing::new(vec![0.16, 0.23, 0.22], vec![4.0, 20.0, 30.0], 27.5, vec![17.0]),
                 Rescale::Rational => Sizing {
                     min_bits: 33.0,
                     ..Sizing::new(vec![0.16, 0.23, 0.22], vec![4.0, 20.0, 30.0], 20.0, vec![12.0])

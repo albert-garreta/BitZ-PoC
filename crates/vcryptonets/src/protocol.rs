@@ -31,7 +31,9 @@
 //! 2. The prover sends the quotient `Q ∈ H_q[Y]`, `deg Q ≤ N − 2`, of the
 //!    combination `T = (Y^N + 1)·Q`. Since `T mod (Y^N − 1) = 2Q`, it is
 //!    computed on the `N`-th roots of unity with cyclic transforms of size
-//!    `N`.
+//!    `N`. It travels in the clear, or as a second BitZ commitment to its
+//!    limbs that is opened at `α` with the witness's row functional
+//!    ([`Options::committed_quotient`]).
 //! 3. The verifier sends `α`; from here every polynomial `x(Y)` is replaced
 //!    by its value `x(α) ∈ H_q` (its "hash"). The prover sends the
 //!    `eq(ρ_l, ·)`-folds of the hashes of `w`, `r`, `V` and of the biases,
@@ -67,12 +69,26 @@ use rayon::prelude::*;
 use crate::circuit::{Model, Trace, Wires};
 use crate::ckks::{Crt, PublicKeys, Ring};
 use crate::hq::{D, H, Hq, MAX_PRIMES, Scalar};
-use crate::layout::{Element, LIMB_BITS, WitnessClaim, WitnessLayout, column_weights};
+use crate::layout::{Element, LIMB_BITS, QuotientLayout, WitnessClaim, WitnessLayout, column_weights};
 use crate::lift::{TensorOpening, fold_columns, fold_to_h, lift_all, prove_tensor, verify_tensor};
 use crate::params::Params;
 use crate::sumcheck::{prove_form, prove_products, verify_rounds};
 use crate::weights::{self, ClaimKind, WeightClaim, WeightLayout, WeightsProof};
 use crate::zq::Modulus;
+
+/// The choices of a setup.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// The model is the model owner's commitment (the verifier then holds
+    /// the architecture only); otherwise it is public.
+    pub committed_model: bool,
+    /// The quotient is committed with BitZ and opened at `α`; otherwise it
+    /// is sent in the clear.
+    pub committed_quotient: bool,
+    /// The Ligerito ladder of the BitZ openers.
+    pub ligerito: BitZLigerito,
+    pub target_bits: usize,
+}
 
 /// What the prover and the verifier share.
 pub struct Setup {
@@ -87,23 +103,50 @@ pub struct Setup {
     /// The layout and the opener of the model owner's commitment (`None`:
     /// the model is public).
     pub weights: Option<(WeightLayout, BitZOpener)>,
+    /// The layout and the opener of a committed quotient (`None`: it is
+    /// sent in the clear).
+    pub quotient: Option<(QuotientLayout, BitZOpener)>,
     pub target_bits: usize,
 }
 
 impl Setup {
     /// `committed`: the model is the model owner's commitment (the verifier
-    /// then holds the architecture only).
+    /// then holds the architecture only). The quotient is sent in the clear
+    /// and the openings run BitZ's `fast` ladder.
     pub fn new(params: &Params, model: &Model, committed: bool, target_bits: usize) -> Result<Self, String> {
+        let options = Options {
+            committed_model: committed,
+            committed_quotient: false,
+            ligerito: BitZLigerito::Fast,
+            target_bits,
+        };
+        Self::with_options(params, model, &options)
+    }
+
+    pub fn with_options(params: &Params, model: &Model, options: &Options) -> Result<Self, String> {
+        let (ligerito, target_bits) = (options.ligerito, options.target_bits);
         let layout = WitnessLayout::new(params, model);
         let opener = BitZOpener::new(
             IntegerMatrixLayout { row_vars: layout.log_rows, col_vars: layout.log_columns },
-            BitZLigerito::Fast,
+            ligerito,
             target_bits,
         )
         .map_err(|error| format!("the witness opener: {error:?}"))?;
-        let weights = if committed {
+        let weights = if options.committed_model {
             let layout = WeightLayout::new(model);
-            let opener = layout.opener(target_bits)?;
+            let opener = layout.opener(ligerito, target_bits)?;
+            Some((layout, opener))
+        } else {
+            None
+        };
+        let quotient = if options.committed_quotient {
+            let layout = QuotientLayout::new(params);
+            let opener = BitZOpener::new(
+                IntegerMatrixLayout { row_vars: layout.log_rows, col_vars: layout.log_columns },
+                ligerito,
+                target_bits,
+            )
+            .map_err(|error| format!("the quotient opener: {error:?}"))?;
             Some((layout, opener))
         } else {
             None
@@ -113,10 +156,11 @@ impl Setup {
             hq: Hq::new(&params.primes),
             crt: Crt::new(&params.primes),
             ring: Ring::new(params.n, &params.primes),
-            shape: if committed { model.shape_only() } else { model.clone() },
+            shape: if options.committed_model { model.shape_only() } else { model.clone() },
             layout,
             opener,
             weights,
+            quotient,
             target_bits,
         })
     }
@@ -161,6 +205,8 @@ impl Setup {
         for value in [self.layout.log_rows, self.layout.log_columns, self.layout.used, self.target_bits] {
             hasher.update(&(value as u64).to_le_bytes());
         }
+        let quotient = self.quotient.as_ref().map_or(0, |(layout, _)| 1 + layout.log_columns);
+        hasher.update(&(quotient as u64).to_le_bytes());
         hasher.update(&keys.digest());
         hasher.update(&inputs.digest("vcryptonets/inputs/v1"));
         hasher.update(&outputs.digest("vcryptonets/outputs/v1"));
@@ -194,8 +240,7 @@ impl Setup {
 pub struct Proof {
     /// The commitment to the witness bits.
     pub commitment: Commitment,
-    /// `Q`: `N − 1` coefficients.
-    pub quotient: Vec<H>,
+    pub quotient: Quotient,
     /// Per key-switching level: the folds at `ρ_l` of the hashes of the
     /// digits, of the remainders and of the values (committed form).
     pub digits: Vec<Vec<H>>,
@@ -213,6 +258,15 @@ pub struct Proof {
     pub model0: H,
     pub witness: TensorOpening,
     pub weights: Option<WeightsProof>,
+}
+
+/// The quotient `Q`.
+#[derive(Clone, Debug)]
+pub enum Quotient {
+    /// Its `N − 1` coefficients.
+    Clear(Vec<H>),
+    /// A BitZ commitment to its limbs, `Q(α)` and the opening.
+    Committed { commitment: Commitment, value: H, opening: TensorOpening },
 }
 
 #[derive(Clone, Debug)]
@@ -247,8 +301,12 @@ impl Proof {
         count += self.digits.iter().map(Vec::len).sum::<usize>() + 2 * self.rems.len() + 2 * self.vals.len();
         count += self.levels.iter().map(|level| 3 * level.rounds.len() + 3).sum::<usize>();
         count += 2 * self.input_rounds.len();
+        let quotient = match &self.quotient {
+            Quotient::Clear(coefficients) => coefficients.len() * element,
+            Quotient::Committed { opening, .. } => 32 + element + opening.size_bytes(),
+        };
         ProofSize {
-            quotient: self.quotient.len() * element,
+            quotient,
             piop: 32 + count * element,
             witness_opening: self.witness.size_bytes(),
             weights_opening: self.weights.as_ref().map_or(0, |proof| proof.size_bytes(hq)),
@@ -264,6 +322,7 @@ pub struct Timings {
     pub hashing: f64,
     pub sumchecks: f64,
     pub witness_opening: f64,
+    pub quotient_opening: f64,
     pub weights_opening: f64,
     pub total: f64,
 }
@@ -349,7 +408,13 @@ fn form(hq: &Hq, k: &[H; 3], x0: &H, x1: &H) -> H {
 
 /// `∑_g eq[g]·poly_g(Y)` for integer polynomials given coefficient by
 /// coefficient as residues.
-fn fold_polys(hq: &Hq, eq: &[H], gates: usize, n: usize, coefficient: impl Fn(usize, usize) -> Scalar + Sync) -> Vec<H> {
+fn fold_polys(
+    hq: &Hq,
+    eq: &[H],
+    gates: usize,
+    n: usize,
+    coefficient: impl Fn(usize, usize) -> Scalar + Sync,
+) -> Vec<H> {
     let chunk = gates.div_ceil(rayon::current_num_threads().max(1)).max(1);
     (0..gates)
         .into_par_iter()
@@ -495,8 +560,11 @@ fn quotient(
         let moduli: Vec<&Modulus> = set.iter().map(|&u| &hq.moduli[u]).collect();
         let largest = moduli.iter().map(|m| u128::from(m.p)).max().expect("a prime");
         let cap = u128::MAX / (3 * largest * largest) - 1;
+        // Few, long segments: every segment owns an accumulator.
+        let segment = (lc.gates / (4 * rayon::current_num_threads().max(1))).max(1);
         let merged = (0..lc.gates)
             .into_par_iter()
+            .with_min_len(segment)
             .fold(
                 || Accumulator::new(set.len(), n),
                 |mut acc, j| {
@@ -634,10 +702,8 @@ fn quotient(
                 for point in 0..n {
                     let mut g = [0u64; D];
                     for coord in 0..D {
-                        g[coord] = modulus.add(
-                            modulus.mul(k0[coord], key[0][point]),
-                            modulus.mul(k1[coord], key[1][point]),
-                        );
+                        g[coord] =
+                            modulus.add(modulus.mul(k0[coord], key[0][point]), modulus.mul(k1[coord], key[1][point]));
                     }
                     let w = [coords[0][point], coords[1][point], coords[2][point], coords[3][point]];
                     let product = Hq::mul_at(modulus, hq.c[u], &g, &w);
@@ -677,9 +743,8 @@ fn witness_claims(
     let mut claims = Vec::new();
     for level in 0..setup.levels() - 1 {
         let at_rho = rho[..setup.rho_bits(level)].to_vec();
-        let mut push = |element, point: &Vec<H>, value| {
-            claims.push(WitnessClaim { level, element, point: point.clone(), value })
-        };
+        let mut push =
+            |element, point: &Vec<H>, value| claims.push(WitnessClaim { level, element, point: point.clone(), value });
         for (i, value) in digits[level].iter().enumerate() {
             push(Element::Digit(i), &at_rho, *value);
         }
@@ -779,9 +844,9 @@ pub(crate) fn prove_with(
     let mut transcript = Blake3Transcript::new();
     transcript.absorb_slice(&setup.statement_digest(keys, &trace.inputs, &trace.outputs));
     let weights_round0 = match (&setup.weights, weights_hint) {
-        (Some((_, opener)), Some(hint)) => Some(
-            opener.bind_external_prover(&mut transcript, hint).map_err(|error| format!("{error:?}"))?,
-        ),
+        (Some((_, opener)), Some(hint)) => {
+            Some(opener.bind_external_prover(&mut transcript, hint).map_err(|error| format!("{error:?}"))?)
+        }
         (None, None) => None,
         _ => return Err("the model commitment does not match the setup".into()),
     };
@@ -789,8 +854,7 @@ pub(crate) fn prove_with(
     // 1. The commitment.
     let clock = Instant::now();
     let hint = setup.opener.commit(layout.build(trace)).map_err(|error| format!("commit: {error:?}"))?;
-    let round0 =
-        setup.opener.bind_external_prover(&mut transcript, &hint).map_err(|error| format!("{error:?}"))?;
+    let round0 = setup.opener.bind_external_prover(&mut transcript, &hint).map_err(|error| format!("{error:?}"))?;
     timings.commit = clock.elapsed().as_secs_f64();
 
     let rho_len = (0..levels).map(|level| setup.rho_bits(level)).max().expect("levels");
@@ -814,13 +878,33 @@ pub(crate) fn prove_with(
     if check && top != H::ZERO {
         return Err("the trace does not satisfy the circuit".into());
     }
-    hq.absorb(&mut transcript, &quotient);
+    let quotient_state = match &setup.quotient {
+        None => {
+            hq.absorb(&mut transcript, &quotient);
+            None
+        }
+        Some((quotient_layout, opener)) => {
+            let hint = opener
+                .commit(quotient_layout.build(&quotient))
+                .map_err(|error| format!("the quotient commitment: {error:?}"))?;
+            let round0 = opener.bind_external_prover(&mut transcript, &hint).map_err(|error| format!("{error:?}"))?;
+            Some((hint, round0))
+        }
+    };
     timings.quotient = clock.elapsed().as_secs_f64();
 
     // 3. The hashes at α.
     let clock = Instant::now();
     let alpha = hq.sample(&mut transcript);
     let powers = Powers::new(hq, &alpha, n);
+    let quotient_at = quotient_state.as_ref().map(|_| {
+        let value = quotient
+            .iter()
+            .zip(&powers.all)
+            .fold(H::ZERO, |acc, (coefficient, power)| hq.add(&acc, &hq.mul(coefficient, power)));
+        hq.absorb(&mut transcript, &[value]);
+        value
+    });
     let row_lift = lift_all(&setup.crt, &powers.all);
     let folds = fold_columns(hint.rows(), LIMB_BITS, &row_lift);
     let column_hashes: Vec<H> = folds.par_iter().map(|fold| fold_to_h(hq, fold)).collect();
@@ -949,11 +1033,31 @@ pub(crate) fn prove_with(
     timings.witness_opening = clock.elapsed().as_secs_f64();
 
     let clock = Instant::now();
+    let quotient = match (quotient_state, &setup.quotient, quotient_at) {
+        (Some((quotient_hint, quotient_round0)), Some((quotient_layout, opener)), Some(value)) => {
+            let folds = fold_columns(quotient_hint.rows(), LIMB_BITS, &row_lift);
+            let opening = prove_tensor(
+                &setup.crt,
+                opener,
+                &quotient_hint,
+                quotient_round0,
+                &mut transcript,
+                &row_lift,
+                LIMB_BITS,
+                &quotient_layout.weights(hq),
+                &folds,
+            )?;
+            Quotient::Committed { commitment: quotient_hint.commitment.clone(), value, opening }
+        }
+        _ => Quotient::Clear(quotient),
+    };
+    timings.quotient_opening = clock.elapsed().as_secs_f64();
+
+    let clock = Instant::now();
     let level_models: Vec<H> = level_proofs.iter().map(|level| level.model).collect();
     let weights_proof = match (&setup.weights, weights_hint, weights_round0) {
         (Some((weight_layout, opener)), Some(weights_hint), Some(weights_round0)) => {
-            let claims =
-                model_claims(setup, &rho, &points, &input_point, &level_models, &model0, &bias_rho, &bias0);
+            let claims = model_claims(setup, &rho, &points, &input_point, &level_models, &model0, &bias_rho, &bias0);
             Some(weights::prove(
                 hq,
                 &setup.crt,
@@ -1009,7 +1113,12 @@ pub fn verify(
     if outputs.gates != shape.layers[levels].n_out || outputs.comps != 3 || outputs.set != params.levels[levels - 1] {
         return Err("outputs of the wrong shape".into());
     }
-    let well_formed = proof.quotient.len() == n - 1
+    let quotient_formed = match (&proof.quotient, &setup.quotient) {
+        (Quotient::Clear(coefficients), None) => coefficients.len() == n - 1,
+        (Quotient::Committed { .. }, Some(_)) => true,
+        _ => false,
+    };
+    let well_formed = quotient_formed
         && proof.digits.len() == levels - 1
         && proof.rems.len() == levels - 1
         && proof.vals.len() == levels - 1
@@ -1044,13 +1153,24 @@ pub fn verify(
     for _ in 1..3 * levels {
         tau.push(hq.mul(tau.last().expect("a power"), &tau_base));
     }
-    hq.absorb(&mut transcript, &proof.quotient);
+    let quotient_round0 = match (&proof.quotient, &setup.quotient) {
+        (Quotient::Committed { commitment, opening, .. }, Some((_, opener))) => Some(
+            opener
+                .bind_external_verifier(&mut transcript, commitment, &opening.proof)
+                .map_err(|error| format!("{error:?}"))?,
+        ),
+        (Quotient::Clear(coefficients), _) => {
+            hq.absorb(&mut transcript, coefficients);
+            None
+        }
+        _ => return Err("a malformed proof".into()),
+    };
     let alpha = hq.sample(&mut transcript);
     let powers = Powers::new(hq, &alpha, n);
-    hq.absorb(
-        &mut transcript,
-        &flatten_claims(&proof.digits, &proof.rems, &proof.vals, &proof.bias_rho, &proof.sums),
-    );
+    if let Quotient::Committed { value, .. } = &proof.quotient {
+        hq.absorb(&mut transcript, &[*value]);
+    }
+    hq.absorb(&mut transcript, &flatten_claims(&proof.digits, &proof.rems, &proof.vals, &proof.bias_rho, &proof.sums));
 
     // T(α) = (α^N + 1)·Q(α).
     let sigma = sum(hq, &powers.all);
@@ -1075,14 +1195,11 @@ pub fn verify(
         let level_layout = &layout.levels[level];
         let mass = sum(hq, &eq[..level_layout.gates]);
         let shift = hq.mul(&sigma, &mass);
-        let unshift = |value: &H, bits: u32| {
-            hq.sub(value, &hq.mul_scalar(&shift, &hq.scalar_from_u128(1u128 << (bits - 1))))
-        };
+        let unshift =
+            |value: &H, bits: u32| hq.sub(value, &hq.mul_scalar(&shift, &hq.scalar_from_u128(1u128 << (bits - 1))));
         let digits: Vec<H> = proof.digits[level].iter().map(|value| unshift(value, level_layout.u_ks)).collect();
-        let rems = [
-            unshift(&proof.rems[level][0], level_layout.u_rs),
-            unshift(&proof.rems[level][1], level_layout.u_rs),
-        ];
+        let rems =
+            [unshift(&proof.rems[level][0], level_layout.u_rs), unshift(&proof.rems[level][1], level_layout.u_rs)];
         let key = hash_key(setup, &powers, keys, level);
         let term = linear_level(
             hq,
@@ -1096,10 +1213,13 @@ pub fn verify(
         );
         total = hq.add(&total, &term);
     }
-    let mut q_at = H::ZERO;
-    for (coefficient, power) in proof.quotient.iter().zip(&powers.all) {
-        q_at = hq.add(&q_at, &hq.mul(coefficient, power));
-    }
+    let q_at = match &proof.quotient {
+        Quotient::Clear(coefficients) => coefficients
+            .iter()
+            .zip(&powers.all)
+            .fold(H::ZERO, |acc, (coefficient, power)| hq.add(&acc, &hq.mul(coefficient, power))),
+        Quotient::Committed { value, .. } => *value,
+    };
     let vanishing = hq.add(&hq.mul(&powers.all[n - 1], &alpha), &hq.one());
     if total != hq.mul(&vanishing, &q_at) {
         return Err("the combined congruence fails at the evaluation point".into());
@@ -1128,10 +1248,7 @@ pub fn verify(
     hq.absorb(&mut transcript, &[proof.bias0]);
     let zeta = hq.sample(&mut transcript);
     let first = &proof.levels[0].x;
-    let claim = hq.sub(
-        &hq.add(&first[0], &hq.mul(&zeta, &first[1])),
-        &hq.mul_scalar(&proof.bias0, &params.eps(0)),
-    );
+    let claim = hq.sub(&hq.add(&first[0], &hq.mul(&zeta, &first[1])), &hq.mul_scalar(&proof.bias0, &params.eps(0)));
     let (last, input_point) = verify_rounds(hq, &mut transcript, claim, &proof.input_rounds, shape.in_bits)
         .ok_or("a malformed input sumcheck")?;
     hq.absorb(&mut transcript, &[proof.model0]);
@@ -1164,18 +1281,27 @@ pub fn verify(
         &value,
         &proof.witness,
     )?;
+    if let (Quotient::Committed { commitment, value, opening }, Some((quotient_layout, opener)), Some(round0)) =
+        (&proof.quotient, &setup.quotient, quotient_round0)
+    {
+        verify_tensor(
+            hq,
+            &setup.crt,
+            opener,
+            commitment,
+            round0,
+            &mut transcript,
+            &powers.all,
+            LIMB_BITS,
+            &quotient_layout.weights(hq),
+            value,
+            opening,
+        )?;
+    }
 
     let level_models: Vec<H> = proof.levels.iter().map(|level| level.model).collect();
-    let claims = model_claims(
-        setup,
-        &rho,
-        &points,
-        &input_point,
-        &level_models,
-        &proof.model0,
-        &proof.bias_rho,
-        &proof.bias0,
-    );
+    let claims =
+        model_claims(setup, &rho, &points, &input_point, &level_models, &proof.model0, &proof.bias_rho, &proof.bias0);
     match (&setup.weights, weights_commitment, &proof.weights, weights_round0) {
         (Some((weight_layout, opener)), Some(commitment), Some(weights_proof), Some(weights_round0)) => {
             weights::verify(
@@ -1221,9 +1347,13 @@ mod tests {
 
     #[test]
     fn a_public_model_proves_and_false_statements_fail() {
-        for rescale in [Rescale::Standard, Rescale::Rational] {
+        for (rescale, committed_quotient) in
+            [(Rescale::Standard, false), (Rescale::Rational, false), (Rescale::Standard, true)]
+        {
             let (scheme, model, trace) = two_level_dense(rescale);
-            let setup = Setup::new(&scheme.params, &model, false, 100).unwrap();
+            let options =
+                Options { committed_model: false, committed_quotient, ligerito: BitZLigerito::Fast, target_bits: 100 };
+            let setup = Setup::with_options(&scheme.params, &model, &options).unwrap();
             let keys = &scheme.public;
             let (proof, _) = prove(&setup, &model, keys, &trace, None).unwrap();
             verify(&setup, keys, &trace.inputs, &trace.outputs, None, &proof).unwrap();
@@ -1256,8 +1386,18 @@ mod tests {
             let one = setup.hq.one();
             let bump = |value: &mut H| *value = setup.hq.add(value, &one);
             let mut tampered = proof.clone();
-            bump(&mut tampered.quotient[5]);
+            match &mut tampered.quotient {
+                Quotient::Clear(coefficients) => bump(&mut coefficients[5]),
+                Quotient::Committed { value, .. } => bump(value),
+            }
             assert!(verify(&setup, keys, &trace.inputs, &trace.outputs, None, &tampered).is_err());
+            // A quotient in the other form than the setup's.
+            if committed_quotient {
+                let mut tampered = proof.clone();
+                tampered.quotient = Quotient::Clear(vec![H::ZERO; scheme.params.n - 1]);
+                assert!(verify(&setup, keys, &trace.inputs, &trace.outputs, None, &tampered).is_err());
+            }
+            assert_eq!(matches!(proof.quotient, Quotient::Committed { .. }), committed_quotient);
             let mut tampered = proof.clone();
             bump(&mut tampered.vals[0][1]);
             assert!(verify(&setup, keys, &trace.inputs, &trace.outputs, None, &tampered).is_err());
@@ -1276,8 +1416,7 @@ mod tests {
     #[test]
     fn a_committed_convolutional_model_proves() {
         let net = Net::synthetic_conv("c", 2, 6, 3, 3, 2, 1, &[5, 3], 3, 6, 7);
-        let (net, scheme, model, trace) =
-            small_instance(net, 256, 26.0, vec![17.0], 40.0, Rescale::Standard, 6, 3.2);
+        let (net, scheme, model, trace) = small_instance(net, 256, 26.0, vec![17.0], 40.0, Rescale::Standard, 6, 3.2);
         let setup = Setup::new(&scheme.params, &model, true, 100).unwrap();
         let keys = &scheme.public;
         let hint = setup.commit_model(&model).unwrap();
@@ -1293,9 +1432,7 @@ mod tests {
         // The honest algorithm on the other model's commitment: the trace
         // was evaluated on `model`, so the claims on the model are false.
         let (forged, _) = prove_with(&setup, &model, keys, &trace, Some(&other_hint), false).unwrap();
-        assert!(
-            verify(&setup, keys, &trace.inputs, &trace.outputs, Some(&other_hint.commitment), &forged).is_err()
-        );
+        assert!(verify(&setup, keys, &trace.inputs, &trace.outputs, Some(&other_hint.commitment), &forged).is_err());
         let _ = net;
     }
 

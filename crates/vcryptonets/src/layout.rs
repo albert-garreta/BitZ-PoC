@@ -25,7 +25,7 @@
 use rayon::prelude::*;
 
 use crate::circuit::{Model, Trace, ceil_log2};
-use crate::hq::{H, Hq};
+use crate::hq::{D, H, Hq};
 use crate::params::Params;
 
 pub const LIMB_BITS: usize = 16;
@@ -93,9 +93,7 @@ impl LevelLayout {
         match element {
             Element::Digit(i) => (i * digits, &self.digit_weights),
             Element::Rem(b) => (self.set.len() * digits + b * rems, &self.rem_weights),
-            Element::Val(b) => {
-                (self.set.len() * digits + 2 * rems + b * self.val_weights.len(), &self.val_weights)
-            }
+            Element::Val(b) => (self.set.len() * digits + 2 * rems + b * self.val_weights.len(), &self.val_weights),
         }
     }
 
@@ -266,6 +264,73 @@ pub fn column_weights(hq: &Hq, layout: &WitnessLayout, claims: &[WitnessClaim], 
         power = hq.mul(&power, beta);
     }
     (weights, value)
+}
+
+/// The layout of a committed quotient. `Q ∈ H_q[Y]` has at most `N`
+/// coefficients, each of `D` residues at every prime; one column is one
+/// 16-bit limb plane of one coordinate at one prime, on the rows of the
+/// witness (`(k, j)` with weight `α^k·2^j`). Any limbs are a quotient: its
+/// residues are used modulo their prime.
+#[derive(Clone, Debug)]
+pub struct QuotientLayout {
+    pub n: usize,
+    /// Per prime: its first column and the limbs of a residue.
+    pub primes: Vec<(usize, usize)>,
+    pub used: usize,
+    pub log_rows: usize,
+    pub log_columns: usize,
+}
+
+impl QuotientLayout {
+    pub fn new(params: &Params) -> Self {
+        let mut primes = Vec::new();
+        let mut base = 0;
+        for &prime in &params.primes {
+            let limbs = ((64 - prime.leading_zeros()) as usize).div_ceil(LIMB_BITS);
+            primes.push((base, limbs));
+            base += D * limbs;
+        }
+        let log_rows = ceil_log2(params.n) + 4;
+        let log_columns = ceil_log2(base).max(MIN_LOG_BITS.saturating_sub(log_rows));
+        Self { n: params.n, primes, used: base, log_rows, log_columns }
+    }
+
+    pub fn columns(&self) -> usize {
+        1 << self.log_columns
+    }
+
+    /// The committed bits of `Q`.
+    pub fn build(&self, quotient: &[H]) -> Vec<Vec<u64>> {
+        assert!(quotient.len() <= self.n);
+        let words = self.n * LIMB_BITS / 64;
+        let mut columns = vec![vec![0u64; words]; self.columns()];
+        for (u, &(base, limbs)) in self.primes.iter().enumerate() {
+            for d in 0..D {
+                for i in 0..limbs {
+                    let column = &mut columns[base + d * limbs + i];
+                    for (k, value) in quotient.iter().enumerate() {
+                        let limb = value.0[u][d] >> (LIMB_BITS * i) & LIMB_MASK as u64;
+                        column[k / 4] |= limb << (LIMB_BITS * (k % 4));
+                    }
+                }
+            }
+        }
+        columns
+    }
+
+    /// The column weights of the claim `Q(α)`: limb `i` of coordinate `d`
+    /// at prime `u` weighs `2^(16i)·X^d` at that prime and zero elsewhere.
+    pub fn weights(&self, hq: &Hq) -> Vec<H> {
+        let mut weights = vec![H::ZERO; self.columns()];
+        for (u, &(base, limbs)) in self.primes.iter().enumerate() {
+            for d in 0..D {
+                for i in 0..limbs {
+                    weights[base + d * limbs + i].0[u][d] = hq.moduli[u].reduce(1u64 << (LIMB_BITS * i));
+                }
+            }
+        }
+        weights
+    }
 }
 
 #[cfg(test)]

@@ -154,11 +154,7 @@ pub fn fold_columns(columns: &[Vec<u64>], width: usize, rows: &[[u128; D]]) -> V
             let mut out = [[0u64; 3]; D];
             for i in 0..D {
                 let middle = (acc_low[i] >> 64) + (acc_high[i] & u128::from(u64::MAX));
-                out[i] = [
-                    acc_low[i] as u64,
-                    middle as u64,
-                    ((acc_high[i] >> 64) + (middle >> 64)) as u64,
-                ];
+                out[i] = [acc_low[i] as u64, middle as u64, ((acc_high[i] >> 64) + (middle >> 64)) as u64];
             }
             out
         })
@@ -305,15 +301,7 @@ pub fn prove_tensor<T: Transcript + Send>(
     let mu = mu_prime(folds, &col_lift);
     let projection = project(transcript, opener, row_lift, width, &col_lift, &mu)?;
     let proof = opener
-        .prove_external(
-            transcript,
-            hint,
-            round0,
-            projection.q,
-            projection.rows,
-            projection.columns,
-            projection.target,
-        )
+        .prove_external(transcript, hint, round0, projection.q, projection.rows, projection.columns, projection.target)
         .map_err(|error| format!("BitZ opening: {error:?}"))?;
     Ok(TensorOpening { mu, proof })
 }
@@ -402,10 +390,7 @@ mod tests {
     /// value and a wrong lift are rejected.
     #[test]
     fn a_tensor_claim_opens() {
-        let primes = [
-            crate::zq::prime_below(45.0, 512, &[]),
-            crate::zq::prime_below(44.0, 512, &[]),
-        ];
+        let primes = [crate::zq::prime_below(45.0, 512, &[]), crate::zq::prime_below(44.0, 512, &[])];
         let (hq, crt) = (Hq::new(&primes), Crt::new(&primes));
         let (width, groups, log_columns) = (16usize, 1usize << 9, 9usize);
         let layout = IntegerMatrixLayout { row_vars: 13, col_vars: log_columns };
@@ -440,14 +425,12 @@ mod tests {
 
         let mut prover = Blake3Transcript::new();
         let round0 = opener.bind_external_prover(&mut prover, &hint).unwrap();
-        let opening =
-            prove_tensor(&crt, &opener, &hint, round0, &mut prover, &row_lift, width, &col, &folds).unwrap();
+        let opening = prove_tensor(&crt, &opener, &hint, round0, &mut prover, &row_lift, width, &col, &folds).unwrap();
         assert_eq!(mu_to_h(&hq, &opening.mu), value);
 
         let check = |value: &H, opening: &TensorOpening| {
             let mut verifier = Blake3Transcript::new();
-            let round0 =
-                opener.bind_external_verifier(&mut verifier, &hint.commitment, &opening.proof).unwrap();
+            let round0 = opener.bind_external_verifier(&mut verifier, &hint.commitment, &opening.proof).unwrap();
             verify_tensor(
                 &hq,
                 &crt,

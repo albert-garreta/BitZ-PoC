@@ -1,0 +1,90 @@
+== mnist-16: 784 inputs -> 845 -> 16 -> 10 (10000 test inputs)
+N = 4096, U = 2 primes, log Delta_in = 27.5
+  level 0: primes [45.38, 45.03] bits, log q = 90.4 (needs 68.9), pre 62.4
+  level 1: primes [45.03] bits, log q = 45.0 (needs 45.0), pre 36.2
+  log q_top = 90.4 (128-bit bound Some(109.0))
+  wire maxima over 10000 inputs: [1.76, 11.64, 56.75]
+  loaded, keys and 784 input ciphertexts in 0.09 s
+  encrypted evaluation: 0.03 s
+  decrypted vs plaintext over 2048 inputs: max |error| 0.7837, same class 2045/2048, accuracy 96.24 %
+  witness: 288 columns of 65536 bits in use (2^25 committed bits); setup and model commitment (2^22 bits, 2-bit entries) 0.01 s
+  cold run: prove 0.329 s, verify 0.068 s
+  prove (median of 5): 0.310 s = commit 0.014 + quotient 0.123 + hashing 0.014 + sumchecks 0.004 + witness opening 0.093 + model opening 0.019
+  verify (median): 0.061 s
+  proof: 375.4 KiB = quotient 192.0 + PIOP 3.9 + witness opening 97.7 + model opening 81.7
+  RESULT mnist-16 threads=1 prove_s=0.310 verify_s=0.061 proof_kib=375.4 log_bits=25 batch=2048 ligerito=custom:3:4 peak_rss_gib=0.54
+== mnist-32: 784 inputs -> 845 -> 32 -> 10 (10000 test inputs)
+N = 4096, U = 2 primes, log Delta_in = 25.75
+  level 0: primes [48.05, 47.48] bits, log q = 95.5 (needs 71.5), pre 65.1
+  level 1: primes [47.48] bits, log q = 47.5 (needs 47.5), pre 38.3
+  log q_top = 95.5 (128-bit bound Some(109.0))
+  wire maxima over 10000 inputs: [1.86, 11.02, 74.76]
+  loaded, keys and 784 input ciphertexts in 0.09 s
+  encrypted evaluation: 0.04 s
+  decrypted vs plaintext over 2048 inputs: max |error| 1.3697, same class 2047/2048, accuracy 98.78 %
+  witness: 704 columns of 65536 bits in use (2^26 committed bits); setup and model commitment (2^22 bits, 4-bit entries) 0.01 s
+  cold run: prove 0.412 s, verify 0.061 s
+  prove (median of 5): 0.386 s = commit 0.029 + quotient 0.130 + hashing 0.018 + sumchecks 0.004 + witness opening 0.144 + model opening 0.019
+  verify (median): 0.059 s
+  proof: 405.9 KiB = quotient 207.9 + PIOP 4.4 + witness opening 119.2 + model opening 74.3
+  RESULT mnist-32 threads=1 prove_s=0.386 verify_s=0.059 proof_kib=405.9 log_bits=26 batch=2048 ligerito=custom:3:4 peak_rss_gib=0.64
+== mnist-100: 784 inputs -> 845 -> 100 -> 10 (10000 test inputs)
+N = 4096, U = 2 primes, log Delta_in = 26.25
+  level 0: primes [48.55, 47.93] bits, log q = 96.5 (needs 71.8), pre 65.6
+  level 1: primes [47.93] bits, log q = 47.9 (needs 47.9), pre 38.2
+  log q_top = 96.5 (128-bit bound Some(109.0))
+  wire maxima over 10000 inputs: [1.7, 9.53, 107.45]
+  loaded, keys and 784 input ciphertexts in 0.10 s
+  encrypted evaluation: 0.08 s
+  decrypted vs plaintext over 2048 inputs: max |error| 1.1171, same class 2046/2048, accuracy 98.73 %
+  witness: 2200 columns of 65536 bits in use (2^28 committed bits); setup and model commitment (2^22 bits, 4-bit entries) 0.01 s
+  cold run: prove 0.882 s, verify 0.062 s
+  prove (median of 5): 0.841 s = commit 0.053 + quotient 0.184 + hashing 0.037 + sumchecks 0.004 + witness opening 0.496 + model opening 0.020
+  verify (median): 0.059 s
+  proof: 468.2 KiB = quotient 207.9 + PIOP 4.7 + witness opening 181.7 + model opening 73.9
+  RESULT mnist-100 threads=1 prove_s=0.841 verify_s=0.059 proof_kib=468.2 log_bits=28 batch=2048 ligerito=custom:3:4 peak_rss_gib=1.27
+== cifar-128: 3072 inputs -> 14027 -> 128 -> 10 (10000 test inputs)
+N = 4096, U = 2 primes, log Delta_in = 25
+  level 0: primes [49.66, 49.30] bits, log q = 99.0 (needs 73.4), pre 65.4
+  level 1: primes [49.30] bits, log q = 49.3 (needs 49.3), pre 38.4
+  log q_top = 99.0 (128-bit bound Some(109.0))
+  wire maxima over 10000 inputs: [3.25, 32.45, 232.07]
+  loaded, keys and 3072 input ciphertexts in 1.35 s
+  encrypted evaluation: 2.89 s
+  decrypted vs plaintext over 2048 inputs: max |error| 1.2652, same class 2017/2048, accuracy 75.05 %
+  witness: 3072 columns of 65536 bits in use (2^28 committed bits); setup and model commitment (2^25 bits, 4-bit entries) 0.02 s
+  cold run: prove 2.954 s, verify 0.223 s
+  prove (median of 5): 2.837 s = commit 0.055 + quotient 1.743 + hashing 0.121 + sumchecks 0.072 + witness opening 0.450 + model opening 0.237
+  verify (median): 0.222 s
+  proof: 506.8 KiB = quotient 223.9 + PIOP 5.9 + witness opening 181.2 + model opening 95.6
+  RESULT cifar-128 threads=1 prove_s=2.837 verify_s=0.222 proof_kib=506.8 log_bits=28 batch=2048 ligerito=custom:3:4 peak_rss_gib=5.78
+== cifar-256: 3072 inputs -> 14027 -> 256 -> 10 (10000 test inputs)
+N = 4096, U = 2 primes, log Delta_in = 25
+  level 0: primes [49.71, 49.60] bits, log q = 99.3 (needs 73.1), pre 65.5
+  level 1: primes [49.60] bits, log q = 49.6 (needs 49.6), pre 38.6
+  log q_top = 99.3 (128-bit bound Some(109.0))
+  wire maxima over 10000 inputs: [3.25, 24.66, 259.73]
+  loaded, keys and 3072 input ciphertexts in 1.73 s
+  encrypted evaluation: 4.25 s
+  decrypted vs plaintext over 2048 inputs: max |error| 1.6731, same class 2023/2048, accuracy 77.44 %
+  witness: 6144 columns of 65536 bits in use (2^29 committed bits); setup and model commitment (2^26 bits, 4-bit entries) 0.02 s
+  cold run: prove 4.076 s, verify 0.269 s
+  prove (median of 5): 3.547 s = commit 0.120 + quotient 1.852 + hashing 0.153 + sumchecks 0.072 + witness opening 0.866 + model opening 0.320
+  verify (median): 0.222 s
+  proof: 603.0 KiB = quotient 223.9 + PIOP 6.1 + witness opening 259.4 + model opening 113.6
+  RESULT cifar-256 threads=1 prove_s=3.547 verify_s=0.222 proof_kib=603.0 log_bits=29 batch=2048 ligerito=custom:3:4 peak_rss_gib=5.86
+== cifar-512: 3072 inputs -> 14027 -> 512 -> 10 (10000 test inputs)
+N = 4096, U = 2 primes, log Delta_in = 23
+  level 0: primes [49.67, 49.55] bits, log q = 99.2 (needs 73.1), pre 65.4
+  level 1: primes [49.55] bits, log q = 49.6 (needs 49.6), pre 38.6
+  log q_top = 99.2 (128-bit bound Some(109.0))
+  wire maxima over 10000 inputs: [3.55, 24.86, 240.17]
+  loaded, keys and 3072 input ciphertexts in 1.64 s
+  encrypted evaluation: 3.61 s
+  decrypted vs plaintext over 2048 inputs: max |error| 1.6756, same class 2022/2048, accuracy 77.10 %
+  witness: 12288 columns of 65536 bits in use (2^30 committed bits); setup and model commitment (2^28 bits, 8-bit entries) 0.06 s
+  cold run: prove 5.484 s, verify 0.233 s
+  prove (median of 5): 5.253 s = commit 0.262 + quotient 2.019 + hashing 0.239 + sumchecks 0.081 + witness opening 1.704 + model opening 0.774
+  verify (median): 0.231 s
+  proof: 762.6 KiB = quotient 223.9 + PIOP 6.3 + witness opening 395.5 + model opening 136.9
+  RESULT cifar-512 threads=1 prove_s=5.253 verify_s=0.231 proof_kib=762.6 log_bits=30 batch=2048 ligerito=custom:3:4 peak_rss_gib=6.47

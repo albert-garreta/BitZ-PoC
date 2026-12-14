@@ -64,21 +64,13 @@ impl Modulus {
     /// `x mod p` for a signed word.
     #[inline(always)]
     pub fn reduce_i64(&self, x: i64) -> u64 {
-        if x >= 0 {
-            self.reduce(x as u64)
-        } else {
-            self.neg(self.reduce(x.unsigned_abs()))
-        }
+        if x >= 0 { self.reduce(x as u64) } else { self.neg(self.reduce(x.unsigned_abs())) }
     }
 
     /// `x mod p` for a signed double word.
     #[inline(always)]
     pub fn reduce_i128(&self, x: i128) -> u64 {
-        if x >= 0 {
-            self.reduce_u128(x as u128)
-        } else {
-            self.neg(self.reduce_u128(x.unsigned_abs()))
-        }
+        if x >= 0 { self.reduce_u128(x as u128) } else { self.neg(self.reduce_u128(x.unsigned_abs())) }
     }
 
     #[inline(always)]
@@ -458,9 +450,7 @@ mod tests {
             ntt.inverse_cyclic(&mut x);
             assert_eq!(x, a);
             // Products.
-            for (negacyclic, expected) in
-                [(true, schoolbook(&a, &b, p, true)), (false, schoolbook(&a, &b, p, false))]
-            {
+            for (negacyclic, expected) in [(true, schoolbook(&a, &b, p, true)), (false, schoolbook(&a, &b, p, false))] {
                 let (mut x, mut y) = (a.clone(), b.clone());
                 if negacyclic {
                     ntt.forward(&mut x);
@@ -469,8 +459,7 @@ mod tests {
                     ntt.forward_cyclic(&mut x);
                     ntt.forward_cyclic(&mut y);
                 }
-                let mut z: Vec<u64> =
-                    x.iter().zip(&y).map(|(&u, &v)| ntt.modulus.mul(u, v)).collect();
+                let mut z: Vec<u64> = x.iter().zip(&y).map(|(&u, &v)| ntt.modulus.mul(u, v)).collect();
                 if negacyclic {
                     ntt.inverse(&mut z);
                 } else {

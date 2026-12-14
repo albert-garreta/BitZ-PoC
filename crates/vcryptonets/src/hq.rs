@@ -249,8 +249,7 @@ impl Hq {
         let mut out = H::ZERO;
         for (u, m) in self.moduli.iter().enumerate() {
             for i in 0..D {
-                out.0[u][i] =
-                    bitz::prime_sampling::sample_residue(transcript, u128::from(m.p)) as u64;
+                out.0[u][i] = bitz::prime_sampling::sample_residue(transcript, u128::from(m.p)) as u64;
             }
         }
         out

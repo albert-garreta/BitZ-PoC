@@ -14,7 +14,15 @@ use std::path::Path;
 pub enum Kind {
     Dense,
     /// `K` is `(C_out, C_in, f, f)`; the input is `(C_in, H, W)`.
-    Conv { channels_out: usize, channels_in: usize, f: usize, h: usize, w: usize, stride: usize, pad: usize },
+    Conv {
+        channels_out: usize,
+        channels_in: usize,
+        f: usize,
+        h: usize,
+        w: usize,
+        stride: usize,
+        pad: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -146,8 +154,7 @@ impl Net {
     pub fn forward(&self, x: &[f64]) -> Vec<Vec<f64>> {
         let mut out: Vec<Vec<f64>> = Vec::with_capacity(self.layers.len());
         for (i, layer) in self.layers.iter().enumerate() {
-            let input: Vec<f64> =
-                if i == 0 { x.to_vec() } else { out[i - 1].iter().map(|z| z * z).collect() };
+            let input: Vec<f64> = if i == 0 { x.to_vec() } else { out[i - 1].iter().map(|z| z * z).collect() };
             let rows = self.rows(i);
             let z = rows
                 .iter()
@@ -169,10 +176,7 @@ impl Net {
         let key = (self.layers[layer].weights.as_ptr() as usize, layer);
         let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
         let mut guard = cache.lock().expect("cache");
-        guard
-            .entry(key)
-            .or_insert_with(|| std::sync::Arc::new(self.layers[layer].sparse_rows()))
-            .clone()
+        guard.entry(key).or_insert_with(|| std::sync::Arc::new(self.layers[layer].sparse_rows())).clone()
     }
 
     /// `max |z_i|` over the wires of each layer and over the first `count`
@@ -194,10 +198,7 @@ impl Net {
 
     /// The predicted class of an output vector.
     pub fn argmax(z: &[f64]) -> usize {
-        z.iter()
-            .enumerate()
-            .fold((0, f64::NEG_INFINITY), |best, (i, &v)| if v > best.1 { (i, v) } else { best })
-            .0
+        z.iter().enumerate().fold((0, f64::NEG_INFINITY), |best, (i, &v)| if v > best.1 { (i, v) } else { best }).0
     }
 
     /// Reads `models/NAME` and the test set it names from `root`.
@@ -247,8 +248,7 @@ impl Net {
         for pair in widths.windows(2) {
             let (n_in, n_out) = (pair[0], pair[1]);
             let span = 2 * max_weight as u64 + 1;
-            let weights: Vec<i32> =
-                (0..n_in * n_out).map(|_| rng.below(span) as i32 - max_weight).collect();
+            let weights: Vec<i32> = (0..n_in * n_out).map(|_| rng.below(span) as i32 - max_weight).collect();
             // A scale that keeps the wires of order one.
             let scale = 1.0 / (f64::from(max_weight) * (n_in as f64).sqrt());
             let bias: Vec<f64> = (0..n_out).map(|_| rng.unit() - 0.5).collect();
@@ -256,9 +256,8 @@ impl Net {
         }
         let x_test: Vec<u8> = (0..samples * widths[0]).map(|_| rng.below(256) as u8).collect();
         let mut net = Self { name: name.to_owned(), layers, x_test, y_test: vec![0; samples] };
-        net.y_test = (0..samples)
-            .map(|k| Self::argmax(net.forward(&net.input(k)).last().expect("layers")) as u8)
-            .collect();
+        net.y_test =
+            (0..samples).map(|k| Self::argmax(net.forward(&net.input(k)).last().expect("layers")) as u8).collect();
         net
     }
 
@@ -281,8 +280,7 @@ impl Net {
     ) -> Self {
         let mut rng = crate::ckks::Prng::new(seed, "synthetic-conv");
         let span = 2 * max_weight as u64 + 1;
-        let kernel: Vec<i32> =
-            (0..channels * c_in * f * f).map(|_| rng.below(span) as i32 - max_weight).collect();
+        let kernel: Vec<i32> = (0..channels * c_in * f * f).map(|_| rng.below(span) as i32 - max_weight).collect();
         let m = (side + 2 * pad - f) / stride + 1;
         let n_out = channels * m * m;
         let scale = 1.0 / (f64::from(max_weight) * ((c_in * f * f) as f64).sqrt());
@@ -295,9 +293,8 @@ impl Net {
         layers.extend(tail.layers);
         let x_test: Vec<u8> = (0..samples * c_in * side * side).map(|_| rng.below(256) as u8).collect();
         let mut net = Self { name: name.to_owned(), layers, x_test, y_test: vec![0; samples] };
-        net.y_test = (0..samples)
-            .map(|k| Self::argmax(net.forward(&net.input(k)).last().expect("layers")) as u8)
-            .collect();
+        net.y_test =
+            (0..samples).map(|k| Self::argmax(net.forward(&net.input(k)).last().expect("layers")) as u8).collect();
         net
     }
 }
@@ -328,8 +325,7 @@ pub mod npy {
             }
             _ => return Err(bad()),
         };
-        let header = std::str::from_utf8(bytes.get(offset..offset + header_len).ok_or_else(bad)?)
-            .map_err(|_| bad())?;
+        let header = std::str::from_utf8(bytes.get(offset..offset + header_len).ok_or_else(bad)?).map_err(|_| bad())?;
         let field = |key: &str| -> Option<&str> {
             let start = header.find(key)? + key.len();
             Some(header[start..].trim_start_matches([':', ' ']))
@@ -359,7 +355,12 @@ pub mod npy {
         let n = count(&array.shape);
         let values = match array.descr.as_str() {
             "<i8" => array.data.chunks_exact(8).take(n).map(|c| i64::from_le_bytes(c.try_into().expect("8"))).collect(),
-            "<i4" => array.data.chunks_exact(4).take(n).map(|c| i64::from(i32::from_le_bytes(c.try_into().expect("4")))).collect(),
+            "<i4" => array
+                .data
+                .chunks_exact(4)
+                .take(n)
+                .map(|c| i64::from(i32::from_le_bytes(c.try_into().expect("4"))))
+                .collect(),
             "|u1" => array.data.iter().take(n).map(|&b| i64::from(b)).collect(),
             other => return Err(format!("{}: integer type {other} is not supported", path.display())),
         };
@@ -371,7 +372,12 @@ pub mod npy {
         let n = count(&array.shape);
         let values = match array.descr.as_str() {
             "<f8" => array.data.chunks_exact(8).take(n).map(|c| f64::from_le_bytes(c.try_into().expect("8"))).collect(),
-            "<f4" => array.data.chunks_exact(4).take(n).map(|c| f64::from(f32::from_le_bytes(c.try_into().expect("4")))).collect(),
+            "<f4" => array
+                .data
+                .chunks_exact(4)
+                .take(n)
+                .map(|c| f64::from(f32::from_le_bytes(c.try_into().expect("4"))))
+                .collect(),
             other => return Err(format!("{}: float type {other} is not supported", path.display())),
         };
         Ok((array.shape, values))
@@ -417,9 +423,8 @@ mod tests {
         // right 2x2 block on pixels (0,0), (0,1), (1,0), (1,1).
         assert_eq!(rows[0], vec![(0, 5), (1, 6), (4, 8), (5, 9)]);
         // Output (1, 1) reads rows 1..3, cols 1..3: the whole kernel.
-        let expected: Vec<(u32, i32)> = (0..3)
-            .flat_map(|u| (0..3).map(move |v| (((1 + u) * 4 + 1 + v) as u32, (u * 3 + v + 1) as i32)))
-            .collect();
+        let expected: Vec<(u32, i32)> =
+            (0..3).flat_map(|u| (0..3).map(move |v| (((1 + u) * 4 + 1 + v) as u32, (u * 3 + v + 1) as i32))).collect();
         assert_eq!(rows[3], expected);
     }
 

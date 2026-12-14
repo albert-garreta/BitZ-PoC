@@ -259,10 +259,10 @@ impl WeightLayout {
         1 << self.log_columns
     }
 
-    pub fn opener(&self, target_bits: usize) -> Result<BitZOpener, String> {
+    pub fn opener(&self, ligerito: BitZLigerito, target_bits: usize) -> Result<BitZOpener, String> {
         BitZOpener::new(
             IntegerMatrixLayout { row_vars: self.log_rows, col_vars: self.log_columns },
-            BitZLigerito::Fast,
+            ligerito,
             target_bits,
         )
         .map_err(|error| format!("the weights opener: {error:?}"))
@@ -290,7 +290,8 @@ impl WeightLayout {
                     }
                     let (f, channels) = (geometry.f, geometry.channels_in);
                     for (index, &weight) in layer.weights.iter().enumerate() {
-                        let (t, c, u, v) = (index / (channels * f * f), index / (f * f) % channels, index / f % f, index % f);
+                        let (t, c, u, v) =
+                            (index / (channels * f * f), index / (f * f) % channels, index / f % f, index % f);
                         let x = geometry.kernel_position(t, c, u, v);
                         column[x * bits / 64] &= !((mask as u64) << (x * bits % 64));
                         set(column, x, (i64::from(weight) + offset) as u64);
@@ -502,8 +503,7 @@ pub fn prove<T: Transcript + Send>(
     transcript: &mut T,
     claims: &[WeightClaim],
 ) -> Result<WeightsProof, String> {
-    let functionals: Vec<Functional> =
-        claims.iter().map(|claim| Functional::new(hq, model, layout, claim)).collect();
+    let functionals: Vec<Functional> = claims.iter().map(|claim| Functional::new(hq, model, layout, claim)).collect();
     let beta = hq.sample(transcript);
     let mut power = hq.one();
     let mut pairs = Vec::with_capacity(claims.len());
@@ -523,17 +523,8 @@ pub fn prove<T: Transcript + Send>(
     let (columns, _) = combine(hq, layout, &functionals, &folds, &gamma);
     let row_lift = lift_all(crt, &hq.eq_table(&point));
     let column_folds = fold_columns(hint.rows(), layout.entry_bits, &row_lift);
-    let opening = prove_tensor(
-        crt,
-        opener,
-        hint,
-        round0,
-        transcript,
-        &row_lift,
-        layout.entry_bits,
-        &columns,
-        &column_folds,
-    )?;
+    let opening =
+        prove_tensor(crt, opener, hint, round0, transcript, &row_lift, layout.entry_bits, &columns, &column_folds)?;
     Ok(WeightsProof { rounds, folds, opening })
 }
 
@@ -550,8 +541,7 @@ pub fn verify<T: Transcript + Send>(
     claims: &[WeightClaim],
     proof: &WeightsProof,
 ) -> Result<(), String> {
-    let functionals: Vec<Functional> =
-        claims.iter().map(|claim| Functional::new(hq, shape, layout, claim)).collect();
+    let functionals: Vec<Functional> = claims.iter().map(|claim| Functional::new(hq, shape, layout, claim)).collect();
     if proof.folds.len() != claims.len() {
         return Err("the weights opening has the wrong number of folds".into());
     }
@@ -634,7 +624,8 @@ mod tests {
         // The closed form against the unrolled matrix.
         let outputs = random_point(&hq, &mut rng, model.layers[0].out_bits);
         let inputs = random_point(&hq, &mut rng, model.in_bits);
-        let conv = WeightClaim { kind: ClaimKind::Conv, outputs: outputs.clone(), inputs: inputs.clone(), value: H::ZERO };
+        let conv =
+            WeightClaim { kind: ClaimKind::Conv, outputs: outputs.clone(), inputs: inputs.clone(), value: H::ZERO };
         let unrolled = hq.mle(&fold_rows(&hq, &model, 0, &hq.eq_table(&outputs)), &inputs);
         assert_eq!(evaluate(&hq, &model, &conv), unrolled);
         assert!(geometry.kernel_bits() > 0);
@@ -661,7 +652,7 @@ mod tests {
         }
 
         let layout = WeightLayout::new(&model);
-        let opener = layout.opener(100).unwrap();
+        let opener = layout.opener(BitZLigerito::Fast, 100).unwrap();
         let hint = opener.commit(layout.build(&model)).unwrap();
         let mut prover = Blake3Transcript::new();
         let round0 = opener.bind_external_prover(&mut prover, &hint).unwrap();
