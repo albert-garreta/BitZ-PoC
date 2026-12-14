@@ -611,9 +611,9 @@ pub struct LigeritoLevelConfig {
     /// `Beep` only: the DEEP points each of the level's folds uses,
     /// `m_1 ≤ … ≤ m_k` with `m_k = ood_samples` (the points drawn). The
     /// first `m_1` points are answered before the folds, and fold `j` adds
-    /// points `m_{j−1}+1..m_j` (Remark `r:sampling_schedule` of the BEEP
-    /// paper: each fold uses only the points it needs). Empty: every fold
-    /// uses all `ood_samples` points.
+    /// points `m_{j−1}+1..m_j`: each fold uses only the points it needs (see
+    /// the documentation of the [`beep`] module). Empty: every fold uses all
+    /// `ood_samples` points.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deep_points: Vec<usize>,
     /// Security target this level guarantees, post-grinding.

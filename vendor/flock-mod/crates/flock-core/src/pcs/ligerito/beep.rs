@@ -1,9 +1,10 @@
 //! BEEP-Ligerito: Ligerito's basis opening with the BEEP fold, DEEP samples
 //! made once per level.
 //!
-//! This is the construction of the BEEP paper (`~/BEEP/paper/main.typ`,
-//! Construction "BEEP" and Construction "Code switching and BEEP folding",
-//! Theorems `t:beep_soundness` and `t:beep_codeswitch`), on the recursion of
+//! This is the construction of the BEEP paper (Construction "BEEP" and
+//! Construction "Code switching and BEEP folding", Theorems
+//! `t:beep_soundness` and `t:beep_codeswitch`; these labels and the ones
+//! below are those of the paper's source), on the recursion of
 //! [`super::recursive_prover_with_basis`]: the same commitments, lane folds
 //! (sumcheck rounds), query-induced bases, glue and final residual check.
 //! What changes is how a level's folds are made sound.
@@ -13,8 +14,9 @@
 //! that grows as the slack `η` to the Johnson radius shrinks, and it binds
 //! each recursive commitment with out-of-domain samples. Here every level
 //! instead starts with DEEP samples, made once and used by the level's
-//! folds, each fold using only the points it needs (Remark
-//! `r:sampling_schedule` of the paper):
+//! folds, each fold using only the points it needs (the later folds of a
+//! level need more points than the first ones, see Remark
+//! `r:beep_thresholds` of the paper):
 //!
 //! 1. Right after the level's commitment (for level 0, right after the
 //!    opening's target and root) the verifier draws `m_k` points
@@ -53,9 +55,9 @@
 //!
 //! The chain of zero evaders with `m_j` points at fold `j` is the paper's
 //! multilinear chain with the `m_j` allowed to differ (Definition
-//! `d:evader_chain` does not ask them to be equal, see Remark
-//! `r:sampling_schedule`), so the two theorems apply to it as they are, with
-//! `m_0 = m_1` points in the code switch's binding term. A level sends
+//! `d:evader_chain` does not ask them to be equal), so the two theorems
+//! apply to it as they are, with `m_0 = m_1` points in the code switch's
+//! binding term. A level sends
 //! `m_1 + Σ_j (2m_j − m_{j−1}) = m_1 + … + m_k + m_k` DEEP values, against
 //! `(k+1)·m_k` when every fold uses all the points. The prover still
 //! evaluates the level's message at all `m_k` points in its one pass over
@@ -1325,7 +1327,9 @@ fn add_eq_claims_with(basis: &mut [Gf128], points: &[&[Gf128]], gammas: &[Gf128]
 /// commitment needs no other out-of-domain sample; and the folds are sound
 /// as before, because the events that the sampling error bounds depend on
 /// the committed word, on the points and on the fold challenges, not on the
-/// claim that is opened (the paper's remark after `t:beep_codeswitch`).
+/// claim that is opened (the events `D_{j,i}` in the paper's proof of
+/// `t:beep_soundness` take a maximum over the linear constraints and the
+/// prover's replies).
 ///
 /// The caller draws the points with its own verifier, sends the answers
 /// ([`early_samples`]) before any later challenge, and binds both in the

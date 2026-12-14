@@ -482,9 +482,8 @@ mod tests {
             assert_eq!(johnson.deep_round(), None);
             assert_eq!(johnson.round0(100).unwrap().unwrap().deep, None);
             assert!(beep.prover().ood_samples.iter().all(|&points| points >= 1));
-            // Each fold uses only the DEEP points it needs (Remark
-            // `r:sampling_schedule` of the BEEP paper): the first fold of a
-            // level fewer than the last.
+            // Each fold uses only the DEEP points it needs: the first fold of
+            // a level fewer than the last.
             let schedules =
                 flock_core::pcs::ligerito::beep::prover_fold_points(beep.prover()).unwrap();
             assert!(
