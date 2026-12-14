@@ -637,6 +637,10 @@ impl LigSecurity {
             _ => "ligerito ad-hoc test config (UNAUDITED — no security claim)".to_string(),
         };
         let round0 = match self.ood {
+            Some(round) if round.deep.is_some() => format!(
+                "Round 0 (level 0's DEEP samples) executed with {} grinding bits",
+                round.grinding_bits
+            ),
             Some(round) => format!(
                 "Round 0 (OOD) executed with {} grinding bits",
                 round.grinding_bits
@@ -809,6 +813,10 @@ fn main() {
          point (r₁, r₂) ∈ F_q^{{t+s}} sampled after q | Round 0 (OOD): {}",
         q_bits - 1,
         match ood {
+            Some(round) if round.deep.is_some() => format!(
+                "level 0's DEEP samples, {} grinding bits",
+                round.grinding_bits
+            ),
             Some(round) => format!("executed, {} grinding bits", round.grinding_bits),
             None => "skipped (unique-decoding opener)".to_string(),
         },
@@ -2279,7 +2287,9 @@ fn mul_shape<P: IopSecurityProfile>(o: &Opts, e: usize) {
             .expect("setup duration")
             .as_secs_f64()
             * 1e3;
-    let lig_regime = if relation.security().ood.is_some() {
+    let lig_regime = if relation.ligerito_configuration().beep() {
+        "beep"
+    } else if relation.security().ood.is_some() {
         "johnson"
     } else {
         "udr"
@@ -2776,6 +2786,7 @@ fn write_mul_latex_table(
     let lig_hash = first.map_or("?", |r| r.lig_hash.as_str());
     let regime_tex = match lig_regime {
         "johnson" => "Johnson regime",
+        "beep" => "BEEP folds with DEEP samples made once per level",
         "udr" => "unique-decoding regime",
         other => other,
     };

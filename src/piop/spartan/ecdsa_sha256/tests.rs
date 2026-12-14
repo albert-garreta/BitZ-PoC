@@ -1089,7 +1089,7 @@ fn johnson_over_gf2_256_proves_at_128_bits() {
         assert_eq!(decoded.to_bytes(), bytes);
         verify_sha256_ecdsa(&mut Blake3Transcript::new(), &prepared, &statement, &hint.commitment, &decoded)
             .unwrap();
-        let round = decoded.opening.ood.expect("Johnson runs Round 0");
+        let round = decoded.opening.ood.clone().expect("Johnson runs Round 0");
         assert!(round.y_ext.is_some(), "Round 0 over the extension");
         let mut bad = decoded.clone();
         bad.opening.ood = Some(crate::ligerito_flock::OodRound {

@@ -181,6 +181,7 @@ impl PreparedHybrid {
                 } else {
                     None
                 },
+                deep: Vec::new(),
             })
         } else {
             None

@@ -441,6 +441,7 @@ mod tests {
                     y: crate::poly::univariate::binary_gf128::Gf128::zero(),
                     y_ext: None,
                     nonce: None,
+                    deep: Vec::new(),
                 });
             }
             assert!(check(&bad).is_err());

@@ -86,7 +86,7 @@ pub struct Round0Prover(OodProverClaim);
 impl Round0Prover {
     /// The messages that go on the wire (`y` and the proof-of-work nonce).
     pub fn round(&self) -> OodRound {
-        self.0.round
+        self.0.round.clone()
     }
     pub fn y(&self) -> Gf {
         self.0.value.expect_base().1
@@ -503,7 +503,7 @@ pub fn read_round0(r: &mut Reader<'_>) -> Result<OodRound, CodecError> {
         1 => Some(r.len()? as u64),
         _ => return Err(CodecError::NonCanonical),
     };
-    Ok(OodRound { y, y_ext: None, nonce })
+    Ok(OodRound { y, y_ext: None, nonce, deep: Vec::new() })
 }
 
 pub fn write_ring_switch(w: &mut Writer, ring: &RingSwitchProof) {

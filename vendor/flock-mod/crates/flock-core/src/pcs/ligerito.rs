@@ -37,6 +37,7 @@ use crate::ntt::additive_ntt_f128::AdditiveNttF128;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
+pub mod beep;
 pub mod ext;
 
 // ===================================================================
@@ -151,6 +152,10 @@ pub struct ProverConfig {
     /// L0 is bound by the opening's own (post-commit, random-point)
     /// evaluation claim. Length = recursive_steps + 1.
     pub ood_samples: Vec<usize>,
+    /// BEEP ladders only: per level, the DEEP points each fold of the level
+    /// uses (see [`LigeritoLevelConfig::deep_points`]). Empty (or an empty
+    /// entry): every fold of the level uses all `ood_samples[ℓ]` points.
+    pub deep_points: Vec<Vec<usize>>,
     /// Hash backing every Merkle commitment this prover makes (L0 and each
     /// recursive level). Comes from the `hash` field of the security config;
     /// [`Default`] is SHA-256.
@@ -175,6 +180,9 @@ pub struct VerifierConfig {
     pub fold_grinding_bits: Vec<usize>,
     /// Per-commit-level OOD samples. Length = recursive_steps + 1.
     pub ood_samples: Vec<usize>,
+    /// BEEP ladders only: per level, the DEEP points of each fold (see
+    /// [`ProverConfig::deep_points`]).
+    pub deep_points: Vec<Vec<usize>>,
     /// Hash the prover's Merkle commitments were built under. Must match the
     /// prover's — a mismatch makes every opening fail to verify, which is the
     /// correct outcome: the root commits to the hash as much as to the data.
@@ -289,6 +297,7 @@ pub fn default_config(
         grinding_bits,
         fold_grinding_bits: vec![0usize; n_levels],
         ood_samples: vec![0usize; n_levels],
+        deep_points: Vec::new(),
         merkle_hash: HashKind::default(),
     })
 }
@@ -483,6 +492,7 @@ pub fn default_verifier_config(
         grinding_bits: p.grinding_bits,
         fold_grinding_bits: p.fold_grinding_bits,
         ood_samples: p.ood_samples,
+        deep_points: p.deep_points,
         merkle_hash: p.merkle_hash,
     })
 }
@@ -524,6 +534,17 @@ pub enum SoundnessRegime {
     /// (≈ 19–52 bits here), which our query counts do not include. A config
     /// claiming Johnson soundness without OOD accounting would be unsound.
     JohnsonOod,
+    /// BEEP folding with the DEEP samples made once per level (see
+    /// [`beep`]): `ood_samples` DEEP points at every level, L0 included,
+    /// drawn before the level's first fold, of which fold `j` uses the first
+    /// `deep_points[j − 1]`; slack `eta` to the Johnson
+    /// radius; `expected_eps_pg_bits` is each fold round's error and
+    /// `expected_eps_ood_bits` the sampling round's (Theorems
+    /// `t:beep_soundness` and `t:beep_codeswitch` of the BEEP paper, see
+    /// [`beep::beep_level_bits`]). Proved and verified by
+    /// [`beep::recursive_prover_with_basis_beep`] and
+    /// [`beep::recursive_verifier_with_basis_succinct_beep`] only.
+    Beep,
 }
 
 /// Where in a level's Fiat-Shamir transcript the grinding step lands.
@@ -587,6 +608,14 @@ pub struct LigeritoLevelConfig {
     /// claim) and ≥ 1 at deeper `JohnsonOod` levels.
     #[serde(default)]
     pub ood_samples: usize,
+    /// `Beep` only: the DEEP points each of the level's folds uses,
+    /// `m_1 ≤ … ≤ m_k` with `m_k = ood_samples` (the points drawn). The
+    /// first `m_1` points are answered before the folds, and fold `j` adds
+    /// points `m_{j−1}+1..m_j`: each fold uses only the points it needs (see
+    /// the documentation of the [`beep`] module). Empty: every fold uses all
+    /// `ood_samples` points.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deep_points: Vec<usize>,
     /// Security target this level guarantees, post-grinding.
     pub target_security_bits: usize,
     /// Diagnostic — `log₂(q/a)` under the chosen regime. The implementation
@@ -933,6 +962,11 @@ impl LigeritoLevelConfig {
                 let eps_query = self.queries as f64 * per_q;
                 (eps_pg, eps_query)
             }
+            SoundnessRegime::Beep => {
+                let bits = beep::beep_level_bits_of(self, log_q)
+                    .expect("a BEEP level has a slack and valid DEEP points");
+                (bits.fold_bits, bits.query_bits)
+            }
         }
     }
 
@@ -952,6 +986,13 @@ impl LigeritoLevelConfig {
                 Some(paper_ood_bits(self.log_inv_rate, eta, mu, self.ood_samples, log_q))
             }
             SoundnessRegime::Udr => None,
+            SoundnessRegime::Beep => {
+                Some(
+                    beep::beep_level_bits_of(self, log_q)
+                        .expect("a BEEP level has a slack and valid DEEP points")
+                        .sample_bits,
+                )
+            }
         }
     }
 }
@@ -1020,8 +1061,13 @@ impl LigeritoSecurityConfig {
                 (SoundnessRegime::Udr, Some(_)) => {
                     return Err(format!("L{i}: regime=udr but eta is set"));
                 }
-                (SoundnessRegime::JohnsonOod, None) => {
+                (SoundnessRegime::JohnsonOod | SoundnessRegime::Beep, None) => {
                     return Err(format!("L{i}: regime requires eta but eta is None"));
+                }
+                (SoundnessRegime::JohnsonOod | SoundnessRegime::Beep, Some(eta))
+                    if !(eta > 0.0 && eta < 1.0) =>
+                {
+                    return Err(format!("L{i}: eta must lie in (0, 1), got {eta}"));
                 }
                 _ => {}
             }
@@ -1034,7 +1080,7 @@ impl LigeritoSecurityConfig {
                 (SoundnessRegime::Udr, Some(eps)) if eps < 0.0 => {
                     return Err(format!("L{i}: proximity_loss must be ≥ 0, got {eps}"));
                 }
-                (SoundnessRegime::JohnsonOod, Some(_)) => {
+                (SoundnessRegime::JohnsonOod | SoundnessRegime::Beep, Some(_)) => {
                     return Err(format!("L{i}: proximity_loss is only valid for regime=udr"));
                 }
                 _ => {}
@@ -1065,7 +1111,53 @@ impl LigeritoSecurityConfig {
                          binding)"
                     ));
                 }
+                SoundnessRegime::Beep if lv.ood_samples == 0 => {
+                    return Err(format!(
+                        "L{i}: regime=beep requires ood_samples ≥ 1 (the DEEP \
+                         points of the level's folds)"
+                    ));
+                }
                 _ => {}
+            }
+
+            // A BEEP ladder is BEEP at every level: its prover and verifier
+            // make DEEP samples at every level and Flock's OOD samples at none.
+            if (lv.regime == SoundnessRegime::Beep) != (l0.regime == SoundnessRegime::Beep) {
+                return Err(format!(
+                    "L{i}: regime={:?} in a ladder whose L0 is {:?}; a BEEP ladder \
+                     is BEEP at every level",
+                    lv.regime, l0.regime
+                ));
+            }
+            if lv.regime == SoundnessRegime::Beep && self.field != "f128" {
+                return Err(format!(
+                    "L{i}: regime=beep is implemented over GF(2^128) only (field = {:?})",
+                    self.field
+                ));
+            }
+            // A BEEP level folds all its lanes, and its folds use
+            // `m_1 ≤ … ≤ m_k = ood_samples` DEEP points (`deep_points`; empty:
+            // every fold uses all of them).
+            if lv.regime == SoundnessRegime::Beep {
+                if lv.log_num_interleaved != lv.k_recursive {
+                    return Err(format!(
+                        "L{i}: regime=beep folds all its lanes (log_num_interleaved {} ≠ \
+                         k_recursive {})",
+                        lv.log_num_interleaved, lv.k_recursive
+                    ));
+                }
+                if beep::fold_points(&lv.deep_points, lv.k_recursive, lv.ood_samples).is_none() {
+                    return Err(format!(
+                        "L{i}: deep_points {:?} is not a schedule of {} folds ending at \
+                         ood_samples = {} (non-decreasing, each ≥ 1)",
+                        lv.deep_points, lv.k_recursive, lv.ood_samples
+                    ));
+                }
+            } else if !lv.deep_points.is_empty() {
+                return Err(format!(
+                    "L{i}: deep_points is set but regime={:?} (BEEP only)",
+                    lv.regime
+                ));
             }
 
             // OOD diagnostic matches regime + formula.
@@ -1073,15 +1165,16 @@ impl LigeritoSecurityConfig {
                 (SoundnessRegime::Udr, Some(_)) => {
                     return Err(format!("L{i}: regime=udr but expected_eps_ood_bits is set"));
                 }
-                (SoundnessRegime::JohnsonOod, None) => {
+                (SoundnessRegime::JohnsonOod | SoundnessRegime::Beep, None) => {
                     return Err(format!(
-                        "L{i}: regime=johnson_ood requires expected_eps_ood_bits"
+                        "L{i}: regime={:?} requires expected_eps_ood_bits",
+                        lv.regime
                     ));
                 }
-                (SoundnessRegime::JohnsonOod, Some(declared)) => {
+                (SoundnessRegime::JohnsonOod | SoundnessRegime::Beep, Some(declared)) => {
                     let pred = lv
                         .paper_predicted_ood_bits_at(log_q)
-                        .expect("JohnsonOod has an OOD prediction");
+                        .expect("JohnsonOod and Beep have an OOD prediction");
                     if (declared - pred).abs() > PAPER_COMPAT_TOL_BITS {
                         return Err(format!(
                             "L{i}: expected_eps_ood_bits ({declared:.2}) doesn't \
@@ -1119,6 +1212,35 @@ impl LigeritoSecurityConfig {
                     PAPER_COMPAT_TOL_BITS,
                     analysis = self.analysis_version,
                 ));
+            }
+
+            // A BEEP level's bits are recomputed above from its parameters
+            // alone, so each of its rounds is checked on the recomputed
+            // value: a declared diagnostic may differ from it by the
+            // tolerance, which would otherwise count as security.
+            if lv.regime == SoundnessRegime::Beep {
+                let target = lv.target_security_bits as f64;
+                let samples = lv
+                    .paper_predicted_ood_bits_at(log_q)
+                    .expect("a BEEP level has a sampling round");
+                for (round, bits) in [
+                    ("the DEEP sampling round", samples),
+                    (
+                        "a fold round with its grinding",
+                        pg_pred + lv.fold_grinding_bits as f64,
+                    ),
+                    (
+                        "the query round with its grinding",
+                        q_pred + lv.grinding_bits as f64,
+                    ),
+                ] {
+                    if bits + 1e-6 < target {
+                        return Err(format!(
+                            "L{i}: {round} has {bits:.4} bits < target ({})",
+                            lv.target_security_bits
+                        ));
+                    }
+                }
             }
 
             // Security: queries cover the gap left by grinding.
@@ -1257,6 +1379,7 @@ impl LigeritoSecurityConfig {
                 grinding_bits: 0,
                 fold_grinding_bits,
                 ood_samples: 0,
+                deep_points: Vec::new(),
                 target_security_bits,
                 expected_eps_pg_bits: round1(eps_pg),
                 expected_eps_query_bits: round1(eps_query),
@@ -1419,6 +1542,7 @@ impl LigeritoSecurityConfig {
                 grinding_bits: query_grind,
                 fold_grinding_bits,
                 ood_samples,
+                deep_points: Vec::new(),
                 target_security_bits: target_bits,
                 expected_eps_pg_bits: round1(eps_pg),
                 expected_eps_query_bits: round1(eps_query),
@@ -1491,6 +1615,16 @@ impl LigeritoSecurityConfig {
         let fold_grinding_bits: Vec<usize> =
             self.levels.iter().map(|lv| lv.fold_grinding_bits).collect();
         let ood_samples: Vec<usize> = self.levels.iter().map(|lv| lv.ood_samples).collect();
+        // Per-fold DEEP points: kept only when some level has a schedule.
+        let deep_points: Vec<Vec<usize>> =
+            if self.levels.iter().any(|lv| !lv.deep_points.is_empty()) {
+                self.levels
+                    .iter()
+                    .map(|lv| lv.deep_points.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let prover = ProverConfig {
             log_inv_rates: log_inv_rates.clone(),
             recursive_steps: recursive_ks.len(),
@@ -1503,6 +1637,7 @@ impl LigeritoSecurityConfig {
             grinding_bits: grinding_bits.clone(),
             fold_grinding_bits: fold_grinding_bits.clone(),
             ood_samples: ood_samples.clone(),
+            deep_points: deep_points.clone(),
             merkle_hash,
         };
         let verifier = VerifierConfig {
@@ -1517,6 +1652,7 @@ impl LigeritoSecurityConfig {
             grinding_bits,
             fold_grinding_bits,
             ood_samples,
+            deep_points,
             merkle_hash,
         };
         Ok((prover, verifier))
@@ -3709,6 +3845,11 @@ where
     let fold_bits =
         |lvl: usize| -> u32 { config.fold_grinding_bits.get(lvl).copied().unwrap_or(0) as u32 };
     let ood_count = |lvl: usize| -> usize { config.ood_samples.get(lvl).copied().unwrap_or(0) };
+    assert_eq!(
+        ood_count(0),
+        0,
+        "a config with DEEP points at level 0 is a BEEP ladder: open it with beep::recursive_prover_with_basis_beep"
+    );
 
     let _t = std::time::Instant::now();
     let (mut sc_prover, start_msg) = match first_msg {
@@ -4845,6 +4986,11 @@ pub fn recursive_prover_with_basis_merged<'a, Ch: Challenger>(
     let fold_bits =
         |lvl: usize| -> u32 { config.fold_grinding_bits.get(lvl).copied().unwrap_or(0) as u32 };
     let ood_count = |lvl: usize| -> usize { config.ood_samples.get(lvl).copied().unwrap_or(0) };
+    assert_eq!(
+        ood_count(0),
+        0,
+        "a config with DEEP points at level 0 is a BEEP ladder: open it with beep::recursive_prover_with_basis_beep"
+    );
 
     // A's lane folds, with the same two-rounds-per-pass lookahead as
     // [`recursive_prover_with_basis`] (bit-identical messages).
@@ -7339,6 +7485,7 @@ mod tests {
             grinding_bits: grinding_bits.clone(),
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -7378,6 +7525,7 @@ mod tests {
             grinding_bits,
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let mut v_ch = crate::challenger::FsChallenger::new(b"pow-test");
@@ -7928,6 +8076,7 @@ mod tests {
             grinding_bits: grinding_bits.clone(),
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let verifier_cfg = VerifierConfig {
@@ -7942,6 +8091,7 @@ mod tests {
             grinding_bits,
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let _ = num_queries; // queries derived per-level from log_inv_rates now
@@ -8009,6 +8159,7 @@ mod tests {
             grinding_bits: grinding_bits.clone(),
             fold_grinding_bits: vec![0; r + 1],
             ood_samples: vec![0; r + 1],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let v_cfg = VerifierConfig {
@@ -8023,6 +8174,7 @@ mod tests {
             grinding_bits,
             fold_grinding_bits: vec![0; r + 1],
             ood_samples: vec![0; r + 1],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -8376,6 +8528,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 3],
             ood_samples: vec![0; 3],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let v_cfg = VerifierConfig {
@@ -8390,6 +8543,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 3],
             ood_samples: vec![0; 3],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -8434,6 +8588,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let mut p_ch = crate::challenger::FsChallenger::new(b"serde");
@@ -8480,6 +8635,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -8518,6 +8674,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let mut v_ch = crate::challenger::FsChallenger::new(b"basis-test");
@@ -8751,6 +8908,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -8789,6 +8947,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -8862,6 +9021,7 @@ mod tests {
             grinding_bits: grinding_bits.clone(),
             fold_grinding_bits: fold_grinding_bits.clone(),
             ood_samples: ood_samples.clone(),
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let v = VerifierConfig {
@@ -8876,6 +9036,7 @@ mod tests {
             grinding_bits,
             fold_grinding_bits,
             ood_samples,
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         (p, v)
@@ -9258,6 +9419,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -9296,6 +9458,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let mut v_ch = crate::challenger::FsChallenger::new(b"batched");
@@ -9338,6 +9501,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -9396,6 +9560,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let mut v_ch = crate::challenger::FsChallenger::new(b"l0-test");
@@ -9436,6 +9601,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
         let verifier_cfg = VerifierConfig {
@@ -9450,6 +9616,7 @@ mod tests {
             grinding_bits: vec![0; log_inv_rates.len()],
             fold_grinding_bits: vec![0; 2],
             ood_samples: vec![0; 2],
+            deep_points: Vec::new(),
             merkle_hash: Default::default(),
         };
 
@@ -9568,6 +9735,7 @@ mod tests {
                 grinding_bits: vec![0; 4],
                 fold_grinding_bits: vec![0; 4],
                 ood_samples: vec![0, 1, 1, 1],
+                deep_points: Vec::new(),
                 merkle_hash: hash,
             };
             let verifier_config = VerifierConfig {
@@ -9582,6 +9750,7 @@ mod tests {
                 grinding_bits: vec![0; 4],
                 fold_grinding_bits: vec![0; 4],
                 ood_samples: vec![0, 1, 1, 1],
+                deep_points: Vec::new(),
                 merkle_hash: hash,
             };
             let level0 = BranchLevel0 {

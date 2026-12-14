@@ -32,6 +32,9 @@ impl GrindingPlan {
 
     pub fn resolve(config: &ligerito::LigeritoSecurityConfig, target: u32) -> Result<Self, String> {
         config.validate()?;
+        if ligerito::beep::is_beep(config) {
+            return Err("the BEEP opener has no atomic work plan".into());
+        }
         let source =
             *blake3::hash(&bincode::serialize(config).map_err(|e| e.to_string())?).as_bytes();
         let mut blocks: Vec<ChallengeBlock> = Vec::new();
@@ -57,7 +60,7 @@ impl GrindingPlan {
                 // justification). Unique decoding: every round carries the same term.
                 let raw = match params.regime {
                     ligerito::SoundnessRegime::JohnsonOod => pg + round as f64,
-                    ligerito::SoundnessRegime::Udr => pg,
+                    ligerito::SoundnessRegime::Udr | ligerito::SoundnessRegime::Beep => pg,
                 };
                 let error = 2f64.powf(-raw) + 2. * gf_error;
                 if level > 0 && round == 0 && native == 0 {

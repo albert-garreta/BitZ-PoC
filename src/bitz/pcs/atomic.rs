@@ -187,6 +187,10 @@ impl<C: Transport> Challenger for AtomicChallenger<'_, C> {
         self.observed();
         self.inner.observe_f128_slice(values);
     }
+    fn receive_f128(&mut self) -> Option<Gf> {
+        self.observed();
+        self.inner.receive_f128()
+    }
     fn observe_bytes(&mut self, bytes: &[u8]) {
         self.observed();
         self.inner.observe_bytes(bytes);

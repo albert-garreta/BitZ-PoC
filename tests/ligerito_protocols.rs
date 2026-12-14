@@ -31,7 +31,7 @@ fn cm_and_both_regimes_roundtrip_and_bind_roots() {
     use ::bitz::{piop::spartan::*, transcript::Blake3Transcript};
     let witness = CmAndWitness::from_fn(1 << 15, |i| (i as u32, u32::MAX)).unwrap();
     let field = spartan_bitz_field_config();
-    for selection in [LigeritoSelection::JOHNSON, LigeritoSelection::MATCHED_UDR] {
+    for selection in [LigeritoSelection::JOHNSON, LigeritoSelection::MATCHED_UDR, LigeritoSelection::BEEP] {
         let p = prepare_cm_and_relation(*witness.layout(), &field)
             .unwrap()
             .with_ligerito(selection)
@@ -78,11 +78,22 @@ fn balanced_hybrid_both_regimes_roundtrip() {
             .unwrap();
         p.verify(committed.statement(), &decoded).unwrap();
     }
+    // The shared opener is the joint opening, which does not run BEEP.
+    assert!(
+        PreparedHybrid::new_with_ligerito(
+            Parameters {
+                multiplications: 1 << 15,
+                sha_compressions: 128,
+            },
+            LigeritoSelection::BEEP,
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn result_identity_roundtrip_rejects_tampered_config_and_metadata() {
-    for selection in [LigeritoSelection::JOHNSON, LigeritoSelection::MATCHED_UDR] {
+    for selection in [LigeritoSelection::JOHNSON, LigeritoSelection::MATCHED_UDR, LigeritoSelection::BEEP] {
         let r = selection.resolve(15, 100).unwrap();
         let report = r.report(&selection.name(), r.round0(100).unwrap());
         let encoded = ResolvedLigerito::encode_report(&report);

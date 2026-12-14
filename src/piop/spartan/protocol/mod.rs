@@ -232,7 +232,8 @@ pub enum ProtocolError {
 
     /// The relation declares lookups but the discharge path cannot run them
     /// (only the direct discharge does, and under a GF(2^128) Ligerito
-    /// selection), or the relation cannot provide its lookup assignment.
+    /// selection that is not a BEEP ladder), or the relation cannot provide
+    /// its lookup assignment.
     #[error("the relation's lookups are not supported on this discharge path")]
     UnsupportedLookup,
 
@@ -672,6 +673,7 @@ impl Opener {
                 grinding_bits: verifier.grinding_bits.clone(),
                 fold_grinding_bits: verifier.fold_grinding_bits.clone(),
                 ood_samples: verifier.ood_samples.clone(),
+                deep_points: verifier.deep_points.clone(),
                 merkle_hash: verifier.merkle_hash,
             })),
             Self::Custom {
@@ -803,14 +805,15 @@ impl<S: RelationSpec> PreparedRelation<S> {
             let ligerito = selection
                 .resolve(packed_log, prefix.security.ligerito_target_bits)
                 .map_err(ProtocolError::LigeritoConfig)?;
-            // The joint opening runs Ligerito over GF(2^128): it cannot take
-            // an `ext:` ladder, which is solved for challenges in GF(2^256).
-            if ligerito.extension() {
+            // The joint opening runs Flock's Ligerito over GF(2^128): it
+            // cannot take an `ext:` ladder, which is solved for challenges in
+            // GF(2^256), nor a BEEP ladder, which needs the BEEP opener.
+            if ligerito.extension() || ligerito.beep() {
                 return Err(ProtocolError::UnsupportedLookup);
             }
             let lookup_geometry =
                 lookup::LookupGeometry::new(&prefix.spec, lookup_spec, ligerito.prover())?;
-            prefix.security.adopt_ood_round(ligerito.ood_bits())?;
+            prefix.security.adopt_ood_round(ligerito.ood_bits(), ligerito.deep_round())?;
             let geometry = relation_native_geometry(&prefix.spec);
             prefix.security.adopt_native_opening(geometry)?;
             let multiplicity = lookup_geometry.multiplicity.params;
@@ -832,7 +835,7 @@ impl<S: RelationSpec> PreparedRelation<S> {
         let ligerito = selection
             .resolve(packed_variables(&p)?, prefix.security.ligerito_target_bits)
             .map_err(ProtocolError::LigeritoConfig)?;
-        prefix.security.adopt_ood_round(ligerito.ood_bits())?;
+        prefix.security.adopt_ood_round(ligerito.ood_bits(), ligerito.deep_round())?;
         prefix.security.adopt_ligerito_field(ligerito.extension());
         let geometry = relation_native_geometry(&prefix.spec);
         prefix.security.adopt_native_opening(geometry)?;
@@ -2099,6 +2102,7 @@ pub fn validate_config_pair(
         || pc.grinding_bits != vc.grinding_bits
         || pc.fold_grinding_bits != vc.fold_grinding_bits
         || pc.ood_samples != vc.ood_samples
+        || pc.deep_points != vc.deep_points
         || pc.merkle_hash != vc.merkle_hash
     {
         return Err(ProtocolError::InvalidBitzParameters);
