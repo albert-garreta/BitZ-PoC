@@ -25,7 +25,7 @@ use crate::{
         transcript::{Proof as BitzTranscriptProof, build_prover, build_verifier},
     },
 };
-use flock_core::pcs::commit::Commitment;
+pub use flock_core::pcs::commit::Commitment;
 
 use super::{
     ClaimFrame, Opener, PreparedRelation, PreparedRelationPrefix, Proof, ProtocolError,
@@ -1901,4 +1901,206 @@ pub(crate) fn verify_virtual_opening<
             ood.as_ref().map(|claim| claim.as_claim()),
         )
         .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ verify: {error:?}")))
+}
+
+// ---------------------------------------------------------------------------
+// External linear claims
+// ---------------------------------------------------------------------------
+
+/// The session tag of an external opening's fork.
+const EXTERNAL_SESSION: &[u8] = b"bitz/bitz-opener/external/v1";
+
+/// Round 0 of an external opening on the prover's side: what
+/// [`BitZOpener::bind_external_prover`] leaves for
+/// [`BitZOpener::prove_external`].
+pub struct ExternalProverRound0(Option<crate::ligerito_flock::OodProverClaim>);
+
+/// Round 0 of an external opening on the verifier's side: what
+/// [`BitZOpener::bind_external_verifier`] leaves for
+/// [`BitZOpener::verify_external`].
+pub struct ExternalVerifierRound0(Option<crate::ligerito_flock::OodVerifierClaim>);
+
+/// The frame of an external claim: the prime, the target, and the two weight
+/// vectors, the last two by digest.
+fn bind_external_claim<T: Transcript>(
+    transcript: &mut T,
+    q: u128,
+    row_weights: &[u128],
+    column_weights: &[u128],
+    target: u128,
+) {
+    fn digest(tag: &[u8], weights: &[u128]) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(tag);
+        hasher.update(&(weights.len() as u64).to_le_bytes());
+        for weight in weights {
+            hasher.update(&weight.to_le_bytes());
+        }
+        *hasher.finalize().as_bytes()
+    }
+    transcript.absorb_slice(b"bitz/bitz-opener/external/claim/v1");
+    transcript.absorb_slice(&q.to_le_bytes());
+    transcript.absorb_slice(&target.to_le_bytes());
+    transcript.absorb_slice(&digest(b"rows", row_weights));
+    transcript.absorb_slice(&digest(b"columns", column_weights));
+}
+
+/// External linear claims: a protocol outside this crate commits bit rows
+/// with [`BitZOpener::commit`], runs its own interactive reduction on its own
+/// transcript, and ends in one claim `⟨v₁ ⊗ v₂, f⟩ = target` over a prime
+/// field `F_q` on the committed bits `f`, with row weights `v₁` and column
+/// weights `v₂` of its choosing (canonical residues; bit `(row, column)` has
+/// weight `v₁[row]·v₂[column]`). The two phases mirror the standalone
+/// opening: the statement frame and Round 0 right after the commitment
+/// (before any challenge that depends on the committed bits), then the BitZ
+/// opening of the claim on a transcript forked from the caller's.
+impl BitZOpener {
+    /// The bit width of the prime an external claim is stated over (the
+    /// standalone rule: the widest prime the shape's exponent bound admits).
+    pub fn external_prime_bits(&self) -> usize {
+        crate::ligerito_flock::standalone_q_bits(&self.layout)
+    }
+
+    fn bind_external_statement<T: Transcript>(
+        &self,
+        transcript: &mut T,
+        commitment: &Commitment,
+        ood: Option<crate::ligerito_flock::OodRoundParams>,
+    ) {
+        crate::ligerito_flock::absorb_standalone_mod_q_statement(
+            transcript,
+            commitment,
+            &self.layout,
+            bitz_generator(),
+            self.external_prime_bits(),
+            ood,
+            self.pcs.verifier_config(),
+        );
+        transcript.absorb_slice(EXTERNAL_SESSION);
+        transcript.absorb_slice(&self.digest);
+    }
+
+    /// Phase one on the prover's side: binds the commitment and the ladder to
+    /// `transcript` and runs Round 0 (a Johnson ladder's out-of-domain
+    /// sample; nothing in unique decoding).
+    pub fn bind_external_prover<T: Transcript + Send>(
+        &self,
+        transcript: &mut T,
+        hint: &FlockCommitHint,
+    ) -> Result<ExternalProverRound0, ProtocolError> {
+        validate_bit_rows(&self.layout, hint.rows())?;
+        let ood_params = self.standalone_ood();
+        self.bind_external_statement(transcript, &hint.commitment, ood_params);
+        let ood = crate::ligerito_flock::bind_prover_ood(transcript, hint, ood_params)
+            .opening_claim(transcript, hint);
+        Ok(ExternalProverRound0(ood))
+    }
+
+    /// Phase two on the prover's side: opens `⟨v₁ ⊗ v₂, f⟩ = target` over
+    /// `F_q`. The claim is absorbed into `transcript` before the fork.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_external<T: Transcript + Send>(
+        &self,
+        transcript: &mut T,
+        hint: &FlockCommitHint,
+        round0: ExternalProverRound0,
+        q: u128,
+        row_weights: Vec<u128>,
+        column_weights: Vec<u128>,
+        target: u128,
+    ) -> Result<BitZOpeningProof, ProtocolError> {
+        crate::utils::parallel::in_pool(|| {
+            bind_external_claim(transcript, q, &row_weights, &column_weights, target);
+            let params = self.params(q)?;
+            let claim = LinearClaim::new(&params, row_weights, column_weights, target)
+                .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ claim: {error:?}")))?;
+            let tag = fork_tag(transcript);
+            let mut state = build_prover(EXTERNAL_SESSION, &tag);
+            let ood = round0.0;
+            BitZProver::new(params, WINDOW)
+                .prove(
+                    &claim,
+                    self.pcs(),
+                    hint,
+                    &mut state,
+                    ood.as_ref().map(|claim| claim.as_claim()),
+                )
+                .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ prove: {error:?}")))?;
+            Ok(BitZOpeningProof {
+                transcript: state.finish(),
+                ood: ood.map(|claim| claim.round),
+            })
+        })
+    }
+
+    /// The honest value of `⟨v₁ ⊗ v₂, f⟩ mod q` on the committed bits of
+    /// `hint` (a prover-side helper for tests and for callers that do not
+    /// track the value themselves).
+    pub fn evaluate_external(
+        &self,
+        hint: &FlockCommitHint,
+        q: u128,
+        row_weights: Vec<u128>,
+        column_weights: Vec<u128>,
+    ) -> Result<u128, ProtocolError> {
+        let params = self.params(q)?;
+        let unresolved = LinearClaim::new(&params, row_weights, column_weights, 0)
+            .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ claim: {error:?}")))?;
+        let folds =
+            crate::bitz::fold::fold_columns(&self.shape, hint.rows(), unresolved.row_exponents());
+        Ok(crate::bitz::fold::reconstruct(&unresolved, &folds, q))
+    }
+
+    /// Phase one on the verifier's side, against the commitment alone.
+    pub fn bind_external_verifier<T: Transcript + Send>(
+        &self,
+        transcript: &mut T,
+        commitment: &Commitment,
+        proof: &BitZOpeningProof,
+    ) -> Result<ExternalVerifierRound0, ProtocolError> {
+        validate_commitment(&self.layout, commitment, self.pcs.prover_config())?;
+        let ood_params = self.standalone_ood();
+        self.bind_external_statement(transcript, commitment, ood_params);
+        let ood = crate::ligerito_flock::bind_verifier_ood(
+            transcript,
+            self.packed_vars,
+            ood_params,
+            proof.ood.as_ref(),
+        )
+        .map_err(ProtocolError::Bitz)?
+        .opening_claim(transcript, self.packed_vars, proof.ood.as_ref())
+        .map_err(ProtocolError::Bitz)?;
+        Ok(ExternalVerifierRound0(ood))
+    }
+
+    /// Phase two on the verifier's side.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_external<T: Transcript + Send>(
+        &self,
+        transcript: &mut T,
+        commitment: &Commitment,
+        round0: ExternalVerifierRound0,
+        q: u128,
+        row_weights: Vec<u128>,
+        column_weights: Vec<u128>,
+        target: u128,
+        proof: &BitZOpeningProof,
+    ) -> Result<(), ProtocolError> {
+        crate::utils::parallel::in_pool(|| {
+            bind_external_claim(transcript, q, &row_weights, &column_weights, target);
+            let params = self.params(q)?;
+            let claim = LinearClaim::new(&params, row_weights, column_weights, target)
+                .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ claim: {error:?}")))?;
+            let tag = fork_tag(transcript);
+            BitZVerifier::new(params, WINDOW)
+                .verify(
+                    &claim,
+                    self.pcs(),
+                    Root(commitment.root),
+                    build_verifier(EXTERNAL_SESSION, &tag, &proof.transcript),
+                    round0.0.as_ref().map(|claim| claim.as_claim()),
+                )
+                .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ verify: {error:?}")))
+        })
+    }
 }

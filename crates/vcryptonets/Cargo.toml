@@ -1,0 +1,38 @@
+[package]
+name = "vcryptonets"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Verifiable CryptoNets on BitZ: the hash-and-prove PIOP for proof-friendly CKKS inference over H_q, with every witness committed as bits and opened by BitZ"
+
+# A package of its own (not a member of a workspace of the root crate): the
+# root's fat-LTO release profile is kept for measurements below, and the
+# `fast` profile gives short edit-test cycles.
+[workspace]
+
+[dependencies]
+bitz = { path = "../..", default-features = false, features = ["parallel"] }
+blake3 = { version = "1.8", features = ["rayon"] }
+rayon = "1.10"
+field = { path = "../../vendor/field" }
+
+[features]
+default = []
+
+# The root manifest's patch does not apply to a build rooted here.
+[patch."https://github.com/albert-garreta/flock-mod.git"]
+flock-core = { path = "../../vendor/flock-mod/crates/flock-core" }
+
+# The measured configuration: the root crate's release profile.
+[profile.release]
+lto = true
+codegen-units = 1
+
+# Edit-test cycles: optimized, no LTO, incremental.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+debug-assertions = true
+overflow-checks = true
