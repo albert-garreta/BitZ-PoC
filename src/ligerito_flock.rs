@@ -1269,10 +1269,28 @@ fn validate_ligerito_config_shape(config: &impl LigeritoStatementConfig) -> anyh
         !config.queries().contains(&0),
         "query counts must be nonzero"
     );
-    anyhow::ensure!(
-        config.ood_samples().first() == Some(&0),
-        "initial OOD sample count must be zero"
-    );
+    if config.ood_samples()[0] != 0 {
+        // A BEEP ladder samples at level zero too. Require a full, valid
+        // per-fold point schedule at every level in this case.
+        anyhow::ensure!(config.deep_points().len() == levels, "missing BEEP schedule");
+        for (i, schedule) in config.deep_points().iter().enumerate() {
+            let folds = if i == 0 {
+                config.initial_k()
+            } else {
+                config.recursive_ks()[i - 1]
+            };
+            anyhow::ensure!(
+                schedule.len() == folds
+                    && ligerito::beep::fold_points(schedule, folds, config.ood_samples()[i]).is_some(),
+                "invalid BEEP schedule at level {i}"
+            );
+        }
+    } else {
+        anyhow::ensure!(
+            !config.projected_rs() && config.deep_points().is_empty(),
+            "a BEEP ladder must sample at level zero"
+        );
+    }
     Ok(())
 }
 

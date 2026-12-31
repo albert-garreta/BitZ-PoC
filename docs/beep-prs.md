@@ -21,7 +21,8 @@ The PRS ladder stops at exactly five residual variables so the smallest
 parent dimension is 32. For m = log₂(committed bits), the profile requires
 20 ≤ m ≤ 35, 1 ≤ r ≤ 10, 1 ≤ k < m − 12 and block lengths at most 2³⁰.
 A configuration must also pass the existing round and query budget checks.
-The joint, merged, logarithmic, lookup, hybrid and atomic grinding paths
+The SHA-256 + ECDSA relation supports both profiles with the standard
+BitZ opening. The joint, merged, logarithmic, lookup and hybrid paths
 retain their existing BEEP restrictions.
 
 ## The code
@@ -78,7 +79,72 @@ a probability over the weights and does not certify the particular
 BLAKE3 outputs. These checks do not establish end-to-end Fiat–Shamir
 security or zero knowledge.
 
-## Checks
+## Full SHA-256 + ECDSA proofs
+
+For 32 SHA-256 compressions and one P-256 signature, BEEP v2 + PRS
+takes **55,356 bytes** at target 100 and **68,476 bytes** at target 128.
+Holding BEEP v2 fixed, switching from ordinary RS to PRS saves 8.9% and
+9.0% respectively.
+
+Each row uses the same seed-0 P-256 fixture for all three profiles, the
+split outer sumcheck, the structured BitZ opening and initial rate 1/8.
+The folds are (3, 3, 3) for 16 and 32 compressions and (4, 3, 3) for
+64 and 128. Sizes are in bytes using the SHA-256 + ECDSA comparison
+runner's `BitzWire` encoding. This includes the commitment and framing
+(72 bytes), the Spartan sumchecks, all nonces, Round 0 and the complete
+BitZ opening. The verifier receives the public statement separately.
+Merkle path lengths vary with the transcript.
+
+| Target (bits) | SHA-256 compressions | Plain RS (Johnson) | BEEP v2 + RS | BEEP v2 + PRS | Saved vs. plain RS | Saved vs. BEEP v2 + RS |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 16 | 61,914 | 60,580 | **55,100** | 11.0% | 9.0% |
+| 100 | 32 | 62,298 | 60,740 | **55,356** | 11.1% | 8.9% |
+| 100 | 64 | 71,978 | 70,772 | **64,692** | 10.1% | 8.6% |
+| 100 | 128 | 72,458 | 70,836 | **63,604** | 12.2% | 10.2% |
+| 128 | 16 | 92,946 | 75,308 | **69,020** | 25.7% | 8.3% |
+| 128 | 32 | 92,978 | 75,276 | **68,476** | 26.4% | 9.0% |
+| 128 | 64 | 105,458 | 87,292 | **79,052** | 25.0% | 9.4% |
+| 128 | 128 | 105,746 | 86,652 | **78,668** | 25.6% | 9.2% |
+
+The plain RS column uses Johnson decoding with `custom` at 100 bits.
+The GF(2¹²⁸) Johnson profile fails its out-of-domain bound at 128 bits,
+so that column uses `ext` with GF(2²⁵⁶) challenges at 128 bits. Both
+BEEP v2 columns use GF(2¹²⁸) challenges at both targets. The last column
+isolates the effect of switching codes within BEEP v2.
+
+The targets specify the required work per challenge block in the
+implementation’s model, including grinding. For the 32-compression PRS proofs, the
+statistical union bound without grinding gives 83.18 and 102.91 bits
+respectively. The PRS estimates assume a good public setup.
+
+### Reproducing the full proofs
+
+Use `PreparedSha256Ecdsa::with_ligerito` with `LigeritoSelection::BEEP`
+or `LigeritoSelection::BEEP_PRS`, or parse a profile such as
+`beep-prs:3:3` for rate 1/8 and three initial folds. The prover and
+verifier bind level zero's DEEP answers before the first Spartan challenge.
+They use one DEEP batch per recursive commitment. Each fold uses its
+level's grinding difficulty, with the sumcheck error included in the budget.
+
+The example generates, serializes, decodes and verifies all 24 proofs
+in the table. It also checks that a BEEP proof fails verification under
+the other code profile. Each JSON line reports the byte counts, profile,
+folds, query counts and digest of the complete proof.
+
+```sh
+cargo run --locked --release --features ecdsa --example sha256_ecdsa_sizes
+```
+
+For a separate replay, choose a new directory under `target`. The
+`--all` option adds the unique-decoding RS baseline at 128 bits and
+additional rates and folds at 32 compressions, for 49 proofs in total.
+
+```sh
+cargo run --locked --release --features ecdsa --example sha256_ecdsa_sizes -- --all --save target/sha-proofs
+cargo run --locked --release --features ecdsa --example sha256_ecdsa_sizes -- --all --verify target/sha-proofs
+```
+
+## Standalone opening checks
 
 ```sh
 cargo test --locked --release --manifest-path vendor/flock-mod/Cargo.toml -p flock-core --lib prs

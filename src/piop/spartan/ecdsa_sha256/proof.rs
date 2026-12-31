@@ -206,7 +206,7 @@ pub fn prove_sha256_ecdsa<T: Transcript + Send>(
             hint.matches_rows(&witness.f_rows),
         ),
     };
-    if &witness.statement != statement || !hint_matches {
+    if &witness.statement != statement || !hint_matches || hint.projected_rs != pc.projected_rs {
         return Err(error("statement or commitment witness mismatch"));
     }
     if prefix_vars > 4 {

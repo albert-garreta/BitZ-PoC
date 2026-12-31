@@ -1145,7 +1145,7 @@ impl Pcs {
         transcript.finish_native().map_err(|_| ProveError::Internal)?;
         if let Some(claim) = deep {
             let raw = ProverChallenger::new_ligerito_beep(transcript, packed_target);
-            let mut challenger = AtomicChallenger::new(raw, None);
+            let mut challenger = AtomicChallenger::new(raw, self.flock_plan.as_deref());
             let first_msg = round0.map(|(u_0, u_2)| SumcheckMessage { u_0, u_2 });
             let early = beep::EarlySamples {
                 claim: beep::EarlyClaim {
@@ -1320,7 +1320,7 @@ impl Pcs {
         let mut challenger;
         if let Some(claim) = deep {
             let raw = VerifierChallenger::new_ligerito_beep(transcript, packed_target);
-            challenger = AtomicChallenger::new(raw, None);
+            challenger = AtomicChallenger::new(raw, self.flock_plan.as_deref());
             valid = recursive_verifier_with_basis_succinct_beep(
                 &self.verifier_config,
                 &proof,
