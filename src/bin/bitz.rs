@@ -24,6 +24,8 @@
 //!   (the embedded profiles) | any `custom:<log_inv_rate>:<initial_k>[:<bits>]`
 //!   (validator-gated Johnson geometry; optional `bits` = round-by-round
 //!   security target, default 100 — e.g. `custom:3:4:128`) |
+//!   `beep` or `beep-prs` (BEEP v2 on additive RS or projected RS,
+//!   respectively, optionally followed by `:<log_inv_rate>:<initial_k>[:<bits>]`) |
 //!   `udr:<log_inv_rate>:<initial_k>[:<bits>]` (queries-only UDR: zero
 //!   grinding, zero OOD; ceiling ≈115 bits at n=22 / ≈109 at n=28).
 //!   `custom`/`udr`/`udrg` need `m = n ≥ 20` (m = 20, 21 are seeded from
@@ -324,11 +326,11 @@ fn print_steps(
 fn usage() -> ! {
     eprintln!(
         "usage: bitz <n> [<t> <s>] [--threads N] [--reps R] \
-         [--profile slim|slim3|fast|secure|custom:<r>:<k>[:<bits>]|udr:<r>:<k>[:<bits>] (default custom:1:4)] \
+         [--profile slim|slim3|fast|secure|beep|beep-prs|beep-prs:<r>:<k>|custom:<r>:<k>[:<bits>]|udr:<r>:<k>[:<bits>] (default custom:1:4)] \
        bitz --sweep <lo>-<hi>|<n,n,…> [--threads N | --sweep-threads 1,10] [--reps R] [--profile P] [--cooldown S] [--rep-cooldown S] [--latex <path>]\n\
          (paper-table mode: one fresh process per n, then the LaTeX table is written —\n\
           default outputs/tables/raw-performance-table.tex in the crate; t/s do not apply)\n\
-       bitz --mul <e> [--threads N] [--reps R] [--lambda 100|128] [--profile custom:<r>:<k>|udr]\n\
+       bitz --mul <e> [--threads N] [--reps R] [--lambda 100|128] [--profile custom:<r>:<k>|udr|beep|beep-prs]\n\
          (2^e u32×u32→u64 multiplications through the Spartan PIOP + BitZ opening; e ≥ 15)\n\
        bitz --mul-sweep <lo>-<hi>|<e,e,…> [--threads N] [--reps R] [--lambda L] [--cooldown S] [--latex <path>]\n\
          (paper-table mode for --mul; default outputs/tables/u32-mul-table.tex)\n\
@@ -702,6 +704,9 @@ fn resolve_configs(
             eprintln!("{error}");
             exit(2)
         });
+    if resolved.prover().projected_rs {
+        eprintln!("Experimental BEEP-PRS. The decoding bound assumes a good public projection.");
+    }
     let sec = lig_security(resolved.security());
     (
         (resolved.prover().clone(), resolved.verifier().clone()),
@@ -1682,6 +1687,9 @@ fn write_latex_table(path: &Path, rows: &[CliResult], o: &Opts, spec: &str) -> s
         )
     };
     let round0_tex = match (ood_bits_min, ood_bits_max) {
+        (Some(lo), Some(hi)) if lig_tag.starts_with("beep") && lo == hi => {
+            format!("Round 0 draws the first level's DEEP samples with ${lo}$ bits of grinding")
+        }
         (Some(lo), Some(hi)) if lo == hi => {
             format!("Round 0 (the out-of-domain sample) is executed with ${lo}$ bits of grinding")
         }
@@ -2287,7 +2295,10 @@ fn mul_shape<P: IopSecurityProfile>(o: &Opts, e: usize) {
             .expect("setup duration")
             .as_secs_f64()
             * 1e3;
-    let lig_regime = if relation.ligerito_configuration().beep() {
+    let lig_regime = if relation.ligerito_configuration().prover().projected_rs {
+        eprintln!("Experimental BEEP-PRS. The decoding bound assumes a good public projection.");
+        "beep-prs"
+    } else if relation.ligerito_configuration().beep() {
         "beep"
     } else if relation.security().ood.is_some() {
         "johnson"
@@ -2786,6 +2797,7 @@ fn write_mul_latex_table(
     let lig_hash = first.map_or("?", |r| r.lig_hash.as_str());
     let regime_tex = match lig_regime {
         "johnson" => "Johnson regime",
+        "beep-prs" => "BEEP v2 folds with width-eight projected RS",
         "beep" => "BEEP folds with DEEP samples made once per level",
         "udr" => "unique-decoding regime",
         other => other,

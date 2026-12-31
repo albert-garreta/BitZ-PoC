@@ -420,6 +420,7 @@ impl LookupGeometry {
             self.log_inv_rate,
             self.joint.lane_logs[branch],
             self.merkle_hash,
+            false,
         )
     }
 

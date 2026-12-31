@@ -145,6 +145,8 @@ pub struct FlockCommitHint {
     p_msg: Vec<Gf128>,
     pub commitment: Commitment,
     prover_data: ProverData,
+    /// Two codes can share the same packing, rate and Merkle geometry.
+    pub(crate) projected_rs: bool,
 }
 
 impl FlockCommitHint {
@@ -212,8 +214,7 @@ impl core::fmt::Debug for FlockCommitHint {
 
 /// Shared commit tail: build the packed `Gf128` message from the per-column
 /// bit rows (low 7 row-bit coordinates in-pack, row-bit-high then column
-/// bits above) and run flock's PCS commit (NEON interleaved NTT + SHA-256
-/// Merkle).
+/// bits above) and run flock's PCS commit with the selected code and Merkle hash.
 #[allow(clippy::arithmetic_side_effects)]
 pub(crate) fn commit_rs_flock_from_rows(
     p: &IntegerMatrixLayout,
@@ -222,6 +223,7 @@ pub(crate) fn commit_rs_flock_from_rows(
     log_inv_rate: usize,
     log_batch: usize,
     merkle_hash: HashKind,
+    projected_rs: bool,
 ) -> FlockCommitHint {
     let bits = p.row_vars + p.col_vars;
     if bits < wide_from::COMMIT_POOL_BITS {
@@ -232,6 +234,7 @@ pub(crate) fn commit_rs_flock_from_rows(
             log_inv_rate,
             log_batch,
             merkle_hash,
+            projected_rs,
         );
     }
     let commit_wide = bits >= wide_from::COMMIT_BITS && bits < wide_from::COMMIT_NARROW_BITS;
@@ -244,6 +247,7 @@ pub(crate) fn commit_rs_flock_from_rows(
                 log_inv_rate,
                 log_batch,
                 merkle_hash,
+                projected_rs,
             )
         })
     })
@@ -310,6 +314,7 @@ fn commit_rs_flock_from_rows_in_pool(
     log_inv_rate: usize,
     log_batch: usize,
     merkle_hash: HashKind,
+    projected_rs: bool,
 ) -> FlockCommitHint {
     let t_w = row_bit_vars(p);
     assert!(t_w >= LOG_PACKING, "packing needs t + log2(W) >= 7");
@@ -328,7 +333,11 @@ fn commit_rs_flock_from_rows_in_pool(
         profile: Default::default(),
         merkle_hash,
     };
-    let (commitment, prover_data) = commit(&p_msg, &params);
+    let (commitment, prover_data) = if projected_rs {
+        flock_core::pcs::commit::commit_prs(&p_msg, &params)
+    } else {
+        commit(&p_msg, &params)
+    };
     FlockCommitHint {
         rows,
         packed_cols: packed_cols
@@ -338,6 +347,7 @@ fn commit_rs_flock_from_rows_in_pool(
         p_msg,
         commitment,
         prover_data,
+        projected_rs,
     }
 }
 
@@ -358,6 +368,7 @@ pub fn commit_rs_flock_with(
         log_inv_rate,
         log_batch,
         HashKind::default(),
+        false,
     )
 }
 
@@ -388,6 +399,7 @@ pub(crate) fn commit_rs_ligerito_shared_rows(
         pc.log_inv_rates[0],
         pc.initial_k,
         pc.merkle_hash,
+        pc.projected_rs,
     )
 }
 
@@ -408,6 +420,7 @@ pub fn commit_rs_ligerito_packed(
         pc.log_inv_rates[0],
         pc.initial_k,
         pc.merkle_hash,
+        pc.projected_rs,
     )
 }
 
@@ -572,6 +585,7 @@ pub fn lig_configs(
                 fold_grinding_bits: pc.fold_grinding_bits.clone(),
                 ood_samples: pc.ood_samples.clone(),
                 deep_points: pc.deep_points.clone(),
+                projected_rs: pc.projected_rs,
                 merkle_hash: pc.merkle_hash,
             };
             Ok((pc, vc))
@@ -735,11 +749,7 @@ pub(crate) fn try_beep_ladder(
     final_log: usize,
     target: usize,
 ) -> Result<LigeritoSecurityConfig, String> {
-    let template_m = m.max(22);
-    let slim = ligerito::embedded_security_config(template_m, ligerito::LigeritoProfile::Slim)
-        .ok_or_else(|| format!("no embedded slim template for m={template_m}"))?;
-    let template = LigeritoSecurityConfig::from_toml_str(slim)?;
-    let query_grinding = template.levels[0].grinding_bits;
+    let query_grinding = beep_query_grinding(m)?;
     ligerito::beep::beep_ladder(
         m,
         r0,
@@ -750,6 +760,14 @@ pub(crate) fn try_beep_ladder(
         query_grinding,
         "blake3",
     )
+}
+
+fn beep_query_grinding(m: usize) -> Result<usize, String> {
+    let template_m = m.max(22);
+    let slim = ligerito::embedded_security_config(template_m, ligerito::LigeritoProfile::Slim)
+        .ok_or_else(|| format!("no embedded slim template for m={template_m}"))?;
+    let template = LigeritoSecurityConfig::from_toml_str(slim)?;
+    Ok(template.levels[0].grinding_bits)
 }
 
 /// One level of [`try_custom_johnson_ladder_bits`]'s ladder: level `i` of
@@ -1041,7 +1059,9 @@ pub fn weakest_fold_round_grinding(level: &ligerito::LigeritoLevelConfig) -> usi
 fn fold_round_grinding(level: &ligerito::LigeritoLevelConfig, round: usize) -> usize {
     match level.regime {
         // BEEP: every fold round has the same error and the same grind.
-        SoundnessRegime::JohnsonOod | SoundnessRegime::Beep => level.fold_grinding_bits,
+        SoundnessRegime::JohnsonOod | SoundnessRegime::Beep | SoundnessRegime::BeepPrs => {
+            level.fold_grinding_bits
+        }
         SoundnessRegime::Udr => level.fold_grinding_bits.saturating_sub(round),
     }
 }
@@ -1101,7 +1121,11 @@ pub fn commit_rs_ligerito(
     data: &[u128],
     pc: &LigProverConfig,
 ) -> FlockCommitHint {
-    commit_rs_flock_with(p, data, pc.log_inv_rates[0], pc.initial_k)
+    if pc.projected_rs {
+        commit_rs_ligerito_rows(p, repack_leaf_bits(p, data), pc)
+    } else {
+        commit_rs_flock_with(p, data, pc.log_inv_rates[0], pc.initial_k)
+    }
 }
 
 /// Release flock's process-global scratch pool
@@ -1363,6 +1387,9 @@ impl<'a, T: Transcript> StatementFrame<'a, T> {
         for points in config.deep_points() {
             self.usizes(0x14, points);
         }
+        if config.projected_rs() {
+            self.bytes(0x15, ligerito::prs::DOMAIN);
+        }
     }
 }
 
@@ -1381,6 +1408,9 @@ pub trait LigeritoStatementConfig {
     fn fold_grinding_bits(&self) -> &[usize];
     fn ood_samples(&self) -> &[usize];
     fn deep_points(&self) -> &[Vec<usize>];
+    fn projected_rs(&self) -> bool {
+        false
+    }
     fn merkle_hash(&self) -> HashKind;
 }
 
@@ -1422,6 +1452,9 @@ macro_rules! impl_ligerito_statement_config {
             }
             fn deep_points(&self) -> &[Vec<usize>] {
                 &self.deep_points
+            }
+            fn projected_rs(&self) -> bool {
+                self.projected_rs
             }
             fn merkle_hash(&self) -> HashKind {
                 self.merkle_hash
@@ -1650,7 +1683,7 @@ impl DeepRoundShape {
     /// The Round-0 shape of a BEEP ladder; `None` for any other ladder.
     pub fn of(cfg: &LigeritoSecurityConfig) -> Option<Self> {
         let l0 = cfg.levels.first()?;
-        if l0.regime != SoundnessRegime::Beep {
+        if !l0.regime.is_beep() {
             return None;
         }
         let schedule =
@@ -1725,7 +1758,7 @@ pub fn ood_round_bits(cfg: &LigeritoSecurityConfig, packed_vars: usize) -> Optio
         // A BEEP ladder's Round 0 is level 0's DEEP samples
         // ([`DeepRoundShape`]): its error is that level's sampling round's,
         // which has the binding term of the commitment in it.
-        SoundnessRegime::Beep => {
+        SoundnessRegime::Beep | SoundnessRegime::BeepPrs => {
             let log_q = ligerito::analysis_log_q(&cfg.field).ok()?;
             return Some(ligerito::beep::beep_level_bits_of(l0, log_q)?.sample_bits);
         }

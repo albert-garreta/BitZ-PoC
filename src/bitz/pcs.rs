@@ -1596,6 +1596,7 @@ fn validate_pcs_verifier_prover(
         && prover.fold_grinding_bits == verifier.fold_grinding_bits
         && prover.ood_samples == verifier.ood_samples
         && prover.deep_points == verifier.deep_points
+        && prover.projected_rs == verifier.projected_rs
         && prover.merkle_hash == verifier.merkle_hash;
     if !shared_fields_match {
         return Err(ConfigError::Invalid("prover and verifier differ"));
@@ -1681,6 +1682,17 @@ fn validate_verifier_config(
     } else if !config.deep_points.is_empty() {
         return Err(ConfigError::Invalid("deep_points outside a BEEP ladder"));
     }
+    if config.projected_rs {
+        let cols = std::iter::once(config.initial_log_msg_cols)
+            .chain(config.recursive_log_msg_cols.iter().copied());
+        if !beep
+            || cols
+                .zip(&config.log_inv_rates)
+                .any(|(d, &r)| flock_core::pcs::ligerito::prs::radius(d, r).is_none())
+        {
+            return Err(ConfigError::Invalid("invalid projected RS ladder"));
+        }
+    }
     if config.log_inv_rates.contains(&0) {
         return Err(ConfigError::Invalid("log_inv_rates contains zero"));
     }
@@ -1744,7 +1756,8 @@ fn validate_verifier_config(
 fn validate_prover_data(pcs: &Pcs, hint: &FlockCommitHint) -> Result<(), ProveError> {
     let expected = &pcs.params;
     let actual = &hint.commitment.params;
-    if expected.m != actual.m
+    if pcs.prover_config.projected_rs != hint.projected_rs
+        || expected.m != actual.m
         || expected.log_inv_rate != actual.log_inv_rate
         || expected.log_batch_size != actual.log_batch_size
         || expected.profile != actual.profile

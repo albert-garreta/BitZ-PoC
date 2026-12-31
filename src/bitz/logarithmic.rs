@@ -688,6 +688,7 @@ fn merged_plan(
         fold_grinding_bits: fold_grinding_bits.clone(),
         ood_samples: ood_samples.clone(),
         deep_points: Vec::new(),
+        projected_rs: false,
         merkle_hash,
     };
     let verifier_config = VerifierConfig {
@@ -703,6 +704,7 @@ fn merged_plan(
         fold_grinding_bits,
         ood_samples,
         deep_points: Vec::new(),
+        projected_rs: false,
         merkle_hash,
     };
     let b0 = &b.levels[0];

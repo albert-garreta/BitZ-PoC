@@ -674,6 +674,7 @@ impl Opener {
                 fold_grinding_bits: verifier.fold_grinding_bits.clone(),
                 ood_samples: verifier.ood_samples.clone(),
                 deep_points: verifier.deep_points.clone(),
+                projected_rs: verifier.projected_rs,
                 merkle_hash: verifier.merkle_hash,
             })),
             Self::Custom {
@@ -2103,6 +2104,7 @@ pub fn validate_config_pair(
         || pc.fold_grinding_bits != vc.fold_grinding_bits
         || pc.ood_samples != vc.ood_samples
         || pc.deep_points != vc.deep_points
+        || pc.projected_rs != vc.projected_rs
         || pc.merkle_hash != vc.merkle_hash
     {
         return Err(ProtocolError::InvalidBitzParameters);

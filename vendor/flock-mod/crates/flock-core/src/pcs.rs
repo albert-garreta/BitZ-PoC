@@ -876,6 +876,7 @@ mod tests {
             fold_grinding_bits: vec![0; n_levels],
             ood_samples: vec![0; n_levels],
             deep_points: Vec::new(),
+            projected_rs: false,
             merkle_hash: Default::default(),
         };
         let lig_v_cfg = crate::pcs::ligerito::VerifierConfig {
@@ -891,6 +892,7 @@ mod tests {
             fold_grinding_bits: vec![0; n_levels],
             ood_samples: vec![0; n_levels],
             deep_points: Vec::new(),
+            projected_rs: false,
             merkle_hash: Default::default(),
         };
 

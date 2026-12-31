@@ -60,7 +60,9 @@ impl GrindingPlan {
                 // justification). Unique decoding: every round carries the same term.
                 let raw = match params.regime {
                     ligerito::SoundnessRegime::JohnsonOod => pg + round as f64,
-                    ligerito::SoundnessRegime::Udr | ligerito::SoundnessRegime::Beep => pg,
+                    ligerito::SoundnessRegime::Udr
+                    | ligerito::SoundnessRegime::Beep
+                    | ligerito::SoundnessRegime::BeepPrs => pg,
                 };
                 let error = 2f64.powf(-raw) + 2. * gf_error;
                 if level > 0 && round == 0 && native == 0 {
