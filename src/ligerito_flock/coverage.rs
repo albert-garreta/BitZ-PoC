@@ -8,9 +8,20 @@ use crate::piop::spartan::{self, IopSecurityProfile, Lambda100, Lambda128};
 
 #[test]
 fn commitment_validation_preserves_typed_errors() {
-    let mutations: [(&str, fn(&mut LigVerifierConfig)); 8] = [
+    let mutations: [(&str, fn(&mut LigVerifierConfig)); 11] = [
         ("empty inverse rates", |c| c.log_inv_rates.clear()),
         ("empty OOD samples", |c| c.ood_samples.clear()),
+        ("wrong initial sample count", |c| c.ood_samples[0] += 1),
+        ("missing or extra schedule", |c| {
+            if c.deep_points.is_empty() {
+                c.deep_points.push(vec![1]);
+            } else {
+                c.deep_points.pop();
+            }
+        }),
+        ("inconsistent DEEP schedule", |c| {
+            c.deep_points = vec![vec![0; c.initial_k]; c.recursive_steps + 1];
+        }),
         ("zero recursive levels", |c| c.recursive_steps = 0),
         ("level count overflow", |c| c.recursive_steps = usize::MAX),
         ("message dimension overflow", |c| {
@@ -23,7 +34,12 @@ fn commitment_validation_preserves_typed_errors() {
         ("zero fold dimension", |c| c.recursive_ks[0] = 0),
     ];
 
-    for selection in [LigeritoSelection::JOHNSON, LigeritoSelection::MATCHED_UDR] {
+    for selection in [
+        LigeritoSelection::JOHNSON,
+        LigeritoSelection::MATCHED_UDR,
+        LigeritoSelection::BEEP,
+        LigeritoSelection::BEEP_PRS,
+    ] {
         let resolved = selection.resolve(15, 100).unwrap();
         let pc = resolved.prover();
         let vc = resolved.verifier();
@@ -65,7 +81,7 @@ fn check(params: crate::pcs::IntegerMatrixLayout, facts: spartan::IopInstanceFac
             .resolve(crate::ligerito::packed_vars(&params), 100)
             .unwrap();
         let mut security = Lambda100::instantiate(&facts).unwrap();
-        security.adopt_ood_round(resolved.ood_bits()).unwrap();
+        security.adopt_ood_round(resolved.ood_bits(), resolved.deep_round()).unwrap();
         assert_eq!(
             security.ood.is_some(),
             selection == LigeritoSelection::JOHNSON

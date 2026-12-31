@@ -227,7 +227,7 @@ impl PreparedSha256CompressionBatch {
                 self.security.ligerito_target_bits,
             )
             .map_err(Sha256ConstraintError::LigeritoConfig)?;
-        self.security.adopt_ood_round(resolved.ood_bits())?;
+        self.security.adopt_ood_round(resolved.ood_bits(), resolved.deep_round())?;
         let geometry = crate::bitz::grinding::Geometry::opening(
             self.opening_params(),
             &self.f_layout,

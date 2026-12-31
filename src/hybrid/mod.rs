@@ -190,6 +190,11 @@ impl PreparedHybrid {
         let ligerito = selection
             .resolve(geometry.packed_log(), security::LIGERITO_COMPONENT_BITS)
             .map_err(Error::Config)?;
+        // The shared opener is the joint opening, which runs Flock's
+        // Ligerito only.
+        if ligerito.beep() {
+            return Err(Error::Invalid("hybrid does not run BEEP ladders"));
+        }
         let log_inv_rate = ligerito.prover().log_inv_rates[0];
         if ligerito.prover().initial_k != 4 || ![1, 3].contains(&log_inv_rate) {
             return Err(Error::Invalid(
@@ -939,7 +944,7 @@ mod tests {
         assert!(prepared.verify(committed.statement(), &changed).is_err());
         let mut changed = proof.clone();
         changed.opening.ood.as_mut().unwrap().nonce =
-            changed.opening.ood.unwrap().nonce.map(|nonce| nonce ^ 1);
+            changed.opening.ood.as_ref().unwrap().nonce.map(|nonce| nonce ^ 1);
         assert!(prepared.verify(committed.statement(), &changed).is_err());
         let mut changed = proof.clone();
         changed.opening.ood = None;

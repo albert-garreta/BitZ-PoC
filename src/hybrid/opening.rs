@@ -89,7 +89,7 @@ pub(super) fn ood_parameters(
                     "Round 0 exceeds the derived grinding cap".into(),
                 ));
             }
-            Ok((bits, OodRoundParams { grinding_bits, extension: false }))
+            Ok((bits, OodRoundParams { grinding_bits, extension: false, deep: None }))
         })
         .transpose()
 }
@@ -108,7 +108,7 @@ pub(super) fn prove(
     let joint =
         crate::joint::opening::prove(t, geometry, statement, packed, &oods, resolved, data, point)?;
     Ok(Proof {
-        ood: ood.map(|claim| claim.round),
+        ood: ood.map(|claim| claim.round.clone()),
         ring: joint.ring,
         ligerito: joint.ligerito,
         paths: joint.paths,

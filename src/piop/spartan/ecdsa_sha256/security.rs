@@ -59,9 +59,8 @@ pub struct Sha256EcdsaSecurity {
     /// Per-block grinding settings for Ligerito's folding, introduction, and query
     /// challenges. Their security entries appear in `blocks` with a `flock/` prefix.
     pub(crate) flock: std::sync::Arc<GrindingPlan>,
-    /// Grinding settings for the initial out-of-domain evaluation in Johnson mode.
-    /// Its claim is bound just after the commitment and checked at the final opening.
-    /// `None` in unique-decoding mode; corresponds to `step0:ood-draw` in `blocks`.
+    /// Round 0 binds the Johnson evaluation or the first BEEP batch right
+    /// after the commitment. Unique decoding skips this round.
     pub(crate) ood: Option<OodRoundParams>,
     /// Proof of work before Round 1's prime `q_2` under a reduced modulus
     /// (Strategy 2), after the prover's integer claim value: the one large
@@ -203,7 +202,8 @@ impl Sha256EcdsaSecurity {
         if prepared.split_modulus {
             geometry.integer = geometry.integer.map(|(rows, columns)| (rows + 1, columns + 1));
         }
-        geometry.ood = ligerito.ood_bits().is_some();
+        // BEEP carries its early answers through the folds without an OOD batch draw.
+        geometry.ood = ligerito.ood_bits().is_some() && !ligerito.beep();
         let policy = crate::bitz::grinding::Policy::new(Some(prepared.lambda), 0, 0).map_err(error)?;
         let native = crate::bitz::grinding::Schedule::new(policy, geometry).map_err(error)?;
         blocks.extend(native.terms().map(|term| ChallengeSecurity {
@@ -213,26 +213,16 @@ impl Sha256EcdsaSecurity {
             difficulty: Difficulty::from_bits(term.grinding_bits),
             max_occurrences: term.occurrences,
         }));
-        let ood = ligerito
-            .ood_bits()
-            .map(|bits| {
-                let work = (f64::from(prepared.lambda) - bits).ceil().max(0.) as u32;
-                if work > 24 {
-                    return Err(error("Round-0 exceeds the 24-bit derived cap"));
-                }
-                blocks.push(ChallengeSecurity {
-                    label: "step0:ood-draw".into(),
-                    failure_probability_bound: 2f64.powf(-bits),
-                    grinding_bits: work,
-                    difficulty: Difficulty::from_bits(work),
-                    max_occurrences: 1,
-                });
-                Ok(OodRoundParams {
-                    grinding_bits: work,
-                    extension: ligerito.extension(),
-                })
-            })
-            .transpose()?;
+        let ood = ligerito.round0(prepared.lambda).map_err(error)?;
+        if let (Some(round), Some(bits)) = (ood, ligerito.ood_bits()) {
+            blocks.push(ChallengeSecurity {
+                label: "step0:ood-draw".into(),
+                failure_probability_bound: 2f64.powf(-bits),
+                grinding_bits: round.grinding_bits,
+                difficulty: Difficulty::from_bits(round.grinding_bits),
+                max_occurrences: 1,
+            });
+        }
         let flock = std::sync::Arc::new(GrindingPlan::resolve(ligerito.security(), prepared.lambda).map_err(error)?);
         for b in &flock.blocks {
             blocks.push(ChallengeSecurity {

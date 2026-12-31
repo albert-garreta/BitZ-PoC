@@ -278,6 +278,18 @@ fn finalize_commit(mut codeword: Vec<Gf128>, params: &PcsParams) -> (Commitment,
             t_ntt.elapsed().as_secs_f64() * 1e3
         );
     }
+    commit_rows(codeword, params, timing)
+}
+
+/// Level zero of a BEEP-PRS ladder, with the same leaf layout as [`commit`].
+pub fn commit_prs(z_packed: &[Gf128], params: &PcsParams) -> (Commitment, ProverData) {
+    params.validate();
+    assert_eq!(z_packed.len(), 1usize << params.log_msg_len());
+    let codeword = super::ligerito::prs::encode(z_packed, params.log_dim(), params.log_inv_rate);
+    commit_rows(codeword, params, false)
+}
+
+fn commit_rows(codeword: Vec<Gf128>, params: &PcsParams, timing: bool) -> (Commitment, ProverData) {
     let t_merkle = std::time::Instant::now();
 
     // ---- Merkle commitment: one leaf per codeword position = num_ntts Gf128.

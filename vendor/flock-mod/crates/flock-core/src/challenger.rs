@@ -42,6 +42,18 @@ pub trait Challenger: Send {
     /// Absorb a single Gf128 prover message.
     fn observe_f128(&mut self, value: Gf128);
 
+    /// Verifier side: the prover's next field element, read from the proof
+    /// stream this challenger checks its observations against and absorbed
+    /// as [`Self::observe_f128`] absorbs it; `None` from a challenger that
+    /// holds no such stream (the default) and is told every message of the
+    /// prover instead.
+    ///
+    /// The BEEP opening's verifier ([`crate::pcs::ligerito::beep`]) takes
+    /// its DEEP values this way from a proof that carries none.
+    fn receive_f128(&mut self) -> Option<Gf128> {
+        None
+    }
+
     /// Absorb a slice of Gf128 prover messages (e.g. the round-1 vector).
     fn observe_f128_slice(&mut self, values: &[Gf128]) {
         for v in values {

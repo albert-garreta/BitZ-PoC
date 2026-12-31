@@ -10,6 +10,13 @@ smaller BitZ instance) is on the branch
 there.
 
 
+## Experimental BEEP v2 opener
+
+Use `--profile beep-prs` for BEEP v2 with Guruswami–Zheng projected
+Reed–Solomon codes at every level, or `--profile beep` for BEEP v2 with
+ordinary RS. See [the PRS profile](docs/beep-prs.md) for examples,
+the public setup assumption and the proof-size comparison.
+
 ## Reproducing the paper's benchmarks
 
 Run all commands below from the repository root. Dependency checkouts use

@@ -706,6 +706,7 @@ mod tests {
                 y: field::Gf128::ONE,
                 y_ext: None,
                 nonce,
+                deep: Vec::new(),
             });
             let bitz = BitZOpeningProof::from_bytes(&bitz.to_bytes()).unwrap();
             let stray = Proof::from_parts(prefix, reduction, bitz);
