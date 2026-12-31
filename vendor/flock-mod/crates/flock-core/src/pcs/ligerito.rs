@@ -4621,6 +4621,9 @@ where
                 )
             };
 
+            let mut t_merkle_l0 = std::time::Duration::ZERO;
+            let mut t_merkle_rest = std::time::Duration::ZERO;
+            let mut t_par_wall: Option<std::time::Duration> = None;
             let (initial_ok, rest_merkle_ok, induced_residuals, evb_vec) =
                 if rayon::current_num_threads() > 1 {
                     use rayon::prelude::*;
@@ -4628,15 +4631,26 @@ where
                     let mut residuals: Vec<Vec<Gf128>> = Vec::new();
                     let mut init_ok = false;
                     let mut evb = Vec::new();
+                    let mut t_res_par = std::time::Duration::ZERO;
                     let _t_par = std::time::Instant::now();
                     rayon::in_place_scope(|scope| {
                         scope.spawn(|_| {
-                            let (ok, res) = rayon::join(
-                                || pending_merkle.par_iter().all(run_merkle_job),
-                                || level_ctxs.par_iter().map(eval_ctx).collect(),
+                            let ((ok, dt_m_rest), (res, dt_res)) = rayon::join(
+                                || {
+                                    let _t = std::time::Instant::now();
+                                    let ok = pending_merkle.par_iter().all(run_merkle_job);
+                                    (ok, if trace { _t.elapsed() } else { std::time::Duration::ZERO })
+                                },
+                                || {
+                                    let _t = std::time::Instant::now();
+                                    let res = level_ctxs.par_iter().map(eval_ctx).collect();
+                                    (res, if trace { _t.elapsed() } else { std::time::Duration::ZERO })
+                                },
                             );
                             rest_ok = ok;
                             residuals = res;
+                            t_merkle_rest = dt_m_rest;
+                            t_res_par = dt_res;
                         });
                         let _t_m0 = std::time::Instant::now();
                         init_ok = authenticate_initial(
@@ -4646,7 +4660,7 @@ where
                             &proof.initial_proof,
                         );
                         if trace {
-                            t_merkle += _t_m0.elapsed();
+                            t_merkle_l0 = _t_m0.elapsed();
                         }
                         if init_ok {
                             let _te = std::time::Instant::now();
@@ -4657,20 +4671,27 @@ where
                         }
                     });
                     if trace {
-                        t_residual += _t_par.elapsed().saturating_sub(t_merkle + t_evalb);
+                        t_par_wall = Some(_t_par.elapsed());
+                        t_merkle += t_merkle_l0.max(t_merkle_rest);
+                        t_residual += t_res_par;
                     }
                     (init_ok, rest_ok, residuals, evb)
                 } else {
-                    let _t_m = std::time::Instant::now();
+                    let _t_m0 = std::time::Instant::now();
                     let init_ok = authenticate_initial(
                         block_len_0,
                         num_interleaved_0,
                         &queries_0,
                         &proof.initial_proof,
                     );
+                    if trace {
+                        t_merkle_l0 = _t_m0.elapsed();
+                    }
+                    let _t_mr = std::time::Instant::now();
                     let rest_ok = init_ok && pending_merkle.iter().all(run_merkle_job);
                     if trace {
-                        t_merkle += _t_m.elapsed();
+                        t_merkle_rest = _t_mr.elapsed();
+                        t_merkle += t_merkle_l0 + t_merkle_rest;
                     }
                     if !rest_ok {
                         return false;
@@ -4738,9 +4759,21 @@ where
             if trace {
                 let total = t_start.elapsed();
                 eprintln!("[lig-verify] total = {:.2} ms", total.as_secs_f64() * 1e3);
+                if let Some(wall) = t_par_wall {
+                    eprintln!(
+                        "  parallel check wall:       {:.2} ms (overlapped: merkle L0={:.2}, L1..r={:.2}, residual={:.2}, eval_b={:.2})",
+                        wall.as_secs_f64() * 1e3,
+                        t_merkle_l0.as_secs_f64() * 1e3,
+                        t_merkle_rest.as_secs_f64() * 1e3,
+                        t_residual.as_secs_f64() * 1e3,
+                        t_evalb.as_secs_f64() * 1e3,
+                    );
+                }
                 eprintln!(
-                    "  merkle multi-proofs:       {:.2} ms",
-                    t_merkle.as_secs_f64() * 1e3
+                    "  merkle multi-proofs:       {:.2} ms (L0={:.2}, L1..r={:.2})",
+                    t_merkle.as_secs_f64() * 1e3,
+                    t_merkle_l0.as_secs_f64() * 1e3,
+                    t_merkle_rest.as_secs_f64() * 1e3,
                 );
                 eprintln!(
                     "  sample_distinct_queries:   {:.2} ms",
