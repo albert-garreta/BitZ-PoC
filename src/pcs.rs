@@ -95,10 +95,13 @@ pub fn is_generator(alpha: Gf) -> bool {
 /// deterministic generator for instantiating the argument in tests/benches. The
 /// protocol may use any Fiat–Shamir `α` accepted by [`is_generator`].
 pub fn smallest_generator() -> Gf {
-    (2u128..)
-        .map(Gf::from_polynomial_bits)
-        .find(|&a| is_generator(a))
-        .expect("GF(2^128)^× is cyclic and has generators")
+    static SMALLEST: std::sync::OnceLock<Gf> = std::sync::OnceLock::new();
+    *SMALLEST.get_or_init(|| {
+        (2u128..)
+            .map(Gf::from_polynomial_bits)
+            .find(|&a| is_generator(a))
+            .expect("GF(2^128)^× is cyclic and has generators")
+    })
 }
 
 /// The fixed ~100-bit read-off prime `q = 2^100 − 15`. Must equal the host

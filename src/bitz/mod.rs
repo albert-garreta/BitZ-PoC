@@ -53,11 +53,33 @@ pub use virt::{VirtualError, VirtualStatement};
 /// A fixed-base exponentiation table over the generator
 /// (`field::FixedBasePow` with public, variable-time exponents — every
 /// exponent it sees is a transcript value or a sent fold).
-pub struct FixedBasePow(field::FixedBasePow<field::Gf128Ops, 2>);
+///
+/// The default `(smallest_generator(), WINDOW)` table is shared process-wide
+/// via `OnceLock`, avoiding rebuilding 4,080 field multiplies on every call to
+/// `BitZVerifier::new` / `BitZProver::new`.
+pub struct FixedBasePow(std::sync::Arc<field::FixedBasePow<field::Gf128Ops, 2>>);
 
 impl FixedBasePow {
     pub fn new(alpha: Gf, _max_bits: usize, window: usize) -> Self {
-        Self(field::FixedBasePow::new_public(field::Gf128Ops, alpha, window))
+        static DEFAULT_COMB: std::sync::OnceLock<
+            std::sync::Arc<field::FixedBasePow<field::Gf128Ops, 2>>,
+        > = std::sync::OnceLock::new();
+        let default_gen: Gf = crate::pcs::smallest_generator().into();
+        if alpha == default_gen && window == WINDOW {
+            let table = DEFAULT_COMB.get_or_init(|| {
+                std::sync::Arc::new(field::FixedBasePow::new_public(
+                    field::Gf128Ops,
+                    default_gen,
+                    WINDOW,
+                ))
+            });
+            return Self(std::sync::Arc::clone(table));
+        }
+        Self(std::sync::Arc::new(field::FixedBasePow::new_public(
+            field::Gf128Ops,
+            alpha,
+            window,
+        )))
     }
 
     #[inline]
@@ -66,12 +88,30 @@ impl FixedBasePow {
             .pow_public(&field::Uint::<2>::from_words([exp as u64, (exp >> 64) as u64]))
     }
 
+    /// [`Self::pow`] for a caller whose exponents are below `2^64` (7 muls).
+    #[inline]
+    pub fn pow_below_2_64(&self, exp: u128) -> Gf {
+        self.0.pow_public_below_2_64(&field::Uint::<2>::from_words([
+            exp as u64,
+            (exp >> 64) as u64,
+        ]))
+    }
+
     /// [`Self::pow`] for a caller whose exponents are below `2^112`: the same
     /// power for every exponent, with two multiplications fewer below the
     /// bound.
     #[inline]
     pub fn pow_below_2_112(&self, exp: u128) -> Gf {
         self.0.pow_public_below_2_112(&field::Uint::<2>::from_words([
+            exp as u64,
+            (exp >> 64) as u64,
+        ]))
+    }
+
+    /// [`Self::pow`] for a caller whose exponents are below `2^120` (14 muls).
+    #[inline]
+    pub fn pow_below_2_120(&self, exp: u128) -> Gf {
+        self.0.pow_public_below_2_120(&field::Uint::<2>::from_words([
             exp as u64,
             (exp >> 64) as u64,
         ]))
@@ -264,7 +304,7 @@ impl BitZVerifier {
     ) -> Result<(), VerifyError> {
         transcript.public_message(&com.0);
         transcript.public_message(&self.params);
-        let row_images = fold::row_images_alongside(self.comb(), claim, self.params.q(), || {
+        let row_images = fold::row_images_alongside(self.comb(), claim, self.params.row_bound(), || {
             claim.absorb_into(&mut transcript)
         });
 
@@ -276,7 +316,7 @@ impl BitZVerifier {
         transcript.start_native(native)
             .map_err(|_| VerifyError::Opening(crate::bitz::pcs::VerifyError::Internal))?;
         let fold = self
-            .receive_fold_with(claim, row_images, &mut transcript)
+            .receive_fold_for_verify_with(claim, row_images, &mut transcript)
             .map_err(VerifyError::Fold)?;
         trace("v: fold", started);
         let started = std::time::Instant::now();

@@ -15,9 +15,7 @@
 //! here re-derives a bound. The security accounting ([`BinaryPcs::security_terms`])
 //! is the per-opener slice of `hybrid::security::account`.
 use crate::{
-    ligerito::{
-        LOG_PACKING, RingSwitchProof, residual_b_evals, ring_switch_prove, ring_switch_verify,
-    },
+    ligerito::{LOG_PACKING, RingSwitchProof, ring_switch_prove, ring_switch_verify},
     ligerito_flock::{
         OodProverClaim, OodRound, OodRoundParams, OodVerifierClaim, ZincChallenger, add_ood_basis,
         custom_johnson_config_bits, ood_residual_evals, ood_round_bits, ood_round_params,
@@ -28,7 +26,6 @@ use crate::{
     proof_codec::{CodecError, Reader, Writer},
     transcript::{Blake3Transcript, traits::Transcript},
 };
-use bincode::Options;
 use flock_core::{
     field::Gf128,
     merkle::{self, Hash},
@@ -452,7 +449,14 @@ impl BinaryPcs {
             root,
             round0,
             target,
-            |prefix, log_y| residual_b_evals(prefix, log_y, r_hi, &eq_r2),
+            |prefix, _log_y| {
+                let prefix_ta = flock_core::pcs::ring_switch::eval_rs_eq_prefix(r_hi, prefix);
+                flock_core::pcs::ring_switch::eval_rs_eq_finish_from_prefix_binary_q_all(
+                    &prefix_ta,
+                    &r_hi[prefix.len()..],
+                    &eq_r2,
+                )
+            },
             &proof.lig,
         )
     }
@@ -536,12 +540,7 @@ pub fn read_ligerito(r: &mut Reader<'_>) -> Result<LigeritoProof, CodecError> {
     if n > MAX_PROOF_BYTES || n > r.remaining() {
         return Err(CodecError::Truncated);
     }
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(n as u64)
-        .reject_trailing_bytes()
-        .deserialize(r.take(n)?)
-        .map_err(|e| CodecError::Bincode(e.to_string()))
+    crate::bitz::pcs::decode_ligerito_proof(r.take(n)?).map_err(CodecError::Bincode)
 }
 
 impl BitMleOpening {

@@ -349,7 +349,7 @@ fn enforced_sum_ext<R: RowEntry>(
     let weights = alpha_weights(alpha, queries.len());
     let mut sum = E::ZERO;
     for (row, &w) in opened_rows.iter().zip(weights.iter()) {
-        debug_assert_eq!(row.len(), eq.len());
+        assert_eq!(row.len(), eq.len());
         let dot = row
             .iter()
             .zip(eq.iter())
@@ -427,48 +427,65 @@ fn evaluate_at_residual_ext(
     yr_log_n: usize,
 ) -> Vec<E> {
     assert_eq!(ris_for_basis.len() + yr_log_n, log_msg_cols);
+    let yr_len = 1usize << yr_log_n;
+    if queries.is_empty() {
+        return vec![E::ZERO; yr_len];
+    }
     let weights = alpha_weights(alpha, queries.len());
-    let inv_sks_vks = inverse_sks_vks(sks_vks);
+    let cached = super::cached_sks_vks_and_inv(log_msg_cols)
+        .filter(|(sks, _)| *sks == sks_vks);
+    let inv_owned;
+    let inv_sks_vks: &[Gf128] = match cached {
+        Some((_, invs)) => invs,
+        None => {
+            inv_owned = inverse_sks_vks(sks_vks);
+            &inv_owned
+        }
+    };
     let prefix_len = ris_for_basis.len();
-    // Per query: Ŵ_k(q) for every k, the prefix product over the bound
-    // variables, and the suffix Ŵ values the residual positions need.
-    let per_query: Vec<(E, Vec<Gf128>)> = queries
-        .iter()
-        .map(|&q| {
-            let mut sks_at_x = Vec::with_capacity(log_msg_cols.max(1));
-            if log_msg_cols > 0 {
-                sks_at_x.push(Gf128::new(q as u64, 0));
-                for k in 1..log_msg_cols {
-                    sks_at_x.push(next_s(sks_at_x[k - 1], sks_vks[k - 1]));
-                }
-                for k in 0..log_msg_cols {
-                    sks_at_x[k] *= inv_sks_vks[k];
-                }
+    let mut out = vec![E::ZERO; yr_len];
+    let mut sks_stack = [Gf128::ZERO; 37];
+    let mut sks_heap;
+    let sks_at_x: &mut [Gf128] = if log_msg_cols <= sks_stack.len() {
+        &mut sks_stack[..log_msg_cols]
+    } else {
+        sks_heap = vec![Gf128::ZERO; log_msg_cols];
+        &mut sks_heap
+    };
+    let mut buf_stack = [E::ZERO; 64];
+    let mut buf_heap;
+    let buf: &mut [E] = if yr_len <= buf_stack.len() {
+        &mut buf_stack[..yr_len]
+    } else {
+        buf_heap = vec![E::ZERO; yr_len];
+        &mut buf_heap
+    };
+    for (i, &q) in queries.iter().enumerate() {
+        if log_msg_cols > 0 {
+            sks_at_x[0] = Gf128::new(q as u64, 0);
+            for k in 1..log_msg_cols {
+                sks_at_x[k] = next_s(sks_at_x[k - 1], sks_vks[k - 1]);
             }
-            let mut prefix = E::ONE;
-            for k in 0..prefix_len {
-                prefix *= E::ONE + ris_for_basis[k].mul_base(Gf128::ONE + sks_at_x[k]);
+            for k in 0..log_msg_cols {
+                sks_at_x[k] *= inv_sks_vks[k];
             }
-            let suffix = sks_at_x.get(prefix_len..).map(<[_]>::to_vec).unwrap_or_default();
-            (prefix, suffix)
-        })
-        .collect();
-    (0..1usize << yr_log_n)
-        .map(|y| {
-            let mut sum = E::ZERO;
-            for (i, (prefix, suffix)) in per_query.iter().enumerate() {
-                // Each suffix factor is `1` (bit 0) or `Ŵ_k(q)` (bit 1).
-                let mut s = Gf128::ONE;
-                for (j, &w) in suffix.iter().enumerate().take(yr_log_n) {
-                    if (y >> j) & 1 == 1 {
-                        s *= w;
-                    }
-                }
-                sum += (weights[i] * *prefix).mul_base(s);
+        }
+        let mut prefix = E::ONE;
+        for k in 0..prefix_len {
+            prefix *= E::ONE + ris_for_basis[k].mul_base(Gf128::ONE + sks_at_x[k]);
+        }
+        buf[0] = weights[i] * prefix;
+        for (j, &w) in sks_at_x[prefix_len..log_msg_cols].iter().enumerate() {
+            let (done, next) = buf[..2 << j].split_at_mut(1 << j);
+            for (n, &d) in next.iter_mut().zip(done.iter()) {
+                *n = d.mul_base(w);
             }
-            sum
-        })
-        .collect()
+        }
+        for (slot, &v) in out.iter_mut().zip(buf.iter()) {
+            *slot += v;
+        }
+    }
+    out
 }
 
 // -------------------------------------------------------------------
@@ -852,18 +869,41 @@ where
     let queries_0 = challenge!(try_sample_distinct_queries(challenger, block_len_0, num_queries_0));
     let alpha_0 = challenge!(try_sample_vec(challenger, ceil_log2(num_queries_0)));
     if proof.initial_proof.opened_rows.len() != queries_0.len()
-        || !verify_level_opens(
-            expected_initial_root,
-            block_len_0,
-            &queries_0,
-            &proof.initial_proof.opened_rows,
-            num_interleaved_0,
-            &proof.initial_proof.merkle_proof,
-            config.merkle_hash,
-        )
+        || proof
+            .initial_proof
+            .opened_rows
+            .iter()
+            .any(|row| row.len() != num_interleaved_0)
     {
         return false;
     }
+    enum PendingExtMerkle<'a> {
+        Base {
+            root: Hash,
+            block_len: usize,
+            queries: Vec<usize>,
+            opened_rows: &'a [Vec<Gf128>],
+            num_interleaved: usize,
+            merkle_proof: &'a [Hash],
+        },
+        Ext {
+            root: Hash,
+            block_len: usize,
+            queries: Vec<usize>,
+            opened_rows: &'a [Vec<E>],
+            num_interleaved: usize,
+            merkle_proof: &'a [Hash],
+        },
+    }
+    let mut pending_merkle: Vec<PendingExtMerkle<'_>> = Vec::with_capacity(r + 1);
+    pending_merkle.push(PendingExtMerkle::Base {
+        root: *expected_initial_root,
+        block_len: block_len_0,
+        queries: queries_0.clone(),
+        opened_rows: &proof.initial_proof.opened_rows,
+        num_interleaved: num_interleaved_0,
+        merkle_proof: &proof.initial_proof.merkle_proof,
+    });
     let enforced_0 =
         enforced_sum_ext(&proof.initial_proof.opened_rows, &r_lane_fold, &queries_0, &alpha_0);
     let intro_0 = next_msg!(tx);
@@ -950,18 +990,22 @@ where
                 challenge!(try_sample_distinct_queries(challenger, prev_block_len, num_queries_last));
             let alpha_last = challenge!(try_sample_vec(challenger, ceil_log2(num_queries_last)));
             if proof.final_proof.opened_rows.len() != queries_last.len()
-                || !verify_level_opens_ext(
-                    &prev_root,
-                    prev_block_len,
-                    &queries_last,
-                    &proof.final_proof.opened_rows,
-                    prev_lanes,
-                    &proof.final_proof.merkle_proof,
-                    config.merkle_hash,
-                )
+                || proof
+                    .final_proof
+                    .opened_rows
+                    .iter()
+                    .any(|row| row.len() != prev_lanes)
             {
                 return false;
             }
+            pending_merkle.push(PendingExtMerkle::Ext {
+                root: prev_root,
+                block_len: prev_block_len,
+                queries: queries_last.clone(),
+                opened_rows: &proof.final_proof.opened_rows,
+                num_interleaved: prev_lanes,
+                merkle_proof: &proof.final_proof.merkle_proof,
+            });
             // Bind the last commitment to `yr` (see the base verifier).
             let enforced_last = enforced_sum_ext(
                 &proof.final_proof.opened_rows,
@@ -981,26 +1025,97 @@ where
 
             let yr_log_n = n_current;
             let yr_len = yr.len();
-            let mut combined = eval_b_residual(&ris, yr_log_n);
-            if combined.len() != yr_len {
-                return false;
-            }
             for ctx in &level_ctxs {
                 if ctx.log_msg_cols < yr_log_n
                     || ctx.ris_start + (ctx.log_msg_cols - yr_log_n) > ris.len()
                 {
                     return false;
                 }
-                let sks_vks = eval_sk_at_vks(ctx.log_msg_cols);
+            }
+            let eval_ctx = |ctx: &LevelCtx| -> Vec<E> {
+                let sks_owned;
+                let sks_vks: &[Gf128] = match super::cached_sks_vks_and_inv(ctx.log_msg_cols) {
+                    Some((sks, _)) => sks,
+                    None => {
+                        sks_owned = eval_sk_at_vks(ctx.log_msg_cols);
+                        &sks_owned
+                    }
+                };
                 let ris_for_basis = &ris[ctx.ris_start..ctx.ris_start + ctx.log_msg_cols - yr_log_n];
-                let resid = evaluate_at_residual_ext(
+                evaluate_at_residual_ext(
                     ctx.log_msg_cols,
-                    &sks_vks,
+                    sks_vks,
                     &ctx.queries,
                     &ctx.alpha,
                     ris_for_basis,
                     yr_log_n,
-                );
+                )
+            };
+            let run_merkle = |job: &PendingExtMerkle<'_>| -> bool {
+                match job {
+                    PendingExtMerkle::Base {
+                        root,
+                        block_len,
+                        queries,
+                        opened_rows,
+                        num_interleaved,
+                        merkle_proof,
+                    } => verify_level_opens(
+                        root,
+                        *block_len,
+                        queries,
+                        opened_rows,
+                        *num_interleaved,
+                        merkle_proof,
+                        config.merkle_hash,
+                    ),
+                    PendingExtMerkle::Ext {
+                        root,
+                        block_len,
+                        queries,
+                        opened_rows,
+                        num_interleaved,
+                        merkle_proof,
+                    } => verify_level_opens_ext(
+                        root,
+                        *block_len,
+                        queries,
+                        opened_rows,
+                        *num_interleaved,
+                        merkle_proof,
+                        config.merkle_hash,
+                    ),
+                }
+            };
+            let (merkle_ok, residuals, mut combined) = if rayon::current_num_threads() > 1 {
+                use rayon::prelude::*;
+                let mut m_ok = false;
+                let mut res: Vec<Vec<E>> = Vec::new();
+                let mut evb = Vec::new();
+                rayon::in_place_scope(|scope| {
+                    scope.spawn(|_| {
+                        let (ok, vals) = rayon::join(
+                            || pending_merkle.par_iter().all(run_merkle),
+                            || level_ctxs.par_iter().map(eval_ctx).collect(),
+                        );
+                        m_ok = ok;
+                        res = vals;
+                    });
+                    evb = eval_b_residual(&ris, yr_log_n);
+                });
+                (m_ok, res, evb)
+            } else {
+                if !pending_merkle.iter().all(run_merkle) {
+                    return false;
+                }
+                let res: Vec<Vec<E>> = level_ctxs.iter().map(eval_ctx).collect();
+                let evb = eval_b_residual(&ris, yr_log_n);
+                (true, res, evb)
+            };
+            if !merkle_ok || combined.len() != yr_len {
+                return false;
+            }
+            for (ctx, resid) in level_ctxs.iter().zip(residuals) {
                 for (slot, v) in combined.iter_mut().zip(resid) {
                     *slot += ctx.beta * v;
                 }
@@ -1054,18 +1169,18 @@ where
         };
         recursive_idx += 1;
         if rp.opened_rows.len() != queries_i.len()
-            || !verify_level_opens_ext(
-                &prev_root,
-                prev_block_len,
-                &queries_i,
-                &rp.opened_rows,
-                prev_lanes,
-                &rp.merkle_proof,
-                config.merkle_hash,
-            )
+            || rp.opened_rows.iter().any(|row| row.len() != prev_lanes)
         {
             return false;
         }
+        pending_merkle.push(PendingExtMerkle::Ext {
+            root: prev_root,
+            block_len: prev_block_len,
+            queries: queries_i.clone(),
+            opened_rows: &rp.opened_rows,
+            num_interleaved: prev_lanes,
+            merkle_proof: &rp.merkle_proof,
+        });
         let enforced_i = enforced_sum_ext(&rp.opened_rows, &level_rs, &queries_i, &alpha_i);
         let intro_i = next_msg!(tx);
         observe(challenger, intro_i.u_0);

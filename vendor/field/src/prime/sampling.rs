@@ -144,19 +144,22 @@ pub(crate) fn sample_below<const L: usize>(
     Err(SamplingError::Exhausted)
 }
 
-fn pow_public<const L: usize>(field: &FpCtx<L>, base: &Fp<L>, exponent: &Uint<L>) -> Fp<L> {
-    // Sliding windows save multiplications in every Miller–Rabin round. Both
-    // the exponent and the table index are public in this sampling interface.
-    let mut remaining = bit_length_public(exponent);
+fn pow_public_with_bits<const L: usize>(
+    field: &FpCtx<L>,
+    one: &Fp<L>,
+    base: &Fp<L>,
+    exponent: &Uint<L>,
+    mut remaining: usize,
+) -> Fp<L> {
     if remaining == 0 {
-        return field.one();
+        return *one;
     }
     let squared = field.square(base);
     let mut odd_powers = [*base; 8];
     for i in 1..odd_powers.len() {
         odd_powers[i] = field.mul(&odd_powers[i - 1], &squared);
     }
-    let mut result = field.one();
+    let mut result = *one;
     while remaining > 0 {
         if exponent.bit(remaining - 1).as_u64() == 0 {
             result = field.square(&result);
@@ -176,6 +179,12 @@ fn pow_public<const L: usize>(field: &FpCtx<L>, base: &Fp<L>, exponent: &Uint<L>
         remaining = low;
     }
     result
+}
+
+#[cfg(test)]
+fn pow_public<const L: usize>(field: &FpCtx<L>, base: &Fp<L>, exponent: &Uint<L>) -> Fp<L> {
+    let one = field.one();
+    pow_public_with_bits(field, &one, base, exponent, bit_length_public(exponent))
 }
 
 #[cfg(test)]
@@ -240,20 +249,22 @@ fn factor_minus_one<const L: usize>(candidate: &Uint<L>) -> (Uint<L>, usize) {
     }
     (odd, twos)
 }
-fn strong_round<const L: usize>(
+fn strong_round_prepared<const L: usize>(
     field: &FpCtx<L>,
+    one: &Fp<L>,
+    minus_one: &Fp<L>,
     base: &Uint<L>,
     odd: &Uint<L>,
+    odd_bits: usize,
     twos: usize,
 ) -> bool {
-    let minus_one = field.neg(&field.one());
-    let mut value = pow_public(field, &field.from_integer(base), odd);
-    if value == field.one() || value == minus_one {
+    let mut value = pow_public_with_bits(field, one, &field.from_integer(base), odd, odd_bits);
+    if value == *one || value == *minus_one {
         return true;
     }
     for _ in 1..twos {
         value = field.square(&value);
-        if value == minus_one {
+        if value == *minus_one {
             return true;
         }
     }
@@ -269,7 +280,10 @@ pub fn is_probable_prime_public<const L: usize>(candidate: &Uint<L>) -> bool {
     let field = FpCtx {
         parameters: PrimeParameters::new(*candidate),
     };
+    let one = field.one();
+    let minus_one = field.neg(&one);
     let (odd, twos) = factor_minus_one(candidate);
+    let odd_bits = bit_length_public(&odd);
     for base in [
         2u64, 325, 9375, 28178, 450775, 9780504, 1795265022, 3, 5, 7, 11, 13, 17, 19, 23, 29,
     ] {
@@ -277,7 +291,7 @@ pub fn is_probable_prime_public<const L: usize>(candidate: &Uint<L>) -> bool {
         if reduced == Uint::ZERO || reduced == Uint::ONE {
             continue;
         }
-        if !strong_round(&field, &reduced, &odd, twos) {
+        if !strong_round_prepared(&field, &one, &minus_one, &reduced, &odd, odd_bits, twos) {
             return false;
         }
     }
@@ -330,7 +344,10 @@ pub fn sample_prime_public<const L: usize>(
         let field = FpCtx {
             parameters: PrimeParameters::new(candidate),
         };
+        let one = field.one();
+        let minus_one = field.neg(&one);
         let (odd, twos) = factor_minus_one(&candidate);
+        let odd_bits = bit_length_public(&odd);
         let base_count = candidate.sbb(&Uint::from_u64(3)).0;
         let mut accepted = true;
         for _ in 0..rounds {
@@ -338,7 +355,7 @@ pub fn sample_prime_public<const L: usize>(
                 .map_err(PrimeSearchError::Sampling)?
                 .adc(&Uint::from_u64(2))
                 .0;
-            if !strong_round(&field, &base, &odd, twos) {
+            if !strong_round_prepared(&field, &one, &minus_one, &base, &odd, odd_bits, twos) {
                 accepted = false;
                 break;
             }

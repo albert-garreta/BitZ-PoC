@@ -16,39 +16,39 @@
 //!
 //! Used by the verifier's polylog `eval_rs_eq` (DP24 §1.3, Figure 3).
 
-use crate::field::Gf128;
+use crate::field::{Gf128, Gf128Product};
 use core::ops::{Add, AddAssign};
 
 /// The degree of `F_{2^128}` over `F_2`.
 pub const DEGREE: usize = 128;
 
-/// An element of `F_{2^128} ⊗_{F_2} F_{2^128}`, stored as 128 `Gf128` elements
-/// (the vertical-subring decomposition).
+/// An element of `F_{2^128} ⊗_{F_2} F_{2^128}`, stored inline as 128 `Gf128`
+/// elements (2 KiB on the stack, zero heap allocations).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TensorAlgebra {
-    /// Length-128 vector. `elems[i]` is the coefficient of `γ^i` in the
+    /// Length-128 array. `elems[i]` is the coefficient of `γ^i` in the
     /// vertical basis decomposition.
-    pub elems: Vec<Gf128>,
+    pub elems: [Gf128; DEGREE],
 }
 
 impl TensorAlgebra {
     /// All-zero element.
     pub fn zero() -> Self {
         Self {
-            elems: vec![Gf128::ZERO; DEGREE],
+            elems: [Gf128::ZERO; DEGREE],
         }
     }
 
     /// Multiplicative identity: `1 ⊗ 1`.
     pub fn one() -> Self {
-        let mut elems = vec![Gf128::ZERO; DEGREE];
+        let mut elems = [Gf128::ZERO; DEGREE];
         elems[0] = Gf128::ONE;
         Self { elems }
     }
 
     /// Embed `x ∈ F_{2^128}` into the vertical subring: returns `1 ⊗ x`.
     pub fn from_vertical(x: Gf128) -> Self {
-        let mut elems = vec![Gf128::ZERO; DEGREE];
+        let mut elems = [Gf128::ZERO; DEGREE];
         elems[0] = x;
         Self { elems }
     }
@@ -77,7 +77,7 @@ impl TensorAlgebra {
     }
 
     /// Fold the tensor algebra element to a single `Gf128` by scaling rows with
-    /// `coeffs` (length 128) and summing.
+    /// `coeffs` (length 128) and summing with deferred reduction.
     ///
     /// Computes `Σ_i coeffs[i] · transpose(self).elems[i]`.
     pub fn fold_vertical(self, coeffs: &[Gf128]) -> Gf128 {
@@ -87,11 +87,11 @@ impl TensorAlgebra {
             "fold_vertical: coeffs.len() must be 128"
         );
         let transposed = self.transpose();
-        let mut acc = Gf128::ZERO;
-        for (e, c) in transposed.elems.iter().zip(coeffs.iter()) {
-            acc += *e * *c;
+        let mut acc = Gf128Product::zero();
+        for (&e, &c) in transposed.elems.iter().zip(coeffs.iter()) {
+            acc ^= e.mul_unreduced(c);
         }
-        acc
+        acc.reduce()
     }
 }
 
@@ -183,7 +183,7 @@ mod tests {
             }
         }
         fn ta(&mut self) -> TensorAlgebra {
-            let elems = (0..DEGREE).map(|_| self.f128()).collect();
+            let elems = core::array::from_fn(|_| self.f128());
             TensorAlgebra { elems }
         }
     }
@@ -245,7 +245,7 @@ mod tests {
         }
         for t in cases {
             let expected = transpose_by_scan(&t.elems);
-            assert_eq!(t.transpose().elems, expected);
+            assert_eq!(t.transpose().elems.as_slice(), expected.as_slice());
         }
     }
 

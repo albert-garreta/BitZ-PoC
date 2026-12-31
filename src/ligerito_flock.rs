@@ -1472,19 +1472,25 @@ pub fn sample_standalone_instance(
     q_bits: usize,
 ) -> StandaloneInstance {
     let _g = tracing::info_span!("mq:sample_instance").entered();
-    let q = crate::prime_sampling::sample_prime_with_bits(transcript, q_bits)
+    let arith = crate::prime_sampling::sample_prime_ctx_with_bits(transcript, q_bits)
         .expect("bounded standalone prime search");
-    let arith = field::FpCtx::from_prime_u128(q);
-    let r1: Vec<u128> = (0..p.row_vars)
-        .map(|_| crate::prime_sampling::sample_residue(transcript, q))
-        .collect();
-    let r2: Vec<u128> = (0..p.col_vars)
-        .map(|_| crate::prime_sampling::sample_residue(transcript, q))
-        .collect();
+    let q = arith.modulus_u128();
+    let mut coords =
+        crate::prime_sampling::sample_residues_with_ring(transcript, q, p.row_vars + p.col_vars);
+    let r2 = coords.split_off(p.row_vars);
+    let r1 = coords;
+    #[cfg(feature = "parallel")]
+    let (row_weights_q, col_weights_q) = if rayon::current_num_threads() > 1 {
+        rayon::join(|| eq_table_mod_q(&arith, &r1), || eq_table_mod_q(&arith, &r2))
+    } else {
+        (eq_table_mod_q(&arith, &r1), eq_table_mod_q(&arith, &r2))
+    };
+    #[cfg(not(feature = "parallel"))]
+    let (row_weights_q, col_weights_q) = (eq_table_mod_q(&arith, &r1), eq_table_mod_q(&arith, &r2));
     StandaloneInstance {
         q,
-        row_weights_q: eq_table_mod_q(&arith, &r1),
-        col_weights_q: eq_table_mod_q(&arith, &r2),
+        row_weights_q,
+        col_weights_q,
     }
 }
 

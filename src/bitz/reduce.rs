@@ -45,15 +45,35 @@ fn query_from_terminal(
 pub(crate) fn exit_from_terminal(fold: &Fold, mut point: Vec<Gf>, claim: Gf) -> (Vec<Gf>, Vec<Gf>, Gf) {
     let inner_product_claim = claim - Gf::one();
     let r1 = fold.row_images.len().max(1).ilog2() as usize;
+    assert!(fold.row_images.len().is_power_of_two() && point.len() >= r1);
     let r2 = point.len() - r1;
     let alfa_b = point.split_off(r2);
     let alfa_c = point;
-    let u1: Vec<Gf> = fold
-        .row_images
-        .iter()
-        .zip(eq_table(&alfa_b))
-        .map(|(a, b)| (*a - Gf::one()) * b)
-        .collect();
+    let eq = super::sumcheck::SplitEq::new(&alfa_b);
+    let lo_len = eq.lo.len();
+    let mut u1 = vec![Gf::zero(); fold.row_images.len()];
+    let fill_chunk = |hi: usize, dst: &mut [Gf], src: &[Gf]| {
+        let hi_w = eq.hi[hi];
+        for ((out, &a), &lo_w) in dst.iter_mut().zip(src).zip(&eq.lo) {
+            *out = (a - Gf::one()) * hi_w * lo_w;
+        }
+    };
+    #[cfg(feature = "parallel")]
+    if fold.row_images.len() >= (1 << 14) && eq.hi.len() >= 2 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        u1.par_chunks_exact_mut(lo_len)
+            .zip(fold.row_images.par_chunks_exact(lo_len))
+            .enumerate()
+            .for_each(|(hi, (dst, src))| fill_chunk(hi, dst, src));
+        return (u1, alfa_c, inner_product_claim);
+    }
+    for (hi, (dst, src)) in u1
+        .chunks_exact_mut(lo_len)
+        .zip(fold.row_images.chunks_exact(lo_len))
+        .enumerate()
+    {
+        fill_chunk(hi, dst, src);
+    }
     (u1, alfa_c, inner_product_claim)
 }
 

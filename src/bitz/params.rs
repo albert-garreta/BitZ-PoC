@@ -143,6 +143,16 @@ impl BitZParams {
         Self::with_row_bound(shape, q, generator, q)
     }
 
+    /// [`Self::new`] for internal callers whose `q` was already certified
+    /// probable-prime (e.g. from `sample_prime_with_bits` or `FieldConfig`).
+    pub(crate) fn new_verified_prime(
+        shape: Shape,
+        q: u128,
+        generator: Gf,
+    ) -> Result<Self, ParamsError> {
+        Self::with_row_bound_checked(shape, q, generator, q, false)
+    }
+
     /// [`Self::new`] with row weights below `row_bound` (`2 ≤ row_bound ≤
     /// q`): the fold bound `(row_bound − 1)(2^t + 1) < 2^128 − 1` replaces
     /// `q`'s, so a modulus wider than one fold carries takes its row
@@ -153,17 +163,28 @@ impl BitZParams {
         generator: Gf,
         row_bound: u128,
     ) -> Result<Self, ParamsError> {
+        Self::with_row_bound_checked(shape, q, generator, row_bound, true)
+    }
+
+    fn with_row_bound_checked(
+        shape: Shape,
+        q: u128,
+        generator: Gf,
+        row_bound: u128,
+        check_prime: bool,
+    ) -> Result<Self, ParamsError> {
         if q < 3
             || q & 1 == 0
             || q >= (1u128 << 126)
-            || !field::is_probable_prime_public(&field::Uint::from(q))
+            || (check_prime && !field::is_probable_prime_public(&field::Uint::from(q)))
         {
             return Err(ParamsError::InvalidModulus);
         }
         if row_bound < 2 || row_bound > q || !shape.supports_modulus_bound(row_bound) {
             return Err(ParamsError::FoldBoundExceeded);
         }
-        if !is_generator(generator) {
+        let default_gen: Gf = crate::pcs::smallest_generator().into();
+        if generator != default_gen && !is_generator(generator) {
             return Err(ParamsError::GeneratorOrderNotFull);
         }
         Ok(Self {
@@ -301,11 +322,13 @@ impl LinearClaim {
 }
 
 /// The 16-byte records one absorbed block of weights carries (4 KB of stack).
+#[cfg(any(test, not(target_endian = "little")))]
 const ABSORB_BLOCK: usize = 256;
 
 /// Absorbs the 16-byte record of every weight, in order, a block at a time.
 /// The sponge takes its input without framing, so the blocks leave the state
 /// that one message of all the records leaves.
+#[cfg(any(test, not(target_endian = "little")))]
 fn absorb_records<W: Copy>(
     transcript: &mut impl PublicTranscript,
     weights: &[W],
@@ -327,6 +350,20 @@ impl LinearClaim {
     pub(crate) fn absorb_into(&self, transcript: &mut impl PublicTranscript) {
         for weights in [&self.row_weights, &self.column_weights] {
             transcript.public_message(&(weights.len() as u64));
+            #[cfg(target_endian = "little")]
+            {
+                const { assert!(core::mem::size_of::<u128>() == 16) };
+                // SAFETY: `u128` has no padding bytes and on little-endian
+                // matches `u128::to_le_bytes()` byte-for-byte.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        weights.as_ptr().cast::<u8>(),
+                        weights.len() * 16,
+                    )
+                };
+                transcript.public_message(bytes);
+            }
+            #[cfg(not(target_endian = "little"))]
             absorb_records(transcript, weights, u128::to_le_bytes);
         }
         transcript.public_message(&FqWire(self.target));
@@ -464,6 +501,31 @@ impl LinearClaimGf {
     pub(crate) fn absorb_into(&self, transcript: &mut impl PublicTranscript) {
         for weights in [&self.row_weights, &self.column_weights] {
             transcript.public_message(&(weights.len() as u64));
+            #[cfg(target_endian = "little")]
+            {
+                const {
+                    assert!(core::mem::size_of::<Gf>() == 16);
+                    assert!(core::mem::offset_of!(Gf, lo) == 0);
+                    assert!(core::mem::offset_of!(Gf, hi) == 8);
+                };
+                debug_assert_eq!(
+                    gf_to_bytes(Gf::new(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210)),
+                    {
+                        let sample = Gf::new(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210);
+                        unsafe { *(&sample as *const Gf as *const [u8; 16]) }
+                    }
+                );
+                // SAFETY: `Gf128` is `#[repr(C)] { lo: u64, hi: u64 }` with no
+                // padding, matching `gf_to_bytes` byte-for-byte on little-endian.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        weights.as_ptr().cast::<u8>(),
+                        weights.len() * 16,
+                    )
+                };
+                transcript.public_message(bytes);
+            }
+            #[cfg(not(target_endian = "little"))]
             absorb_records(transcript, weights, gf_to_bytes);
         }
         transcript.public_message(&gf_to_bytes(self.target)[..]);

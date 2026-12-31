@@ -2865,6 +2865,22 @@ pub fn eval_rs_eq_finish_from_prefix_binary_q(
     prefix.clone().scale_vertical(scalar).fold_vertical(eq_r_dprime)
 }
 
+/// Batched version of [`eval_rs_eq_finish_from_prefix_binary_q`] over all
+/// `y ∈ 0..2^z_vals_suffix.len()`: builds `eq(z_vals_suffix, ·)` once instead
+/// of multiplying `z_vals_suffix.len()` scalars per `y`.
+pub fn eval_rs_eq_finish_from_prefix_binary_q_all(
+    prefix: &crate::pcs::tensor_algebra::TensorAlgebra,
+    z_vals_suffix: &[Gf128],
+    eq_r_dprime: &[Gf128],
+) -> Vec<Gf128> {
+    assert_eq!(eq_r_dprime.len(), 1 << LOG_PACKING);
+    let scalars = crate::lincheck::build_eq_table(z_vals_suffix);
+    scalars
+        .into_iter()
+        .map(|scalar| prefix.clone().scale_vertical(scalar).fold_vertical(eq_r_dprime))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
