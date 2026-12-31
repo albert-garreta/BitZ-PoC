@@ -227,7 +227,7 @@ impl BitZOpener {
 
     /// The parameters under the runtime prime (their gate: the fold bound).
     fn params(&self, q: u128) -> Result<BitZParams, ProtocolError> {
-        BitZParams::new(self.shape, q, bitz_generator())
+        BitZParams::new_verified_prime(self.shape, q, bitz_generator())
             .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ parameters: {error:?}")))
     }
 
@@ -1836,7 +1836,7 @@ pub(crate) fn opening_params(
     layout: &IntegerMatrixLayout,
     modulus: u128,
 ) -> Result<BitZParams, ProtocolError> {
-    BitZParams::new(opening_shape(layout)?, modulus, bitz_generator().into())
+    BitZParams::new_verified_prime(opening_shape(layout)?, modulus, bitz_generator().into())
         .map_err(|error| ProtocolError::LigeritoConfig(format!("BitZ params: {error:?}")))
 }
 

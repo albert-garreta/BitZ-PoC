@@ -22,7 +22,7 @@ use flock_core::pcs::ligerito::{
 };
 use flock_core::pcs::pack::{LOG_PACKING, PACKING_WIDTH as CLAIM_COUNT};
 use flock_core::pcs::ring_switch::{
-    build_eq_split, claim_check, eval_rs_eq_finish_from_prefix_binary_q, eval_rs_eq_prefix,
+    build_eq_split, claim_check, eval_rs_eq_finish_from_prefix_binary_q_all, eval_rs_eq_prefix,
     fold_1b_rows_naive, fold_1b_rows_split, fold_b128_elems, fold_b128_elems_split,
     fold_b128_elems_split_fused, inner_product, split_n_lo, tensor_algebra_transpose,
 };
@@ -439,14 +439,58 @@ impl Pcs {
             }
             OpeningQuery::InnerProduct { claim } => {
                 validate_inner_product_claim(self, claim)?;
-                if statement_binding == StatementBinding::Bind {
-                    bind_inner_product_statement(self, &commitment.0, claim, transcript);
-                }
+                let prefetched = if statement_binding == StatementBinding::Bind {
+                    #[cfg(feature = "parallel")]
+                    if !self.extension && rayon::current_num_threads() > 1 {
+                        // Overlap bincode deserialization + shape check of the
+                        // hint stream with the serial Keccak absorption of the
+                        // inner-product statement weights.
+                        let proof_bytes = transcript
+                            .hint_slice(PROOF_HINT_LIMIT)
+                            .map_err(|_| VerifyError::MalformedProof)?;
+                        let mut decoded = Err(VerifyError::MalformedProof);
+                        rayon::in_place_scope(|scope| {
+                            scope.spawn(|_| {
+                                decoded = decode_opening_proof(proof_bytes).and_then(|proof| {
+                                    validate_ligerito_proof_shape(
+                                        &proof,
+                                        &self.verifier_config,
+                                        self.final_log_n,
+                                        &commitment.0,
+                                    )?;
+                                    Ok(proof)
+                                });
+                            });
+                            bind_inner_product_statement(self, &commitment.0, claim, transcript);
+                        });
+                        Some(decoded?)
+                    } else {
+                        bind_inner_product_statement(self, &commitment.0, claim, transcript);
+                        None
+                    }
+                    #[cfg(not(feature = "parallel"))]
+                    {
+                        bind_inner_product_statement(self, &commitment.0, claim, transcript);
+                        None
+                    }
+                } else {
+                    None
+                };
                 transcript.public_message(SUMCHECK_LABEL);
                 let reduced = sumcheck::verify(claim, transcript)?;
                 let ring_switch = RingSwitch::new(&reduced.point, self.params.m)?;
                 bind_mle_statement(self, &commitment.0, &reduced.point, reduced.target, transcript);
-                self.verify_mle(commitment, &ring_switch, reduced.target, transcript, ood)
+                match prefetched {
+                    Some(proof) => self.verify_mle_with_proof(
+                        commitment,
+                        &ring_switch,
+                        reduced.target,
+                        transcript,
+                        ood,
+                        proof,
+                    ),
+                    None => self.verify_mle(commitment, &ring_switch, reduced.target, transcript, ood),
+                }
             }
             OpeningQuery::InnerProductSum { claim } => {
                 validate_sum_claim(self, claim)?;
@@ -1128,6 +1172,18 @@ impl Pcs {
         }
         let proof = read_opening_proof(transcript)?;
         validate_ligerito_proof_shape(&proof, &self.verifier_config, self.final_log_n, &commitment.0)?;
+        self.verify_mle_with_proof(commitment, ring_switch, target, transcript, ood, proof)
+    }
+
+    fn verify_mle_with_proof(
+        &self,
+        commitment: &Root,
+        ring_switch: &RingSwitch<'_>,
+        target: Gf,
+        transcript: &mut VerifierState<'_>,
+        ood: Option<OodClaim<'_>>,
+        proof: LigeritoProof,
+    ) -> Result<(), VerifyError> {
 
         // read_claims
         transcript.public_message(MLE_CLAIMS_LABEL);
@@ -1166,16 +1222,9 @@ impl Pcs {
             if yr_log_n > 32 || ris.len().checked_add(yr_log_n) != Some(suffix_point.len()) {
                 return Vec::new();
             }
-            let Some(yr_len) = 1usize.checked_shl(yr_log_n as u32) else {
-                return Vec::new();
-            };
             let prefix = eval_rs_eq_prefix(suffix_point, ris);
             let suffix = &suffix_point[ris.len()..];
-            let mut out: Vec<Gf> = (0..yr_len)
-                .map(|y| {
-                    eval_rs_eq_finish_from_prefix_binary_q(&prefix, suffix, y as u32, &batching_weights)
-                })
-                .collect();
+            let mut out = eval_rs_eq_finish_from_prefix_binary_q_all(&prefix, suffix, &batching_weights);
             if let Some((point, eta)) = ood {
                 for (slot, term) in out.iter_mut().zip(ood_residual_evals(ris, yr_log_n, point, eta)) {
                     *slot = *slot + term;
@@ -1302,18 +1351,14 @@ impl Pcs {
             if yr_log_n > 32 || ris.len().checked_add(yr_log_n) != Some(suffix_point.len()) {
                 return Vec::new();
             }
-            let Some(yr_len) = 1usize.checked_shl(yr_log_n as u32) else {
-                return Vec::new();
-            };
             let (t0, t1) = eval_rs_eq_prefix_ext(suffix_point, ris);
             let suffix = &suffix_point[ris.len()..];
-            let mut out: Vec<Gf256> = (0..yr_len)
-                .map(|y| {
-                    Gf256::new(
-                        eval_rs_eq_finish_from_prefix_binary_q(&t0, suffix, y as u32, batching_weights),
-                        eval_rs_eq_finish_from_prefix_binary_q(&t1, suffix, y as u32, batching_weights),
-                    )
-                })
+            let v0 = eval_rs_eq_finish_from_prefix_binary_q_all(&t0, suffix, batching_weights);
+            let v1 = eval_rs_eq_finish_from_prefix_binary_q_all(&t1, suffix, batching_weights);
+            let mut out: Vec<Gf256> = v0
+                .into_iter()
+                .zip(v1)
+                .map(|(a, b)| Gf256::new(a, b))
                 .collect();
             if let Some((point, eta)) = ood {
                 for (slot, term) in out.iter_mut().zip(ood_residual_evals_ext(ris, yr_log_n, point, eta)) {
@@ -1879,16 +1924,10 @@ impl RingState {
         if yr_log_n > 32 || ris.len().checked_add(yr_log_n) != Some(suffix_point.len()) {
             return Vec::new();
         }
-        let Some(yr_len) = 1usize.checked_shl(yr_log_n as u32) else {
-            return Vec::new();
-        };
         let prefix = eval_rs_eq_prefix(suffix_point, ris);
         let suffix = &suffix_point[ris.len()..];
-        let mut out: Vec<Gf> = (0..yr_len)
-            .map(|y| {
-                eval_rs_eq_finish_from_prefix_binary_q(&prefix, suffix, y as u32, &self.batching_weights)
-            })
-            .collect();
+        let mut out =
+            eval_rs_eq_finish_from_prefix_binary_q_all(&prefix, suffix, &self.batching_weights);
         if let Some((point, eta)) = &self.ood {
             for (slot, term) in out.iter_mut().zip(ood_residual_evals(ris, yr_log_n, point, *eta)) {
                 *slot = *slot + term;
@@ -1960,10 +1999,11 @@ fn write_branch_proof(proof: &RecursiveProof, transcript: &mut ProverState) -> R
 
 fn read_branch_proof(transcript: &mut VerifierState<'_>) -> Result<RecursiveProof, VerifyError> {
     let bytes = transcript
-        .hint_bytes(PROOF_HINT_LIMIT)
+        .hint_slice(PROOF_HINT_LIMIT)
         .map_err(|_| VerifyError::MalformedProof)?;
     proof_options()
-        .deserialize(&bytes)
+        .deserialize::<WireLevel>(bytes)
+        .map(RecursiveProof::from)
         .map_err(|_| VerifyError::MalformedProof)
 }
 
@@ -2021,6 +2061,17 @@ fn read_opening_proof(transcript: &mut VerifierState<'_>) -> Result<LigeritoProo
 /// integers the same 32 bytes are four little-endian words, so the `Wire*`
 /// types below repeat the proof field for field with its hashes read that
 /// way. The same byte strings decode, to the same proof.
+/// Fast `WireProof` (`[u64; 4]` hashes) decoder shared with `binary_pcs::read_ligerito`.
+pub(crate) fn decode_ligerito_proof(bytes: &[u8]) -> Result<LigeritoProof, String> {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(bytes.len() as u64)
+        .reject_trailing_bytes()
+        .deserialize::<WireProof>(bytes)
+        .map(LigeritoProof::from)
+        .map_err(|e| e.to_string())
+}
+
 fn decode_opening_proof(bytes: &[u8]) -> Result<LigeritoProof, VerifyError> {
     proof_options()
         .deserialize::<WireProof>(bytes)

@@ -232,13 +232,88 @@ pub(crate) fn prove(
     prove_columns(folded, columns, target, point, transcript)
 }
 
+/// Factored LSB-first equality table: splits `point` into low (`mid = k/2`)
+/// and high (`k - mid`) halves so both tables fit in L1 cache and MLE
+/// evaluations stream `values` read-only with unreduced `Gf128Product` sums.
+pub(crate) struct SplitEq {
+    pub(crate) lo: Vec<Gf>,
+    pub(crate) hi: Vec<Gf>,
+}
+
+impl SplitEq {
+    pub(crate) fn new(point: &[Gf]) -> Self {
+        let mid = point.len() / 2;
+        Self {
+            lo: eq_table_serial(&point[..mid]),
+            hi: eq_table_serial(&point[mid..]),
+        }
+    }
+
+    pub(crate) fn eval(&self, values: &[Gf]) -> Gf {
+        use field::Gf128Product;
+        let lo_len = self.lo.len();
+        assert_eq!(values.len(), lo_len * self.hi.len());
+        let eval_chunk = |hi: usize, chunk: &[Gf]| -> Gf {
+            let mut acc = Gf128Product::zero();
+            for (&v, &w) in chunk.iter().zip(&self.lo) {
+                acc ^= v.mul_unreduced(w);
+            }
+            acc.reduce() * self.hi[hi]
+        };
+        #[cfg(feature = "parallel")]
+        if values.len() >= (1 << 14) && self.hi.len() >= 2 && rayon::current_num_threads() > 1 {
+            return values
+                .par_chunks_exact(lo_len)
+                .enumerate()
+                .map(|(hi, chunk)| eval_chunk(hi, chunk))
+                .reduce(Gf::zero, |a, b| a + b);
+        }
+        let mut sum = Gf::zero();
+        for (hi, chunk) in values.chunks_exact(lo_len).enumerate() {
+            sum += eval_chunk(hi, chunk);
+        }
+        sum
+    }
+}
+
+/// Serial LSB-first equality table (for small half-points that stay in L1).
+fn eq_table_serial(point: &[Gf]) -> Vec<Gf> {
+    let mut table = vec![Gf::zero(); 1usize << point.len()];
+    table[0] = Gf::one();
+    for (i, &ri) in point.iter().enumerate() {
+        let half = 1usize << i;
+        let (lo, hi) = table.split_at_mut(half);
+        for (l, h) in lo.iter_mut().zip(&mut hi[..half]) {
+            let one_child = *l * ri;
+            *l = *l - one_child;
+            *h = one_child;
+        }
+    }
+    table
+}
+
+/// Fast read-only LSB-first MLE evaluation over `GF(2^128)` with zero `O(2^k)`
+/// allocations.
+pub(crate) fn mle_eval_gf(values: &[Gf], point: &[Gf]) -> Gf {
+    assert_eq!(values.len(), 1usize << point.len());
+    if values.len() <= 8 {
+        let eq = eq_table_serial(point);
+        let mut acc = field::Gf128Product::zero();
+        for (&v, &w) in values.iter().zip(&eq) {
+            acc ^= v.mul_unreduced(w);
+        }
+        return acc.reduce();
+    }
+    SplitEq::new(point).eval(values)
+}
+
 pub(crate) fn verify(
     claim: &LinearClaimGf,
     transcript: &mut VerifierState<'_>,
 ) -> Result<MleClaim, VerifyError> {
-    let mut rows = Cow::Borrowed(claim.row_weights());
-    let mut columns = Cow::Borrowed(claim.column_weights());
-    let rounds = rows.len().ilog2() as usize + columns.len().ilog2() as usize;
+    let row_vars = claim.row_weights().len().ilog2() as usize;
+    let col_vars = claim.column_weights().len().ilog2() as usize;
+    let rounds = row_vars + col_vars;
     let mut point = Vec::with_capacity(rounds);
     let mut target = claim.target();
     for _ in 0..rounds {
@@ -253,16 +328,13 @@ pub(crate) fn verify(
             .map_err(|_| VerifyError::MalformedProof)?;
         target = evaluate_round(coefficients, challenge);
         point.push(challenge);
-        if rows.len() > 1 {
-            fold_weights(&mut rows, challenge);
-        } else {
-            fold_weights(&mut columns, challenge);
-        }
     }
     let evaluation = transcript
         .prover_message::<Gf>()
         .map_err(|_| VerifyError::MalformedProof)?;
-    if target != evaluation * rows[0] * columns[0] {
+    let row_val = mle_eval_gf(claim.row_weights(), &point[..row_vars]);
+    let col_val = mle_eval_gf(claim.column_weights(), &point[row_vars..]);
+    if target != evaluation * row_val * col_val {
         return Err(VerifyError::VerificationFailed);
     }
     Ok(MleClaim {
@@ -404,15 +476,9 @@ pub(crate) fn verify_sum(
     let terms = claim.terms();
     let row_rounds = claim.rows().ilog2() as usize;
     let col_rounds = claim.columns().ilog2() as usize;
-    let mut rows: Vec<Vec<Gf>> = terms.iter().map(|(w1, _)| w1.clone()).collect();
-    let mut columns = if row_rounds == 0 {
-        merged_columns(terms, &rows)
-    } else {
-        Vec::new()
-    };
     let mut point = Vec::with_capacity(row_rounds + col_rounds);
     let mut target = claim.target();
-    for round in 0..row_rounds + col_rounds {
+    for _ in 0..row_rounds + col_rounds {
         let coefficients = transcript
             .prover_message::<[Gf; 3]>()
             .map_err(|_| VerifyError::MalformedProof)?;
@@ -424,21 +490,16 @@ pub(crate) fn verify_sum(
             .map_err(|_| VerifyError::MalformedProof)?;
         target = evaluate_round(coefficients, challenge);
         point.push(challenge);
-        if round < row_rounds {
-            for weights in &mut rows {
-                fold(weights, challenge);
-            }
-            if round + 1 == row_rounds {
-                columns = merged_columns(terms, &rows);
-            }
-        } else {
-            fold(&mut columns, challenge);
-        }
     }
     let evaluation = transcript
         .prover_message::<Gf>()
         .map_err(|_| VerifyError::MalformedProof)?;
-    if target != evaluation * columns[0] {
+    let row_eq = SplitEq::new(&point[..row_rounds]);
+    let col_eq = SplitEq::new(&point[row_rounds..]);
+    let combined = terms
+        .iter()
+        .fold(Gf::zero(), |acc, (w1, w2)| acc + row_eq.eval(w1) * col_eq.eval(w2));
+    if target != evaluation * combined {
         return Err(VerifyError::VerificationFailed);
     }
     Ok(MleClaim {

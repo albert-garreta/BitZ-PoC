@@ -1158,10 +1158,17 @@ impl BitZVerifier {
         {
             return Err(VerifyError::Chained(ChainedError::ParameterMismatch));
         }
-        transcript.public_message(CHAINED_STATEMENT_LABEL);
-        transcript.public_message(&com.0);
-        transcript.public_message(statement.frame().as_slice());
-        transcript.public_message(statement.claim);
+        let row_images = super::fold::row_images_alongside(
+            self.comb(),
+            statement.claim,
+            self.params.row_bound(),
+            || {
+                transcript.public_message(CHAINED_STATEMENT_LABEL);
+                transcript.public_message(&com.0);
+                transcript.public_message(statement.frame().as_slice());
+                transcript.public_message(statement.claim);
+            },
+        );
 
         let started = std::time::Instant::now();
         let shape = statement.shape();
@@ -1175,7 +1182,7 @@ impl BitZVerifier {
             .start_native(native)
             .map_err(|_| VerifyError::Opening(crate::bitz::pcs::VerifyError::Internal))?;
         let fold = self
-            .receive_fold(statement.claim, &mut transcript)
+            .receive_fold_for_verify_with(statement.claim, row_images, &mut transcript)
             .map_err(VerifyError::Fold)?;
         super::trace("v: fold", started);
         let started = std::time::Instant::now();

@@ -9,7 +9,7 @@
 //! Ligerito basis and `η·y` to its target.
 use super::{Error, Geometry, Gf};
 use crate::{
-    ligerito::{RingSwitchProof, residual_b_evals, ring_switch_prove_with, ring_switch_verify},
+    ligerito::{RingSwitchProof, ring_switch_prove_with, ring_switch_verify},
     ligerito_flock::{ResolvedLigerito, ZincChallenger, add_ood_basis, ood_residual_evals},
     transcript::traits::Transcript,
 };
@@ -164,8 +164,13 @@ pub(crate) fn verify(
         target,
         statement,
         |prefix, log_y| {
-            let prefix_gf: Vec<_> = prefix.iter().copied().collect();
-            let mut out = residual_b_evals(&prefix_gf, log_y, &point[7..], &eq_r2);
+            let suffix_point = &point[7..];
+            let prefix_ta = flock_core::pcs::ring_switch::eval_rs_eq_prefix(suffix_point, prefix);
+            let mut out = flock_core::pcs::ring_switch::eval_rs_eq_finish_from_prefix_binary_q_all(
+                &prefix_ta,
+                &suffix_point[prefix.len()..],
+                &eq_r2,
+            );
             for (&(z, _), &eta) in oods.iter().zip(&etas) {
                 for (slot, term) in out
                     .iter_mut()
@@ -182,43 +187,50 @@ pub(crate) fn verify(
                     *slot += term;
                 }
             }
-            out.into_iter().collect()
+            out
         },
         |positions, lanes, queries, opening| {
-            if !opening.merkle_proof.is_empty() || lanes != geometry.lanes() {
+            if !opening.merkle_proof.is_empty()
+                || lanes != geometry.lanes()
+                || opening.opened_rows.len() != queries.len()
+                || opening.opened_rows.iter().any(|r| r.len() != lanes)
+            {
                 return false;
             }
-            let mut hashes = [
-                Vec::with_capacity(queries.len()),
-                Vec::with_capacity(queries.len()),
-            ];
-            for row in &opening.opened_rows {
-                // Authentication of both real slices AND every public zero lane.
-                for branch in 0..2 {
-                    let start = geometry.offset(branch);
-                    let end = start + (1 << geometry.lane_logs[branch]);
-                    let half_end = start + lanes / 2;
+            let verify_branch = |branch: usize| -> bool {
+                let start = geometry.offset(branch);
+                let width = 1usize << geometry.lane_logs[branch];
+                let end = start + width;
+                let half_end = start + lanes / 2;
+                let leaf_bytes = width * 16;
+                let mut flat = Vec::with_capacity(opening.opened_rows.len() * leaf_bytes);
+                for row in &opening.opened_rows {
+                    // Authentication of both real slices AND every public zero lane.
                     if row[end..half_end].iter().any(|&x| x != F::ZERO) {
                         return false;
                     }
-                    let mut bytes = Vec::with_capacity((end - start) * 16);
                     for word in &row[start..end] {
-                        bytes.extend_from_slice(&word.lo.to_le_bytes());
-                        bytes.extend_from_slice(&word.hi.to_le_bytes());
+                        flat.extend_from_slice(&word.lo.to_le_bytes());
+                        flat.extend_from_slice(&word.hi.to_le_bytes());
                     }
-                    hashes[branch].push(merkle::hash_leaf(&bytes, vc.merkle_hash));
                 }
-            }
-            (0..2).all(|branch| {
+                let leaves: Vec<&[u8]> = flat.chunks_exact(leaf_bytes).collect();
+                let hashes = merkle::hash_leaves_apart(&leaves, vc.merkle_hash);
                 merkle::verify_merkle_multi_proof(
                     &roots[branch],
                     positions,
                     queries,
-                    &hashes[branch],
+                    &hashes,
                     &paths[branch],
                     vc.merkle_hash,
                 )
-            })
+            };
+            #[cfg(feature = "parallel")]
+            if rayon::current_num_threads() > 1 {
+                let (ok0, ok1) = rayon::join(|| verify_branch(0), || verify_branch(1));
+                return ok0 && ok1;
+            }
+            verify_branch(0) && verify_branch(1)
         },
         &mut ZincChallenger(t),
     );

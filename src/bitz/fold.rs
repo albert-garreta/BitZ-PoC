@@ -12,7 +12,6 @@ use super::forest::NibbleRows;
 use super::params::{BitZParams, ClaimError, LinearClaim, Shape};
 use super::transcript::{ProverState, VerifierState};
 use super::{BitZProver, BitZVerifier};
-use crate::ligerito::mle_eval;
 use super::FixedBasePow;
 use field::Gf128 as Gf;
 
@@ -176,13 +175,22 @@ pub fn column_images(comb: &FixedBasePow, folds: &[u128]) -> Vec<Gf> {
 }
 
 /// `y_i = g^{w_i}`, one per row. The exponents are residues modulo `q`, so
-/// for a `q` of at most 112 bits (the reference shapes from 2^24 bits on) the
-/// comb leaves out its two top digits, which would select the identity. An
-/// exponent of `2^112` or more gets the same power, only slower.
+/// the comb skips unused top byte windows for smaller moduli (`< 2^64`,
+/// `< 2^112`, `< 2^120`).
 pub fn row_images(comb: &FixedBasePow, exponents: &[u128], q: u128) -> Vec<Gf> {
+    if q <= (1u128 << 64) {
+        return cfg_into_iter!(exponents, 256)
+            .map(|&exponent| comb.pow_below_2_64(exponent))
+            .collect();
+    }
     if q >> 112 == 0 {
         return cfg_into_iter!(exponents, 256)
             .map(|&exponent| comb.pow_below_2_112(exponent))
+            .collect();
+    }
+    if q >> 120 == 0 {
+        return cfg_into_iter!(exponents, 256)
+            .map(|&exponent| comb.pow_below_2_120(exponent))
             .collect();
     }
     cfg_into_iter!(exponents, 256)
@@ -274,6 +282,76 @@ fn weighted_sum_mod(weights: &[u128], folds: &[u128], q: u128) -> u128 {
     u128::from(U128::rem_wide_vartime((pair(acc[1], acc[0]), upper), &modulus))
 }
 
+/// Fused verifier evaluation of `e0 = Σ_j eq(zeta, j) * g^{folds[j]}`:
+/// avoids allocating `images: Vec<Gf>` and cloning/folding it inside `mle_eval`,
+/// while selecting the tightest byte-window comb specialization for `fold_bound`.
+fn fused_column_image_mle(
+    comb: &FixedBasePow,
+    folds: &[u128],
+    zeta: &[Gf],
+    fold_bound: u128,
+) -> Gf {
+    use field::Gf128Product;
+    let eq = super::sumcheck::SplitEq::new(zeta);
+    let lo_len = eq.lo.len();
+    assert_eq!(folds.len(), lo_len * eq.hi.len());
+    let eval_chunk = |hi: usize, chunk: &[u128]| -> Gf {
+        let mut acc = Gf128Product::zero();
+        if fold_bound < (1u128 << 64) {
+            for (&f, &w) in chunk.iter().zip(&eq.lo) {
+                acc ^= comb.pow_below_2_64(f).mul_unreduced(w);
+            }
+        } else if fold_bound < (1u128 << 112) {
+            for (&f, &w) in chunk.iter().zip(&eq.lo) {
+                acc ^= comb.pow_below_2_112(f).mul_unreduced(w);
+            }
+        } else if fold_bound < (1u128 << 120) {
+            for (&f, &w) in chunk.iter().zip(&eq.lo) {
+                acc ^= comb.pow_below_2_120(f).mul_unreduced(w);
+            }
+        } else {
+            for (&f, &w) in chunk.iter().zip(&eq.lo) {
+                acc ^= comb.pow(f).mul_unreduced(w);
+            }
+        }
+        acc.reduce() * eq.hi[hi]
+    };
+    #[cfg(feature = "parallel")]
+    if folds.len() >= 256 && eq.hi.len() >= 2 && rayon::current_num_threads() > 1 {
+        return folds
+            .par_chunks_exact(lo_len)
+            .enumerate()
+            .map(|(hi, chunk)| eval_chunk(hi, chunk))
+            .reduce(Gf::zero, |a, b| a + b);
+    }
+    let mut sum = Gf::zero();
+    for (hi, chunk) in folds.chunks_exact(lo_len).enumerate() {
+        sum += eval_chunk(hi, chunk);
+    }
+    sum
+}
+
+fn finish_verifier(
+    params: &BitZParams,
+    comb: &FixedBasePow,
+    claim: &LinearClaim,
+    folds: Vec<u128>,
+    zeta: Vec<Gf>,
+    early_row_images: Option<Vec<Gf>>,
+) -> Fold {
+    assert_eq!(folds.len(), params.shape().columns());
+    let e0 = fused_column_image_mle(comb, &folds, &zeta, params.fold_bound());
+    let row_images = early_row_images
+        .unwrap_or_else(|| row_images(comb, claim.row_exponents(), params.row_bound()));
+    Fold {
+        folds,
+        images: Vec::new(),
+        row_images,
+        zeta,
+        e0,
+    }
+}
+
 fn finish(
     params: &BitZParams,
     comb: &FixedBasePow,
@@ -284,9 +362,9 @@ fn finish(
 ) -> Fold {
     let images = column_images(comb, &folds);
     let row_images = early_row_images
-        .unwrap_or_else(|| row_images(comb, claim.row_exponents(), params.q()));
+        .unwrap_or_else(|| row_images(comb, claim.row_exponents(), params.row_bound()));
     assert_eq!(images.len(), params.shape().columns());
-    let e0 = mle_eval(&images, &zeta);
+    let e0 = super::sumcheck::mle_eval_gf(&images, &zeta);
     Fold {
         folds,
         images,
@@ -363,6 +441,27 @@ impl BitZVerifier {
         row_images: Option<Vec<Gf>>,
         transcript: &mut VerifierState<'_>,
     ) -> Result<Fold, ReceiveError> {
+        self.receive_fold_inner(claim, row_images, transcript, true)
+    }
+
+    /// Verifier fast path: fuses `column_images` and `mle_eval` into `e0`
+    /// without materializing `Fold::images` (which the verifier never reads).
+    pub(crate) fn receive_fold_for_verify_with(
+        &self,
+        claim: &LinearClaim,
+        row_images: Option<Vec<Gf>>,
+        transcript: &mut VerifierState<'_>,
+    ) -> Result<Fold, ReceiveError> {
+        self.receive_fold_inner(claim, row_images, transcript, false)
+    }
+
+    fn receive_fold_inner(
+        &self,
+        claim: &LinearClaim,
+        row_images: Option<Vec<Gf>>,
+        transcript: &mut VerifierState<'_>,
+        keep_images: bool,
+    ) -> Result<Fold, ReceiveError> {
         claim.validate(self.params()).map_err(ReceiveError::Claim)?;
         let shape = self.params().shape();
         let folds = transcript
@@ -374,9 +473,21 @@ impl BitZVerifier {
         if reconstruct(claim, &folds, self.params().q()) != claim.target() {
             return Err(ReceiveError::TargetMismatch);
         }
-        let zeta = transcript.native_vector(super::grinding::Stage::FoldPoint, shape.log_columns())
+        let zeta = transcript
+            .native_vector(super::grinding::Stage::FoldPoint, shape.log_columns())
             .map_err(|_| ReceiveError::MalformedProof)?;
-        Ok(finish(self.params(), self.comb(), claim, folds, zeta, row_images))
+        if keep_images {
+            Ok(finish(self.params(), self.comb(), claim, folds, zeta, row_images))
+        } else {
+            Ok(finish_verifier(
+                self.params(),
+                self.comb(),
+                claim,
+                folds,
+                zeta,
+                row_images,
+            ))
+        }
     }
 }
 

@@ -1747,9 +1747,65 @@ fn next_s(s: Gf128, s_at_root: Gf128) -> Gf128 {
     s * s + s_at_root * s
 }
 
+/// Maximum `log_n` cached by [`cached_sks_vks_and_inv`].
+const MAX_CACHED_SKS_LOG: usize = 36;
+
+/// Global cached `(sks_vks, inv_sks_vks)` tables for all `log_n <= 36`:
+/// `sks_vks[k] = s_k(v_k)` depends only on `k` (not `log_n`), so a single
+/// `OnceLock` eliminates repeated quadratic loops and GF(2^128) inversions
+/// across every level of every Ligerito verification.
+pub(crate) fn cached_sks_vks_and_inv(log_n: usize) -> Option<(&'static [Gf128], &'static [Gf128])> {
+    if log_n > MAX_CACHED_SKS_LOG {
+        return None;
+    }
+    static TABLES: std::sync::OnceLock<([Gf128; MAX_CACHED_SKS_LOG + 1], [Gf128; MAX_CACHED_SKS_LOG + 1])> =
+        std::sync::OnceLock::new();
+    let (sks, invs) = TABLES.get_or_init(|| {
+        let mut sks_vks = [Gf128::ZERO; MAX_CACHED_SKS_LOG + 1];
+        sks_vks[0] = Gf128::ONE;
+        let mut layer: Vec<Gf128> = (1..=MAX_CACHED_SKS_LOG)
+            .map(|i| Gf128::new(1u64 << i, 0))
+            .collect();
+        let mut cur_len = MAX_CACHED_SKS_LOG;
+        for i in 0..MAX_CACHED_SKS_LOG {
+            for j in 0..cur_len {
+                let sk_at_vk = next_s(layer[j], sks_vks[i]);
+                if j == 0 {
+                    sks_vks[i + 1] = sk_at_vk;
+                } else {
+                    layer[j - 1] = sk_at_vk;
+                }
+            }
+            cur_len -= 1;
+        }
+        let mut inv_sks_vks = [Gf128::ZERO; MAX_CACHED_SKS_LOG + 1];
+        let mut running = Gf128::ONE;
+        for k in 0..=MAX_CACHED_SKS_LOG {
+            inv_sks_vks[k] = running;
+            if !sks_vks[k].is_zero() {
+                running *= sks_vks[k];
+            }
+        }
+        let mut running_inv = running.inverse_or_zero();
+        for k in (0..=MAX_CACHED_SKS_LOG).rev() {
+            if sks_vks[k].is_zero() {
+                inv_sks_vks[k] = Gf128::ZERO;
+            } else {
+                inv_sks_vks[k] *= running_inv;
+                running_inv *= sks_vks[k];
+            }
+        }
+        (sks_vks, inv_sks_vks)
+    });
+    Some((&sks[..=log_n], &invs[..=log_n]))
+}
+
 /// `sks_vks[k] = s_k(v_k)` for `k = 0..=log_n`. Length `log_n + 1`.
 /// Only depends on `log_n`, so callers cache.
 pub fn eval_sk_at_vks(log_n: usize) -> Vec<Gf128> {
+    if let Some((sks, _)) = cached_sks_vks_and_inv(log_n) {
+        return sks.to_vec();
+    }
     let mut sks_vks = vec![Gf128::ZERO; log_n + 1];
     sks_vks[0] = Gf128::ONE;
     if log_n == 0 {
@@ -1834,25 +1890,25 @@ pub(crate) fn induce_sumcheck_enforced_sum(
     queries: &[usize],
     alpha: &[Gf128],
 ) -> Gf128 {
+    use crate::field::Gf128Product;
     assert_eq!(opened_rows.len(), queries.len());
-    let eq = build_eq_table(v_challenges);
     let n_queries = queries.len();
-    let alpha_weights: Vec<Gf128> = if n_queries == 0 {
-        Vec::new()
-    } else {
-        build_eq_table(alpha).into_iter().take(n_queries).collect()
-    };
-    let mut sum = Gf128::ZERO;
-    for (i, row) in opened_rows.iter().enumerate() {
-        debug_assert_eq!(row.len(), eq.len());
-        let dot: Gf128 = row
-            .iter()
-            .zip(eq.iter())
-            .map(|(&r, &e)| r * e)
-            .fold(Gf128::ZERO, |a, v| a + v);
-        sum += alpha_weights[i] * dot;
+    if n_queries == 0 {
+        return Gf128::ZERO;
     }
-    sum
+    let eq = build_eq_table(v_challenges);
+    let alpha_table = build_eq_table(alpha);
+    assert!(alpha_table.len() >= n_queries);
+    let mut total = Gf128Product::zero();
+    for (row, &alpha_w) in opened_rows.iter().zip(&alpha_table[..n_queries]) {
+        assert_eq!(row.len(), eq.len());
+        let mut dot_acc = Gf128Product::zero();
+        for (&r, &e) in row.iter().zip(eq.iter()) {
+            dot_acc ^= r.mul_unreduced(e);
+        }
+        total ^= alpha_w.mul_unreduced(dot_acc.reduce());
+    }
+    total.reduce()
 }
 
 /// `⌈log₂ n⌉`. Number of bits needed to index `n` items. Used to size the
@@ -1890,28 +1946,19 @@ pub(crate) fn induce_sumcheck_evaluate_at_residual(
     ris_for_basis: &[Gf128],
     yr_log_n: usize,
 ) -> Vec<Gf128> {
-    use crate::lincheck::build_eq_table;
-    use rayon::prelude::*;
-    assert_eq!(ris_for_basis.len() + yr_log_n, log_msg_cols);
-    let n_queries = queries.len();
-    let yr_len = 1usize << yr_log_n;
-
-    // Per-query weights are the eq-tensor coefficients `eq(α, i_bin)` for
-    // `i ∈ {0,1}^{⌈log₂ n_queries⌉}` (LSB-first), padded with zeros for
-    // indices ≥ n_queries. Replaces the legacy α^i Vandermonde scheme;
-    // soundness bound goes from `Q/q` (univariate S-Z) to `⌈log₂ Q⌉/q`
-    // (multilinear S-Z), matching the rest of the multilinear protocol.
-    let alpha_pows: Vec<Gf128> = if n_queries == 0 {
-        Vec::new()
-    } else {
-        let table = build_eq_table(alpha);
-        debug_assert!(table.len() >= n_queries);
-        table.into_iter().take(n_queries).collect()
-    };
-
-    // `1/s_k(v_k)` for every k from one inversion: the running products of
-    // the non-zero values, then back down from the inverse of them all. A
-    // zero keeps zero, as `inverse_or_zero` gives it.
+    if let Some((cached_sks, cached_invs)) = cached_sks_vks_and_inv(log_msg_cols) {
+        if sks_vks.len() == cached_sks.len() && sks_vks == cached_sks {
+            return induce_sumcheck_evaluate_at_residual_with_inv(
+                log_msg_cols,
+                cached_sks,
+                cached_invs,
+                queries,
+                alpha,
+                ris_for_basis,
+                yr_log_n,
+            );
+        }
+    }
     let mut inv_sks_vks: Vec<Gf128> = Vec::with_capacity(sks_vks.len());
     let mut running = Gf128::ONE;
     for &v in sks_vks {
@@ -1929,64 +1976,58 @@ pub(crate) fn induce_sumcheck_evaluate_at_residual(
             running_inv *= v;
         }
     }
+    induce_sumcheck_evaluate_at_residual_with_inv(
+        log_msg_cols,
+        sks_vks,
+        &inv_sks_vks,
+        queries,
+        alpha,
+        ris_for_basis,
+        yr_log_n,
+    )
+}
 
+fn induce_sumcheck_evaluate_at_residual_with_inv(
+    log_msg_cols: usize,
+    sks_vks: &[Gf128],
+    inv_sks_vks: &[Gf128],
+    queries: &[usize],
+    alpha: &[Gf128],
+    ris_for_basis: &[Gf128],
+    yr_log_n: usize,
+) -> Vec<Gf128> {
+    use crate::lincheck::build_eq_table;
+    use rayon::prelude::*;
+    assert_eq!(ris_for_basis.len() + yr_log_n, log_msg_cols);
+    let n_queries = queries.len();
+    let yr_len = 1usize << yr_log_n;
+    if n_queries == 0 {
+        return vec![Gf128::ZERO; yr_len];
+    }
+
+    let alpha_table = build_eq_table(alpha);
+    assert!(alpha_table.len() >= n_queries);
+    let alpha_pows = &alpha_table[..n_queries];
     let prefix_len = ris_for_basis.len();
 
-    // Per-query precomputation: Ŵ_k(q) for all k, then split into prefix
-    // product (fixed scalar) and suffix Ŵ values (varied per y).
-    struct PerQuery {
-        prefix_prod: Gf128,
-        suffix_w: Vec<Gf128>, // length = yr_log_n
-    }
-    let compute_query = |&q: &usize| -> PerQuery {
-        let q_field = Gf128::new(q as u64, 0);
-        // Compute s_k(q_field) recursively, then normalize by 1/s_k(v_k).
-        let mut sks_at_x = Vec::with_capacity(log_msg_cols.max(1));
+    // Single-pass per query with stack scratch (zero per-query heap allocs).
+    let add_query = |out: &mut [Gf128], buf: &mut [Gf128], sks_buf: &mut [Gf128], i: usize| {
+        let q_field = Gf128::new(queries[i] as u64, 0);
         if log_msg_cols > 0 {
-            sks_at_x.push(q_field);
+            sks_buf[0] = q_field;
             for k in 1..log_msg_cols {
-                sks_at_x.push(next_s(sks_at_x[k - 1], sks_vks[k - 1]));
+                sks_buf[k] = next_s(sks_buf[k - 1], sks_vks[k - 1]);
             }
             for k in 0..log_msg_cols {
-                sks_at_x[k] *= inv_sks_vks[k];
+                sks_buf[k] *= inv_sks_vks[k];
             }
         }
-        // Prefix product: Π_{k<prefix_len} (1 + ris[k] · (1 + Ŵ_k(q)))
         let mut prefix_prod = Gf128::ONE;
         for k in 0..prefix_len {
-            prefix_prod *= Gf128::ONE + ris_for_basis[k] * (Gf128::ONE + sks_at_x[k]);
+            prefix_prod *= Gf128::ONE + ris_for_basis[k] * (Gf128::ONE + sks_buf[k]);
         }
-        let suffix_w = if log_msg_cols > prefix_len {
-            sks_at_x[prefix_len..].to_vec()
-        } else {
-            Vec::new()
-        };
-        PerQuery {
-            prefix_prod,
-            suffix_w,
-        }
-    };
-    // This runs once per recursion level over tiny verify-sized inputs
-    // (`queries` ≈ tens; `yr_len` ≤ 2^5 since the residual folds to ≤5 bits), so
-    // a rayon dispatch per level costs more than the field work itself (measured
-    // ~0.47 ms serial vs ~0.75 ms parallel for the whole residual eval at m=30).
-    // Stay serial below the crossover — mirror of merkle.rs's `SERIAL_LEVEL_NODES`.
-    const PAR_FLOOR: usize = 1024;
-    let per_query: Vec<PerQuery> = if n_queries > PAR_FLOOR {
-        queries.par_iter().map(compute_query).collect()
-    } else {
-        queries.iter().map(compute_query).collect()
-    };
-
-    // One query's residual values. At position `y` the factor of suffix
-    // coordinate `j` is `1` where bit `j` of `y` is clear and `Ŵ_j(q)` where
-    // it is set (`1 + p·(1 + w)` in characteristic 2), so the `2^yr_log_n`
-    // values are the query's weight times the subset products of its suffix
-    // values: built by doubling, one multiply per value, and added to `out`.
-    let add_query = |out: &mut [Gf128], buf: &mut [Gf128], i: usize| {
-        let pq = &per_query[i];
-        buf[0] = alpha_pows[i] * pq.prefix_prod;
-        for (j, &w) in pq.suffix_w.iter().enumerate() {
+        buf[0] = alpha_pows[i] * prefix_prod;
+        for (j, &w) in sks_buf[prefix_len..log_msg_cols].iter().enumerate() {
             let (done, next) = buf[..2 << j].split_at_mut(1 << j);
             for (n, &d) in next.iter_mut().zip(done.iter()) {
                 *n = d * w;
@@ -1996,17 +2037,26 @@ pub(crate) fn induce_sumcheck_evaluate_at_residual(
             *o += b;
         }
     };
-    if n_queries > PAR_FLOOR {
+
+    const PAR_FLOOR: usize = 1024;
+    if n_queries > PAR_FLOOR && rayon::current_num_threads() > 1 {
+        let sks_len = log_msg_cols.max(1);
         (0..n_queries)
             .into_par_iter()
             .fold(
-                || (vec![Gf128::ZERO; yr_len], vec![Gf128::ZERO; yr_len]),
-                |(mut out, mut buf), i| {
-                    add_query(&mut out, &mut buf, i);
-                    (out, buf)
+                || {
+                    (
+                        vec![Gf128::ZERO; yr_len],
+                        vec![Gf128::ZERO; yr_len],
+                        vec![Gf128::ZERO; sks_len],
+                    )
+                },
+                |(mut out, mut buf, mut sks_buf), i| {
+                    add_query(&mut out, &mut buf, &mut sks_buf, i);
+                    (out, buf, sks_buf)
                 },
             )
-            .map(|(out, _)| out)
+            .map(|(out, _, _)| out)
             .reduce(
                 || vec![Gf128::ZERO; yr_len],
                 |mut a, b| {
@@ -2018,9 +2068,24 @@ pub(crate) fn induce_sumcheck_evaluate_at_residual(
             )
     } else {
         let mut out = vec![Gf128::ZERO; yr_len];
-        let mut buf = vec![Gf128::ZERO; yr_len];
+        let mut sks_stack = [Gf128::ZERO; MAX_CACHED_SKS_LOG + 1];
+        let mut sks_heap;
+        let sks_buf: &mut [Gf128] = if log_msg_cols <= sks_stack.len() {
+            &mut sks_stack[..log_msg_cols]
+        } else {
+            sks_heap = vec![Gf128::ZERO; log_msg_cols];
+            &mut sks_heap
+        };
+        let mut buf_stack = [Gf128::ZERO; 64];
+        let mut buf_heap;
+        let buf: &mut [Gf128] = if yr_len <= buf_stack.len() {
+            &mut buf_stack[..yr_len]
+        } else {
+            buf_heap = vec![Gf128::ZERO; yr_len];
+            &mut buf_heap
+        };
         for i in 0..n_queries {
-            add_query(&mut out, &mut buf, i);
+            add_query(&mut out, buf, sks_buf, i);
         }
         out
     }
@@ -4179,6 +4244,9 @@ where
     if r < 1 || config.recursive_ks.len() != r || config.log_inv_rates.len() != r + 1 {
         return false;
     }
+    if log_n < initial_k {
+        return false;
+    }
     if &proof.initial_root != expected_initial_root {
         return false;
     }
@@ -4304,25 +4372,29 @@ where
         t_sample_q += _t.elapsed();
     }
     let alpha_0 = challenge!(challenger.try_sample_f128_vec(ceil_log2(num_queries_0)));
-    let _t = std::time::Instant::now();
     if proof.initial_proof.opened_rows.len() != queries_0.len()
         || proof
             .initial_proof
             .opened_rows
             .iter()
             .any(|row| row.len() != num_interleaved_0)
-        || !authenticate_initial(
-            block_len_0,
-            num_interleaved_0,
-            &queries_0,
-            &proof.initial_proof,
-        )
     {
         return false;
     }
-    if trace {
-        t_merkle += _t.elapsed();
+
+    // Deferred Merkle multi-proof jobs for recursive levels `1..=r`. Running
+    // them together with `authenticate_initial`, `induce_sumcheck_evaluate_at_residual`,
+    // and `eval_b_residual` at the end preserves exact Fiat-Shamir state while
+    // exposing full cross-level parallelism on multi-core verifiers.
+    struct PendingMerkle<'a> {
+        root: Hash,
+        block_len: usize,
+        queries: Vec<usize>,
+        opened_rows: &'a [Vec<Gf128>],
+        num_interleaved: usize,
+        merkle_proof: &'a [Hash],
     }
+    let mut pending_merkle: Vec<PendingMerkle<'_>> = Vec::with_capacity(r);
 
     // Compute enforced_sum cheaply at intro time. The induced basis poly's
     // residual evaluations are deferred to the final check (succinct path —
@@ -4370,6 +4442,9 @@ where
 
     let mut prev_root = root_1;
     let mut prev_log_num_interleaved = config.recursive_ks[0];
+    if n1 < prev_log_num_interleaved {
+        return false;
+    }
     let mut prev_log_msg_cols = n1 - prev_log_num_interleaved;
     let mut prev_log_inv_rate = config.log_inv_rates[1];
     let mut next_root_idx = 1usize;
@@ -4452,21 +4527,23 @@ where
             if trace {
                 t_sample_q += _t.elapsed();
             }
-            let _t = std::time::Instant::now();
-            if !verify_level_opens(
-                &prev_root,
-                prev_block_len,
-                &queries_last,
-                &proof.final_proof.opened_rows,
-                prev_num_interleaved,
-                &proof.final_proof.merkle_proof,
-                config.merkle_hash,
-            ) {
+            if proof.final_proof.opened_rows.len() != queries_last.len()
+                || proof
+                    .final_proof
+                    .opened_rows
+                    .iter()
+                    .any(|row| row.len() != prev_num_interleaved)
+            {
                 return false;
             }
-            if trace {
-                t_merkle += _t.elapsed();
-            }
+            pending_merkle.push(PendingMerkle {
+                root: prev_root,
+                block_len: prev_block_len,
+                queries: queries_last.clone(),
+                opened_rows: &proof.final_proof.opened_rows,
+                num_interleaved: prev_num_interleaved,
+                merkle_proof: &proof.final_proof.merkle_proof,
+            });
 
             // Bind the LAST commitment to `yr`. Every non-final level folds its
             // opened rows into the running sumcheck via induce_sumcheck; the
@@ -4497,18 +4574,31 @@ where
                 beta: beta_last,
             });
 
-            // Succinct residual check: per-level induced basis evaluations
-            // via closed-form (no dense materialization).
+            // Succinct residual check + all deferred Merkle multi-proofs.
             let yr_len = yr.len();
             let yr_log_n = n_current;
-
-            let _t = std::time::Instant::now();
-            let induced_residuals: Vec<Vec<Gf128>> = level_ctxs
-                .iter()
-                .map(|ctx| {
+            for ctx in &level_ctxs {
+                if ctx.log_msg_cols < yr_log_n
+                    || ctx.ris_start + (ctx.log_msg_cols - yr_log_n) > ris.len()
+                {
+                    return false;
+                }
+            }
+            let eval_ctx = |ctx: &LevelCtx| -> Vec<Gf128> {
+                let ris_for_basis =
+                    &ris[ctx.ris_start..ctx.ris_start + ctx.log_msg_cols - yr_log_n];
+                if let Some((sks, invs)) = cached_sks_vks_and_inv(ctx.log_msg_cols) {
+                    induce_sumcheck_evaluate_at_residual_with_inv(
+                        ctx.log_msg_cols,
+                        sks,
+                        invs,
+                        &ctx.queries,
+                        &ctx.alpha,
+                        ris_for_basis,
+                        yr_log_n,
+                    )
+                } else {
                     let sks_vks = eval_sk_at_vks(ctx.log_msg_cols);
-                    let ris_for_basis =
-                        &ris[ctx.ris_start..ctx.ris_start + ctx.log_msg_cols - yr_log_n];
                     induce_sumcheck_evaluate_at_residual(
                         ctx.log_msg_cols,
                         &sks_vks,
@@ -4517,10 +4607,88 @@ where
                         ris_for_basis,
                         yr_log_n,
                     )
-                })
-                .collect();
-            if trace {
-                t_residual += _t.elapsed();
+                }
+            };
+            let run_merkle_job = |job: &PendingMerkle<'_>| -> bool {
+                verify_level_opens(
+                    &job.root,
+                    job.block_len,
+                    &job.queries,
+                    job.opened_rows,
+                    job.num_interleaved,
+                    job.merkle_proof,
+                    config.merkle_hash,
+                )
+            };
+
+            let (initial_ok, rest_merkle_ok, induced_residuals, evb_vec) =
+                if rayon::current_num_threads() > 1 {
+                    use rayon::prelude::*;
+                    let mut rest_ok = false;
+                    let mut residuals: Vec<Vec<Gf128>> = Vec::new();
+                    let mut init_ok = false;
+                    let mut evb = Vec::new();
+                    let _t_par = std::time::Instant::now();
+                    rayon::in_place_scope(|scope| {
+                        scope.spawn(|_| {
+                            let (ok, res) = rayon::join(
+                                || pending_merkle.par_iter().all(run_merkle_job),
+                                || level_ctxs.par_iter().map(eval_ctx).collect(),
+                            );
+                            rest_ok = ok;
+                            residuals = res;
+                        });
+                        let _t_m0 = std::time::Instant::now();
+                        init_ok = authenticate_initial(
+                            block_len_0,
+                            num_interleaved_0,
+                            &queries_0,
+                            &proof.initial_proof,
+                        );
+                        if trace {
+                            t_merkle += _t_m0.elapsed();
+                        }
+                        if init_ok {
+                            let _te = std::time::Instant::now();
+                            evb = eval_b_residual(&ris, yr_log_n);
+                            if trace {
+                                t_evalb += _te.elapsed();
+                            }
+                        }
+                    });
+                    if trace {
+                        t_residual += _t_par.elapsed().saturating_sub(t_merkle + t_evalb);
+                    }
+                    (init_ok, rest_ok, residuals, evb)
+                } else {
+                    let _t_m = std::time::Instant::now();
+                    let init_ok = authenticate_initial(
+                        block_len_0,
+                        num_interleaved_0,
+                        &queries_0,
+                        &proof.initial_proof,
+                    );
+                    let rest_ok = init_ok && pending_merkle.iter().all(run_merkle_job);
+                    if trace {
+                        t_merkle += _t_m.elapsed();
+                    }
+                    if !rest_ok {
+                        return false;
+                    }
+                    let _t_r = std::time::Instant::now();
+                    let residuals: Vec<Vec<Gf128>> = level_ctxs.iter().map(eval_ctx).collect();
+                    if trace {
+                        t_residual += _t_r.elapsed();
+                    }
+                    let _te = std::time::Instant::now();
+                    let evb = eval_b_residual(&ris, yr_log_n);
+                    if trace {
+                        t_evalb += _te.elapsed();
+                    }
+                    (init_ok, rest_ok, residuals, evb)
+                };
+            if !initial_ok || !rest_merkle_ok {
+                return false;
             }
             for resid in &induced_residuals {
                 if resid.len() != yr_len {
@@ -4549,13 +4717,6 @@ where
                 ood_residuals.push(tail);
             }
 
-            // Batch-evaluate b at all yr positions in one call so the
-            // caller can amortize prefix work (e.g. ring_switch tensor prefix).
-            let _te = std::time::Instant::now();
-            let evb_vec = eval_b_residual(&ris, yr_log_n);
-            if trace {
-                t_evalb += _te.elapsed();
-            }
             if evb_vec.len() != yr_len {
                 return false;
             }
@@ -4661,21 +4822,22 @@ where
         }
         let rp = &proof.recursive_proofs[recursive_proof_idx];
         recursive_proof_idx += 1;
-        let _t = std::time::Instant::now();
-        if !verify_level_opens(
-            &prev_root,
-            prev_block_len,
-            &queries_i,
-            &rp.opened_rows,
-            prev_num_interleaved,
-            &rp.merkle_proof,
-            config.merkle_hash,
-        ) {
+        if rp.opened_rows.len() != queries_i.len()
+            || rp
+                .opened_rows
+                .iter()
+                .any(|row| row.len() != prev_num_interleaved)
+        {
             return false;
         }
-        if trace {
-            t_merkle += _t.elapsed();
-        }
+        pending_merkle.push(PendingMerkle {
+            root: prev_root,
+            block_len: prev_block_len,
+            queries: queries_i.clone(),
+            opened_rows: &rp.opened_rows,
+            num_interleaved: prev_num_interleaved,
+            merkle_proof: &rp.merkle_proof,
+        });
 
         let _t = std::time::Instant::now();
         let enforced_sum_i =
@@ -5223,6 +5385,9 @@ where
     if r < 1 || config.recursive_ks.len() != r || config.log_inv_rates.len() != r + 1 {
         return false;
     }
+    if log_n < initial_k {
+        return false;
+    }
     if &proof.initial_root != expected_initial_root {
         return false;
     }
@@ -5336,17 +5501,32 @@ where
     let num_queries_0 = config.queries[0];
     let queries_0 = challenge!(try_sample_distinct_queries(challenger, block_len_0, num_queries_0));
     let alpha_0 = challenge!(challenger.try_sample_f128_vec(ceil_log2(num_queries_0)));
-    if !verify_level_opens(
-        expected_initial_root,
-        block_len_0,
-        &queries_0,
-        &proof.initial_proof.opened_rows,
-        num_interleaved_0,
-        &proof.initial_proof.merkle_proof,
-        config.merkle_hash,
-    ) {
+    if proof.initial_proof.opened_rows.len() != queries_0.len()
+        || proof
+            .initial_proof
+            .opened_rows
+            .iter()
+            .any(|row| row.len() != num_interleaved_0)
+    {
         return false;
     }
+    struct PendingMergedMerkle<'a> {
+        root: Hash,
+        block_len: usize,
+        queries: Vec<usize>,
+        opened_rows: &'a [Vec<Gf128>],
+        num_interleaved: usize,
+        merkle_proof: &'a [Hash],
+    }
+    let mut pending_merkle: Vec<PendingMergedMerkle<'_>> = Vec::with_capacity(r + 2);
+    pending_merkle.push(PendingMergedMerkle {
+        root: *expected_initial_root,
+        block_len: block_len_0,
+        queries: queries_0.clone(),
+        opened_rows: &proof.initial_proof.opened_rows,
+        num_interleaved: num_interleaved_0,
+        merkle_proof: &proof.initial_proof.merkle_proof,
+    });
     let n1 = log_n - initial_k;
     let enforced_sum_0 = induce_sumcheck_enforced_sum(
         &proof.initial_proof.opened_rows,
@@ -5371,6 +5551,9 @@ where
 
     let mut prev_root = root_1;
     let mut prev_log_num_interleaved = config.recursive_ks[0];
+    if n1 < prev_log_num_interleaved {
+        return false;
+    }
     let mut prev_log_msg_cols = n1 - prev_log_num_interleaved;
     let mut prev_log_inv_rate = config.log_inv_rates[1];
     let mut next_root_idx = 1usize;
@@ -5424,17 +5607,23 @@ where
             let queries_last =
                 challenge!(try_sample_distinct_queries(challenger, prev_block_len, num_queries_last));
             let alpha_last = challenge!(challenger.try_sample_f128_vec(ceil_log2(num_queries_last)));
-            if !verify_level_opens(
-                &prev_root,
-                prev_block_len,
-                &queries_last,
-                &proof.final_proof.opened_rows,
-                prev_num_interleaved,
-                &proof.final_proof.merkle_proof,
-                config.merkle_hash,
-            ) {
+            if proof.final_proof.opened_rows.len() != queries_last.len()
+                || proof
+                    .final_proof
+                    .opened_rows
+                    .iter()
+                    .any(|row| row.len() != prev_num_interleaved)
+            {
                 return false;
             }
+            pending_merkle.push(PendingMergedMerkle {
+                root: prev_root,
+                block_len: prev_block_len,
+                queries: queries_last.clone(),
+                opened_rows: &proof.final_proof.opened_rows,
+                num_interleaved: prev_num_interleaved,
+                merkle_proof: &proof.final_proof.merkle_proof,
+            });
             let enforced_sum_last = induce_sumcheck_enforced_sum(
                 &proof.final_proof.opened_rows,
                 &level_rs,
@@ -5459,6 +5648,99 @@ where
             let yr_log_n = n_current;
             let half_log = yr_log_n - 1;
             let half_len = yr_len / 2;
+            let mut ris_b = r_b.clone();
+            ris_b.extend_from_slice(&ris[*merge_start..]);
+            if ris_b.len() + half_log != branch.log_n {
+                return false;
+            }
+            for ctx in &level_ctxs {
+                let residual_log = if ctx.half == Half::Full { yr_log_n } else { half_log };
+                if ctx.log_msg_cols < residual_log {
+                    return false;
+                }
+                let folded = ctx.log_msg_cols - residual_log;
+                let end = match ctx.half {
+                    Half::High => *merge_start + folded,
+                    _ => ctx.ris_start + folded,
+                };
+                if end > ris.len() {
+                    return false;
+                }
+            }
+
+            let eval_ctx = |ctx: &LevelCtx| -> Vec<Gf128> {
+                let residual_log = if ctx.half == Half::Full { yr_log_n } else { half_log };
+                let folded = ctx.log_msg_cols - residual_log;
+                let ris_ctx = match ctx.half {
+                    Half::High => &ris[*merge_start..*merge_start + folded],
+                    _ => &ris[ctx.ris_start..ctx.ris_start + folded],
+                };
+                if let Some((sks, invs)) = cached_sks_vks_and_inv(ctx.log_msg_cols) {
+                    induce_sumcheck_evaluate_at_residual_with_inv(
+                        ctx.log_msg_cols,
+                        sks,
+                        invs,
+                        &ctx.queries,
+                        &ctx.alpha,
+                        ris_ctx,
+                        residual_log,
+                    )
+                } else {
+                    let sks_vks = eval_sk_at_vks(ctx.log_msg_cols);
+                    induce_sumcheck_evaluate_at_residual(
+                        ctx.log_msg_cols,
+                        &sks_vks,
+                        &ctx.queries,
+                        &ctx.alpha,
+                        ris_ctx,
+                        residual_log,
+                    )
+                }
+            };
+            let run_merkle = |job: &PendingMergedMerkle<'_>| -> bool {
+                verify_level_opens(
+                    &job.root,
+                    job.block_len,
+                    &job.queries,
+                    job.opened_rows,
+                    job.num_interleaved,
+                    job.merkle_proof,
+                    config.merkle_hash,
+                )
+            };
+
+            let (merkle_ok, level_values, evb_a, evb_b) = if rayon::current_num_threads() > 1 {
+                use rayon::prelude::*;
+                let mut m_ok = false;
+                let mut vals: Vec<Vec<Gf128>> = Vec::new();
+                let mut a_vals = Vec::new();
+                let mut b_vals = Vec::new();
+                rayon::in_place_scope(|scope| {
+                    scope.spawn(|_| {
+                        let (ok, res) = rayon::join(
+                            || pending_merkle.par_iter().all(run_merkle),
+                            || level_ctxs.par_iter().map(eval_ctx).collect(),
+                        );
+                        m_ok = ok;
+                        vals = res;
+                    });
+                    a_vals = eval_b_residual(&ris, half_log);
+                    b_vals = (branch.eval_b_residual)(&ris_b, half_log);
+                });
+                (m_ok, vals, a_vals, b_vals)
+            } else {
+                if !pending_merkle.iter().all(run_merkle) {
+                    return false;
+                }
+                let vals: Vec<Vec<Gf128>> = level_ctxs.iter().map(eval_ctx).collect();
+                let a_vals = eval_b_residual(&ris, half_log);
+                let b_vals = (branch.eval_b_residual)(&ris_b, half_log);
+                (true, vals, a_vals, b_vals)
+            };
+            if !merkle_ok {
+                return false;
+            }
+
             let mut combined = vec![Gf128::ZERO; yr_len];
             let mut add = |half: Half, scale: Gf128, values: &[Gf128]| -> bool {
                 let (offset, len) = match half {
@@ -5474,36 +5756,8 @@ where
                 }
                 true
             };
-            for ctx in &level_ctxs {
-                let residual_log = if ctx.half == Half::Full { yr_log_n } else { half_log };
-                if ctx.log_msg_cols < residual_log {
-                    return false;
-                }
-                let folded = ctx.log_msg_cols - residual_log;
-                let ris_ctx: Vec<Gf128> = match ctx.half {
-                    Half::High => {
-                        if merge_start + folded > ris.len() {
-                            return false;
-                        }
-                        ris[*merge_start..merge_start + folded].to_vec()
-                    }
-                    _ => {
-                        if ctx.ris_start + folded > ris.len() {
-                            return false;
-                        }
-                        ris[ctx.ris_start..ctx.ris_start + folded].to_vec()
-                    }
-                };
-                let sks_vks = eval_sk_at_vks(ctx.log_msg_cols);
-                let values = induce_sumcheck_evaluate_at_residual(
-                    ctx.log_msg_cols,
-                    &sks_vks,
-                    &ctx.queries,
-                    &ctx.alpha,
-                    &ris_ctx,
-                    residual_log,
-                );
-                if !add(ctx.half, ctx.beta, &values) {
+            for (ctx, values) in level_ctxs.iter().zip(&level_values) {
+                if !add(ctx.half, ctx.beta, values) {
                     return false;
                 }
             }
@@ -5525,15 +5779,10 @@ where
                 }
             }
             // A's initial basis on the low half, B's (scaled by λ) on the high.
-            if !add(Half::Low, Gf128::ONE, &eval_b_residual(&ris, half_log)) {
+            if !add(Half::Low, Gf128::ONE, &evb_a) {
                 return false;
             }
-            let mut ris_b = r_b.clone();
-            ris_b.extend_from_slice(&ris[*merge_start..]);
-            if ris_b.len() + half_log != branch.log_n {
-                return false;
-            }
-            if !add(Half::High, *lambda, &(branch.eval_b_residual)(&ris_b, half_log)) {
+            if !add(Half::High, *lambda, &evb_b) {
                 return false;
             }
             let mut inner = Gf128::ZERO;
@@ -5622,17 +5871,22 @@ where
         }
         let rp = &proof.recursive_proofs[recursive_proof_idx];
         recursive_proof_idx += 1;
-        if !verify_level_opens(
-            &prev_root,
-            prev_block_len,
-            &queries_i,
-            &rp.opened_rows,
-            prev_num_interleaved,
-            &rp.merkle_proof,
-            config.merkle_hash,
-        ) {
+        if rp.opened_rows.len() != queries_i.len()
+            || rp
+                .opened_rows
+                .iter()
+                .any(|row| row.len() != prev_num_interleaved)
+        {
             return false;
         }
+        pending_merkle.push(PendingMergedMerkle {
+            root: prev_root,
+            block_len: prev_block_len,
+            queries: queries_i.clone(),
+            opened_rows: &rp.opened_rows,
+            num_interleaved: prev_num_interleaved,
+            merkle_proof: &rp.merkle_proof,
+        });
         let enforced_sum_i =
             induce_sumcheck_enforced_sum(&rp.opened_rows, &level_rs, &queries_i, &alpha_i);
         let intro_msg_i = next_msg!();
@@ -5658,17 +5912,22 @@ where
             let queries_b =
                 challenge!(try_sample_distinct_queries(challenger, block_len_b, branch_lvl.queries));
             let alpha_b = challenge!(challenger.try_sample_f128_vec(ceil_log2(branch_lvl.queries)));
-            if !verify_level_opens(
-                branch.root,
-                block_len_b,
-                &queries_b,
-                &branch_proof.opened_rows,
-                lanes_b,
-                &branch_proof.merkle_proof,
-                config.merkle_hash,
-            ) {
+            if branch_proof.opened_rows.len() != queries_b.len()
+                || branch_proof
+                    .opened_rows
+                    .iter()
+                    .any(|row| row.len() != lanes_b)
+            {
                 return false;
             }
+            pending_merkle.push(PendingMergedMerkle {
+                root: *branch.root,
+                block_len: block_len_b,
+                queries: queries_b.clone(),
+                opened_rows: &branch_proof.opened_rows,
+                num_interleaved: lanes_b,
+                merkle_proof: &branch_proof.merkle_proof,
+            });
             let Some((_, r_b, _)) = merged.as_ref() else {
                 return false;
             };
@@ -5882,6 +6141,9 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
 
     let mut prev_root = root_1;
     let mut prev_log_num_interleaved = config.recursive_ks[0];
+    if n1 < prev_log_num_interleaved {
+        return false;
+    }
     let mut prev_log_msg_cols = n1 - prev_log_num_interleaved;
     let mut prev_log_inv_rate = config.log_inv_rates[1];
     let mut next_root_idx = 1usize;
@@ -6500,6 +6762,9 @@ pub fn recursive_verifier<Ch: Challenger>(
     // ---- Recursive iterations ----
     let mut prev_root = root_1;
     let mut prev_log_num_interleaved = config.recursive_ks[0];
+    if n1 < prev_log_num_interleaved {
+        return false;
+    }
     let mut prev_log_msg_cols = n1 - prev_log_num_interleaved;
     let mut prev_log_inv_rate = config.log_inv_rates[1]; // wtns_1's rate
     let mut next_root_idx = 1usize;

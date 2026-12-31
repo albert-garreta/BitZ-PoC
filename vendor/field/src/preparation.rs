@@ -166,6 +166,12 @@ impl<const L: usize> PreparedOddInverse<L> {
 
 enum PowerTable<T> {
     Private(Vec<T>),
+    /// Contiguous 16x256 byte-window table for 128-bit exponents (64 KiB,
+    /// zero pointer chasing per byte lookup).
+    PublicByte128 {
+        base: T,
+        rows: Box<[[T; 256]; 16]>,
+    },
     Public {
         base: T,
         rows: Vec<Vec<T>>,
@@ -215,6 +221,18 @@ impl<C: RingOps, const E: usize> FixedBasePow<C, E> {
                 power = field.square(&power);
             }
         }
+        if E == 2 && window == 8 {
+            let mut rows = Box::new([[field.one(); 256]; 16]);
+            for d in 1..256 {
+                for (row, power) in rows.iter_mut().zip(&powers) {
+                    row[d] = field.mul(&row[d - 1], power);
+                }
+            }
+            return Self {
+                field,
+                table: PowerTable::PublicByte128 { base, rows },
+            };
+        }
         let mut rows: Vec<Vec<C::Elem>> = (0..count)
             .map(|_| {
                 let mut row = Vec::with_capacity(1 << window);
@@ -236,7 +254,9 @@ impl<C: RingOps, const E: usize> FixedBasePow<C, E> {
     pub fn pow_ct(&self, exponent: &Uint<E>) -> C::Elem {
         let powers = match &self.table {
             PowerTable::Private(powers) => powers,
-            PowerTable::Public { base, .. } => return self.field.pow_ct(base, exponent),
+            PowerTable::PublicByte128 { base, .. } | PowerTable::Public { base, .. } => {
+                return self.field.pow_ct(base, exponent);
+            }
         };
         let mut value = self.field.one();
         for i in 0..E * 64 {
@@ -248,45 +268,60 @@ impl<C: RingOps, const E: usize> FixedBasePow<C, E> {
     /// Variable-time and public-exponent-only: indices and zero skips depend on
     /// the exponent. `pow_ct` always retains its private-input contract.
     pub fn pow_public(&self, exponent: &Uint<E>) -> C::Elem {
-        let PowerTable::Public { rows, window, .. } = &self.table else {
-            return self.pow_ct(exponent);
-        };
-        if E == 2 && *window == 8 {
-            // The verifier's 128-bit public weights use byte windows. A
-            // balanced product exposes independent field multiplications instead
-            // of putting every table lookup on one long dependency chain.
-            // Keep the original factor order, including the identity at digit 0.
-            let mut products = [self.field.one(); 8];
-            for (i, product) in products.iter_mut().enumerate() {
-                let word = exponent.0[i / 4];
-                let shift = (i % 4) * 16;
-                let low = ((word >> shift) & 255) as usize;
-                let high = ((word >> (shift + 8)) & 255) as usize;
-                *product = self.field.mul(&rows[2 * i][low], &rows[2 * i + 1][high]);
-            }
-            let mut count = products.len();
-            while count > 1 {
-                for i in 0..count / 2 {
-                    products[i] = self.field.mul(&products[2 * i], &products[2 * i + 1]);
+        match &self.table {
+            PowerTable::Private(_) => return self.pow_ct(exponent),
+            PowerTable::PublicByte128 { rows, .. } => {
+                // Contiguous 16x256 byte-window balanced product tree (15 muls).
+                let mut products = [self.field.one(); 8];
+                for (i, product) in products.iter_mut().enumerate() {
+                    let word = exponent.0[i / 4];
+                    let shift = (i % 4) * 16;
+                    let low = ((word >> shift) & 255) as usize;
+                    let high = ((word >> (shift + 8)) & 255) as usize;
+                    *product = self.field.mul(&rows[2 * i][low], &rows[2 * i + 1][high]);
                 }
-                count /= 2;
+                let p01 = self.field.mul(&products[0], &products[1]);
+                let p23 = self.field.mul(&products[2], &products[3]);
+                let p45 = self.field.mul(&products[4], &products[5]);
+                let p67 = self.field.mul(&products[6], &products[7]);
+                let lo = self.field.mul(&p01, &p23);
+                let hi = self.field.mul(&p45, &p67);
+                return self.field.mul(&lo, &hi);
             }
-            return products[0];
+            PowerTable::Public { rows, window, .. } => {
+                let mut value = self.field.one();
+                for (i, row) in rows.iter().enumerate() {
+                    let bit = i * window;
+                    let (word, shift) = (bit / 64, bit % 64);
+                    let mut digit = exponent.0[word] >> shift;
+                    if shift + window > 64 && word + 1 < E {
+                        digit |= exponent.0[word + 1] << (64 - shift);
+                    }
+                    digit &= (1 << window) - 1;
+                    if digit != 0 {
+                        value = self.field.mul(&value, &row[digit as usize]);
+                    }
+                }
+                value
+            }
         }
-        let mut value = self.field.one();
-        for (i, row) in rows.iter().enumerate() {
-            let bit = i * window;
-            let (word, shift) = (bit / 64, bit % 64);
-            let mut digit = exponent.0[word] >> shift;
-            if shift + window > 64 && word + 1 < E {
-                digit |= exponent.0[word + 1] << (64 - shift);
-            }
-            digit &= (1 << window) - 1;
-            if digit != 0 {
-                value = self.field.mul(&value, &row[digit as usize]);
-            }
+    }
+    /// [`Self::pow_public`] for exponents below `2^64` (7 multiplications).
+    pub fn pow_public_below_2_64(&self, exponent: &Uint<E>) -> C::Elem {
+        let PowerTable::PublicByte128 { rows, .. } = &self.table else {
+            return self.pow_public(exponent);
+        };
+        if exponent.0[1] != 0 {
+            return self.pow_public(exponent);
         }
-        value
+        let w = exponent.0[0];
+        let p0 = self.field.mul(&rows[0][(w & 255) as usize], &rows[1][((w >> 8) & 255) as usize]);
+        let p1 = self.field.mul(&rows[2][((w >> 16) & 255) as usize], &rows[3][((w >> 24) & 255) as usize]);
+        let p2 = self.field.mul(&rows[4][((w >> 32) & 255) as usize], &rows[5][((w >> 40) & 255) as usize]);
+        let p3 = self.field.mul(&rows[6][((w >> 48) & 255) as usize], &rows[7][((w >> 56) & 255) as usize]);
+        let lo = self.field.mul(&p0, &p1);
+        let hi = self.field.mul(&p2, &p3);
+        self.field.mul(&lo, &hi)
     }
     /// [`Self::pow_public`], for a caller whose exponents are below `2^112`
     /// (the residues of a modulus of at most 112 bits): with byte windows the
@@ -296,14 +331,12 @@ impl<C: RingOps, const E: usize> FixedBasePow<C, E> {
     /// for every exponent; the bound is the caller's promise that this test
     /// goes one way.
     pub fn pow_public_below_2_112(&self, exponent: &Uint<E>) -> C::Elem {
-        let PowerTable::Public { rows, window, .. } = &self.table else {
+        let PowerTable::PublicByte128 { rows, .. } = &self.table else {
             return self.pow_public(exponent);
         };
-        if E != 2 || *window != 8 || exponent.0[1] >> 48 != 0 {
+        if exponent.0[1] >> 48 != 0 {
             return self.pow_public(exponent);
         }
-        // The products of the 7 lowest digit pairs, as in `pow_public`, then
-        // a balanced tree over them in which the seventh moves up as it is.
         let mut products = [self.field.one(); 7];
         for (i, product) in products.iter_mut().enumerate() {
             let word = exponent.0[i / 4];
@@ -318,6 +351,31 @@ impl<C: RingOps, const E: usize> FixedBasePow<C, E> {
         let low = self.field.mul(&first, &second);
         let high = self.field.mul(&third, &products[6]);
         self.field.mul(&low, &high)
+    }
+    /// [`Self::pow_public`] for exponents below `2^120` (14 multiplications).
+    pub fn pow_public_below_2_120(&self, exponent: &Uint<E>) -> C::Elem {
+        let PowerTable::PublicByte128 { rows, .. } = &self.table else {
+            return self.pow_public(exponent);
+        };
+        if exponent.0[1] >> 56 != 0 {
+            return self.pow_public(exponent);
+        }
+        let mut products = [self.field.one(); 7];
+        for (i, product) in products.iter_mut().enumerate() {
+            let word = exponent.0[i / 4];
+            let shift = (i % 4) * 16;
+            let low = ((word >> shift) & 255) as usize;
+            let high = ((word >> (shift + 8)) & 255) as usize;
+            *product = self.field.mul(&rows[2 * i][low], &rows[2 * i + 1][high]);
+        }
+        let tail = rows[14][((exponent.0[1] >> 48) & 255) as usize];
+        let p01 = self.field.mul(&products[0], &products[1]);
+        let p23 = self.field.mul(&products[2], &products[3]);
+        let p45 = self.field.mul(&products[4], &products[5]);
+        let p67 = self.field.mul(&products[6], &tail);
+        let lo = self.field.mul(&p01, &p23);
+        let hi = self.field.mul(&p45, &p67);
+        self.field.mul(&lo, &hi)
     }
 }
 

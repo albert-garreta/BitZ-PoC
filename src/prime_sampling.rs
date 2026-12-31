@@ -126,19 +126,50 @@ pub fn sample_prime_in_interval(
     sample_prime_context(transcript, min, max, 128).map(|field| u128::from(*field.modulus()))
 }
 
-/// Sample a prime from the selected dyadic interval with a 128-bit
-/// whole-search error bound, preserving the standalone PCS sampling policy.
-pub fn sample_prime_with_bits(
+pub(crate) fn sample_residues_with_ring(
+    transcript: &mut impl Transcript,
+    modulus: u128,
+    count: usize,
+) -> Vec<u128> {
+    debug_assert!(modulus > 1 && modulus < (1u128 << 127));
+    use field::{IntegerEmbedding, ModRingCtx};
+    let ring = ModRingCtx::new(Uint::from(modulus)).expect("public sampling modulus exceeds one");
+    (0..count)
+        .map(|_| {
+            let lo = transcript_u128(transcript);
+            let hi = transcript_u128(transcript);
+            let draw = Uint::from_words([
+                lo as u64,
+                (lo >> 64) as u64,
+                hi as u64,
+                (hi >> 64) as u64,
+            ]);
+            u128::from(ring.to_integer(&ring.from_integer(&draw)))
+        })
+        .collect()
+}
+
+/// Sample a prime context from the selected dyadic interval with a 128-bit
+/// whole-search error bound (preserving the already-built `FpCtx<2>`).
+pub(crate) fn sample_prime_ctx_with_bits(
     transcript: &mut impl Transcript,
     prime_bits: usize,
-) -> Result<u128, PrimeSamplingError> {
+) -> Result<FpCtx<2>, PrimeSamplingError> {
     let _g = tracing::info_span!("ext:sample_prime").entered();
     if !(32..=120).contains(&prime_bits) {
         return Err(PrimeSamplingError::InvalidBitWidth { bits: prime_bits });
     }
     let top = 1u128 << (prime_bits - 1);
     sample_prime_context(transcript, top, top | (top - 1), 128)
-        .map(|field| u128::from(*field.modulus()))
+}
+
+/// Sample a prime from the selected dyadic interval with a 128-bit
+/// whole-search error bound, preserving the standalone PCS sampling policy.
+pub fn sample_prime_with_bits(
+    transcript: &mut impl Transcript,
+    prime_bits: usize,
+) -> Result<u128, PrimeSamplingError> {
+    sample_prime_ctx_with_bits(transcript, prime_bits).map(|field| u128::from(*field.modulus()))
 }
 
 /// Sample a residue using a 256-bit reduction (see [`transcript_uniform_mod`]).
