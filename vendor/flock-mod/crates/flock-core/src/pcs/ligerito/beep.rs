@@ -92,6 +92,11 @@
 //! points of each fold with the fewest DEEP values ([`shared_fold_points`],
 //! [`refine_fold_points`]).
 //!
+//! For [`beep_prs_ladder`], replace the Johnson list and radius by
+//! `L = prs::WIDTH` and `δ = prs::radius(...)/n` throughout, including
+//! the query miss term `(1−δ)^Q`. These bounds are conditional on good
+//! public projection weights. See [`prs`] for the setup assumption.
+//!
 //! # Proof
 //!
 //! A [`LigeritoProof`]: `ood_values` holds the DEEP values in transcript
@@ -116,6 +121,9 @@ pub const BEEP_LABEL: &[u8] = b"flock-ligerito-beep-v1";
 
 /// `analysis_version` of the ladders [`beep_ladder`] builds.
 pub const BEEP_ANALYSIS: &str = "beep_samples_once_multilinear_chain_v2_points_per_fold";
+
+/// Pins the code, public coins, and decoding bound for a projected ladder.
+pub const PRS_ANALYSIS: &str = "beep_v2_prs_ec_w8_f128_gz45_v1";
 
 /// Slacks `η` the solver tries at every level, largest first.
 pub const BEEP_ETAS: &[f64] = &[0.05, 0.02, 0.01, 0.005, 0.002, 0.001, 0.0005];
@@ -145,10 +153,10 @@ pub const BEEP_EXTRA_FOLD_GRINDING: usize = 4;
 /// The errors of one level of a BEEP ladder, as `−log₂`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BeepLevelBits {
-    /// Johnson list size bound `1/(2η√((2^d − 1)/n))` (not floored: an upper
-    /// bound on the paper's `⌊·⌋`).
+    /// For PRS this is the window width. For RS use the Johnson list size
+    /// bound `1/(2η√((2^d − 1)/n))`, rounded up by omitting the floor.
     pub list_size: f64,
-    /// `δ·n` with `δ = 1 − √ρ − η`.
+    /// Number of correctable errors `δ·n` (for RS, `δ = 1 − √ρ − η`).
     pub delta_n: f64,
     /// The round with the DEEP samples (`κ'_1` of `t:beep_codeswitch`). At
     /// level 0 its term `L²ε_0/2` is the binding of the commitment when the
@@ -199,7 +207,11 @@ pub fn beep_list_size(log_inv_rate: usize, log_msg_cols: usize, eta: f64) -> f64
 /// of its own, with error `1/q` and no proof of work, so no target above
 /// `log₂ q` can be reached.
 pub fn query_round_bits(log_inv_rate: usize, eta: f64, queries: usize, log_q: f64) -> f64 {
-    let miss = -(queries as f64) * paper_per_query_bits(log_inv_rate, eta);
+    query_bits(paper_per_query_bits(log_inv_rate, eta), queries, log_q)
+}
+
+fn query_bits(per_query: f64, queries: usize, log_q: f64) -> f64 {
+    let miss = -(queries as f64) * per_query;
     let batching = ((ceil_log2(queries) + 1) as f64).log2() - log_q;
     -log2_sum_exp2(&[miss, batching])
 }
@@ -229,6 +241,39 @@ pub fn level_deep_values(points: &[usize]) -> usize {
     points.iter().sum::<usize>() + points.last().copied().unwrap_or(0)
 }
 
+/// Keep the radius used for queries and the list used for sampling together.
+#[derive(Clone, Copy)]
+struct Decoding {
+    list: f64,
+    delta_n: f64,
+    per_query: f64,
+    eta: Option<f64>,
+}
+
+impl Decoding {
+    fn johnson(rate: usize, cols: usize, eta: f64) -> Self {
+        let n = ((cols + rate) as f64).exp2();
+        let rho = (-(rate as f64)).exp2();
+        Self {
+            list: beep_list_size(rate, cols, eta),
+            delta_n: (1.0 - rho.sqrt() - eta) * n,
+            per_query: paper_per_query_bits(rate, eta),
+            eta: Some(eta),
+        }
+    }
+
+    fn projected(rate: usize, cols: usize) -> Option<Self> {
+        let delta_n = prs::radius(cols, rate)? as f64;
+        let n = (1usize << (cols + rate)) as f64;
+        Some(Self {
+            list: prs::WIDTH as f64,
+            delta_n,
+            per_query: (n / (n - delta_n)).log2(),
+            eta: None,
+        })
+    }
+}
+
 /// The parts of a level's sampling error that the points and the thresholds
 /// do not change (see the module documentation).
 struct SampleModel {
@@ -240,16 +285,13 @@ struct SampleModel {
 }
 
 impl SampleModel {
-    fn new(log_inv_rate: usize, log_msg_cols: usize, folds: usize, eta: f64, log_q: f64) -> Self {
-        let rho = (-(log_inv_rate as f64)).exp2();
-        let n = ((log_msg_cols + log_inv_rate) as f64).exp2();
-        let delta_n = (1.0 - rho.sqrt() - eta) * n;
+    fn new(bound: Decoding, log_msg_cols: usize, folds: usize, log_q: f64) -> Self {
         Self {
             folds,
             d: log_msg_cols as f64,
             log_q,
-            log_l: beep_list_size(log_inv_rate, log_msg_cols, eta).log2(),
-            big_n: (1.0 + delta_n).max(2.0),
+            log_l: bound.list.log2(),
+            big_n: (1.0 + bound.delta_n).max(2.0),
         }
     }
 
@@ -368,13 +410,32 @@ pub fn beep_level_bits(
     target: usize,
     log_q: f64,
 ) -> BeepLevelBits {
+    level_bits(
+        Decoding::johnson(log_inv_rate, log_msg_cols, eta),
+        log_msg_cols,
+        folds,
+        points,
+        fold_grinding,
+        queries,
+        target,
+        log_q,
+    )
+}
+
+fn level_bits(
+    bound: Decoding,
+    log_msg_cols: usize,
+    folds: usize,
+    points: &[usize],
+    fold_grinding: usize,
+    queries: usize,
+    target: usize,
+    log_q: f64,
+) -> BeepLevelBits {
     assert_eq!(points.len(), folds, "one DEEP point count per fold");
-    let model = SampleModel::new(log_inv_rate, log_msg_cols, folds, eta, log_q);
-    let rho = (-(log_inv_rate as f64)).exp2();
-    let n = ((log_msg_cols + log_inv_rate) as f64).exp2();
-    let delta_n = (1.0 - rho.sqrt() - eta) * n;
-    let list = beep_list_size(log_inv_rate, log_msg_cols, eta);
-    let query_bits = query_round_bits(log_inv_rate, eta, queries, log_q);
+    let model = SampleModel::new(bound, log_msg_cols, folds, log_q);
+    let Decoding { list, delta_n, .. } = bound;
+    let query_bits = query_bits(bound.per_query, queries, log_q);
 
     let budget = log_q - target as f64 + fold_grinding as f64;
     let best = if budget >= 0.0 && budget.fract() == 0.0 {
@@ -411,18 +472,21 @@ pub fn beep_level_bits(
 }
 
 /// [`beep_level_bits`] for a level of a security config (its own target);
-/// `None` unless it is a BEEP level with a slack and valid DEEP points
+/// `None` unless it is a BEEP level with a bound and valid DEEP points
 /// ([`fold_points`]).
 pub fn beep_level_bits_of(level: &LigeritoLevelConfig, log_q: f64) -> Option<BeepLevelBits> {
-    if level.regime != SoundnessRegime::Beep {
-        return None;
-    }
+    let bound = match level.regime {
+        SoundnessRegime::Beep => {
+            Decoding::johnson(level.log_inv_rate, level.log_msg_cols, level.eta?)
+        }
+        SoundnessRegime::BeepPrs => Decoding::projected(level.log_inv_rate, level.log_msg_cols)?,
+        _ => return None,
+    };
     let points = fold_points(&level.deep_points, level.k_recursive, level.ood_samples)?;
-    Some(beep_level_bits(
-        level.log_inv_rate,
+    Some(level_bits(
+        bound,
         level.log_msg_cols,
         level.k_recursive,
-        level.eta?,
         &points,
         level.fold_grinding_bits,
         level.queries,
@@ -564,7 +628,7 @@ fn refine_fold_points(
 /// One solved BEEP level.
 #[derive(Clone, Debug)]
 struct SolvedLevel {
-    eta: f64,
+    eta: Option<f64>,
     points: Vec<usize>,
     fold_grinding: usize,
     queries: usize,
@@ -580,6 +644,7 @@ struct SolvedLevel {
 /// grinding, then the larger slack. The refinement saves at most one point
 /// per fold, so it only runs where that could change the choice.
 fn solve_beep_level(
+    projected: bool,
     log_inv_rate: usize,
     log_msg_cols: usize,
     folds: usize,
@@ -587,6 +652,17 @@ fn solve_beep_level(
     query_grinding: usize,
     log_q: f64,
 ) -> Result<SolvedLevel, String> {
+    let bounds = if projected {
+        vec![
+            Decoding::projected(log_inv_rate, log_msg_cols)
+                .ok_or("PRS requires at least 32 columns and at most 2^30 positions")?,
+        ]
+    } else {
+        BEEP_ETAS
+            .iter()
+            .map(|&eta| Decoding::johnson(log_inv_rate, log_msg_cols, eta))
+            .collect()
+    };
     let positions = 1usize << (log_msg_cols + log_inv_rate);
     // Echoed DEEP values and fold nonces (proof struct and transcript),
     // opened rows, and a multi-proof of about log₂(n/Q) hashes per query.
@@ -597,26 +673,24 @@ fn solve_beep_level(
             + 16.0 * nonces as f64
             + queries as f64 * (16.0 * (1u64 << folds) as f64 + 32.0 * path)
     };
-    // (eta, model, queries, fold grinding, budget, shared points), in order.
+    // (bound, queries, fold grinding, budget, shared points), in order.
     let mut shared = Vec::new();
-    for &eta in BEEP_ETAS {
-        if 1.0 - (-(log_inv_rate as f64) / 2.0).exp2() - eta <= 0.0 {
+    for bound in bounds {
+        if bound.delta_n <= 0.0 {
             continue;
         }
-        let per_q = paper_per_query_bits(log_inv_rate, eta);
+        let per_q = bound.per_query;
         let need = target.saturating_sub(query_grinding) as f64;
         // The least query count whose round ([`query_round_bits`]) reaches
         // `need` bits: the batching term moves it by at most one query.
         let mut queries = ((need / per_q) - 1e-9).ceil().max(1.0) as usize;
-        while queries <= positions
-            && query_round_bits(log_inv_rate, eta, queries, log_q) + 1e-9 < need
-        {
+        while queries <= positions && query_bits(per_q, queries, log_q) + 1e-9 < need {
             queries += 1;
         }
         if queries > positions {
             continue;
         }
-        let model = SampleModel::new(log_inv_rate, log_msg_cols, folds, eta, log_q);
+        let model = SampleModel::new(bound, log_msg_cols, folds, log_q);
         // Least fold grinding with a feasible threshold.
         let least = ((model.big_n.log2() - (log_q - target as f64))
             .ceil()
@@ -627,7 +701,7 @@ fn solve_beep_level(
             }
             let budget = log_q - target as f64 + fold_grinding as f64;
             if let Some(points) = shared_fold_points(&model, target, budget) {
-                shared.push((eta, queries, fold_grinding, budget, points));
+                shared.push((bound, queries, fold_grinding, budget, points));
             }
         }
     }
@@ -636,11 +710,11 @@ fn solve_beep_level(
         .map(|(_, queries, fold_grinding, _, points)| bytes(points, *queries, *fold_grinding))
         .fold(f64::INFINITY, f64::min);
     let mut best: Option<SolvedLevel> = None;
-    for (eta, queries, fold_grinding, budget, points) in shared {
+    for (bound, queries, fold_grinding, budget, points) in shared {
         // The refinement saves at most one point per fold.
         let saving = 32.0 * (folds + 1) as f64;
         let points = if bytes(&points, queries, fold_grinding) - saving <= floor {
-            let model = SampleModel::new(log_inv_rate, log_msg_cols, folds, eta, log_q);
+            let model = SampleModel::new(bound, log_msg_cols, folds, log_q);
             refine_fold_points(&model, target, budget, &points)
         } else {
             points
@@ -650,11 +724,10 @@ fn solve_beep_level(
         }) {
             continue;
         }
-        let bits = beep_level_bits(
-            log_inv_rate,
+        let bits = level_bits(
+            bound,
             log_msg_cols,
             folds,
-            eta,
             &points,
             fold_grinding,
             queries,
@@ -667,7 +740,7 @@ fn solve_beep_level(
             continue;
         }
         let candidate = SolvedLevel {
-            eta,
+            eta: bound.eta,
             bytes: bytes(&points, queries, fold_grinding),
             points,
             fold_grinding,
@@ -700,6 +773,46 @@ pub fn beep_ladder(
     query_grinding: usize,
     hash: &str,
 ) -> Result<LigeritoSecurityConfig, String> {
+    ladder(
+        m,
+        r0,
+        k0,
+        k_rec,
+        final_log,
+        target,
+        query_grinding,
+        hash,
+        false,
+    )
+}
+
+/// BEEP v2 with a width-eight PRS code at every commitment. Leave five
+/// variables in the clear so even the last parent has dimension >= 32.
+pub fn beep_prs_ladder(
+    m: usize,
+    r0: usize,
+    k0: usize,
+    target: usize,
+    query_grinding: usize,
+    hash: &str,
+) -> Result<LigeritoSecurityConfig, String> {
+    if !(20..=35).contains(&m) || !(1..=10).contains(&r0) || k0 >= m - 7 - 5 {
+        return Err("unsupported BEEP-PRS ladder geometry".into());
+    }
+    ladder(m, r0, k0, 3, 5, target, query_grinding, hash, true)
+}
+
+fn ladder(
+    m: usize,
+    r0: usize,
+    k0: usize,
+    k_rec: usize,
+    final_log: usize,
+    target: usize,
+    query_grinding: usize,
+    hash: &str,
+    projected: bool,
+) -> Result<LigeritoSecurityConfig, String> {
     let log_q = ANALYSIS_LOG_Q;
     let log_n = m
         .checked_sub(crate::pcs::LOG_PACKING)
@@ -714,7 +827,7 @@ pub fn beep_ladder(
     let mut n_run = log_n - k0;
     let mut rate = r0;
     while n_run > final_log {
-        let kr = k_rec.min(n_run);
+        let kr = k_rec.min(if projected { n_run - final_log } else { n_run });
         rate += 1;
         shapes.push((n_run - kr, kr, rate));
         n_run -= kr;
@@ -725,6 +838,7 @@ pub fn beep_ladder(
             return Err("BEEP ladder: a level with a one-column message".into());
         }
         let s = solve_beep_level(
+            projected,
             log_inv_rate,
             log_msg_cols,
             folds,
@@ -737,8 +851,12 @@ pub fn beep_ladder(
             log_msg_cols,
             log_num_interleaved: folds,
             k_recursive: folds,
-            regime: SoundnessRegime::Beep,
-            eta: Some(s.eta),
+            regime: if projected {
+                SoundnessRegime::BeepPrs
+            } else {
+                SoundnessRegime::Beep
+            },
+            eta: s.eta,
             proximity_loss: None,
             queries: s.queries,
             grinding_bits: query_grinding,
@@ -761,7 +879,12 @@ pub fn beep_ladder(
         log_n,
         initial_k: k0,
         target_security_bits: target,
-        analysis_version: BEEP_ANALYSIS.into(),
+        analysis_version: if projected {
+            PRS_ANALYSIS
+        } else {
+            BEEP_ANALYSIS
+        }
+        .into(),
         field: "f128".into(),
         hash: hash.into(),
         grinding_step: GrindingStep::PostCommitPreQueries,
@@ -778,7 +901,7 @@ pub fn is_beep(config: &LigeritoSecurityConfig) -> bool {
     config
         .levels
         .first()
-        .is_some_and(|level| level.regime == SoundnessRegime::Beep)
+        .is_some_and(|level| level.regime.is_beep())
 }
 
 /// The DEEP points of each fold of each level, from a config's
@@ -1642,6 +1765,9 @@ pub fn recursive_prover_with_basis_beep<'a, Ch: Challenger>(
 
     challenger.observe_label(BEEP_LABEL);
     challenger.observe_f128(target);
+    if config.projected_rs {
+        challenger.observe_label(prs::DOMAIN);
+    }
     challenger.observe_bytes(&initial_root);
 
     let mut deep_values: Vec<Gf128> = Vec::new();
@@ -1724,15 +1850,25 @@ pub fn recursive_prover_with_basis_beep<'a, Ch: Challenger>(
         assert!(n_level >= k_level);
         let log_msg_cols = n_level - k_level;
         let log_inv_rate = config.log_inv_rates[level];
-        let ntt = AdditiveNttF128::standard(log_msg_cols + log_inv_rate);
-        let wtns = ligero_commit(
-            sc_prover.f(),
-            log_msg_cols,
-            k_level,
-            log_inv_rate,
-            &ntt,
-            config.merkle_hash,
-        );
+        let wtns = if config.projected_rs {
+            let mat = prs::encode(sc_prover.f(), log_msg_cols, log_inv_rate);
+            commit_rows(
+                mat,
+                1 << (log_msg_cols + log_inv_rate),
+                1 << k_level,
+                config.merkle_hash,
+            )
+        } else {
+            let ntt = AdditiveNttF128::standard(log_msg_cols + log_inv_rate);
+            ligero_commit(
+                sc_prover.f(),
+                log_msg_cols,
+                k_level,
+                log_inv_rate,
+                &ntt,
+                config.merkle_hash,
+            )
+        };
         let root = wtns.root();
         challenger.observe_bytes(&root);
         recursive_roots.push(root);
@@ -1772,16 +1908,23 @@ pub fn recursive_prover_with_basis_beep<'a, Ch: Challenger>(
             Opened::Recursive(w) => merkle_multi_proof_for(&w.tree, w.block_len, &queries),
         };
         lap(P_OPEN, &mut tm);
-        let sks_vks = eval_sk_at_vks(n_level);
-        let (mut basis, mut enforced) = induce_sumcheck_poly_auto(
-            n_level,
-            config.log_inv_rates[level - 1],
-            &sks_vks,
-            &opened_rows,
-            &level_rs,
-            &queries,
-            &alpha,
-        );
+        let rate = config.log_inv_rates[level - 1];
+        let (mut basis, mut enforced) = if config.projected_rs {
+            (
+                prs::basis(n_level, rate, &queries, &alpha),
+                induce_sumcheck_enforced_sum(&opened_rows, &level_rs, &queries, &alpha),
+            )
+        } else {
+            induce_sumcheck_poly_auto(
+                n_level,
+                rate,
+                &eval_sk_at_vks(n_level),
+                &opened_rows,
+                &level_rs,
+                &queries,
+                &alpha,
+            )
+        };
         lap(P_INDUCE, &mut tm);
         add_eq_claims(&mut basis, &claims.tails(), &gammas);
         enforced += claims.batched_value(&gammas);
@@ -2067,6 +2210,9 @@ where
 
     challenger.observe_label(BEEP_LABEL);
     challenger.observe_f128(target);
+    if config.projected_rs {
+        challenger.observe_label(prs::DOMAIN);
+    }
     challenger.observe_bytes(&proof.initial_root);
 
     let mut cursor = Cursor {
@@ -2266,18 +2412,23 @@ where
     if combined.len() != yr_len {
         return Some(false);
     }
-    for ctx in &level_ctxs {
+    for (level, ctx) in level_ctxs.iter().enumerate() {
         let folded = ctx.log_msg_cols.checked_sub(yr_log_n)?;
         let window = ris.get(ctx.ris_start..ctx.ris_start + folded)?;
-        let sks_vks = eval_sk_at_vks(ctx.log_msg_cols);
-        let residual = induce_sumcheck_evaluate_at_residual(
-            ctx.log_msg_cols,
-            &sks_vks,
-            &ctx.queries,
-            &ctx.alpha,
-            window,
-            yr_log_n,
-        );
+        let residual = if config.projected_rs {
+            let rate = config.log_inv_rates[level];
+            prs::radius(ctx.log_msg_cols, rate)?;
+            prs::residual(ctx.log_msg_cols, rate, &ctx.queries, &ctx.alpha, window)
+        } else {
+            induce_sumcheck_evaluate_at_residual(
+                ctx.log_msg_cols,
+                &eval_sk_at_vks(ctx.log_msg_cols),
+                &ctx.queries,
+                &ctx.alpha,
+                window,
+                yr_log_n,
+            )
+        };
         if residual.len() != yr_len {
             return Some(false);
         }
@@ -2425,7 +2576,14 @@ mod tests {
             target: usize,
             edit: impl Fn(&mut Vec<usize>, &mut Vec<Vec<usize>>),
         ) -> Self {
-            let security = test_ladder(m, target);
+            Self::with_ladder(test_ladder(m, target), edit)
+        }
+
+        fn with_ladder(
+            security: LigeritoSecurityConfig,
+            edit: impl Fn(&mut Vec<usize>, &mut Vec<Vec<usize>>),
+        ) -> Self {
+            let m = security.m;
             let (mut prover, mut verifier) = security.to_prover_verifier_configs().unwrap();
             edit(&mut prover.ood_samples, &mut prover.deep_points);
             edit(&mut verifier.ood_samples, &mut verifier.deep_points);
@@ -2443,7 +2601,11 @@ mod tests {
                 profile: LigeritoProfile::Fast,
                 merkle_hash: HashKind::Sha256,
             };
-            let (_, data) = commit(&witness, &params);
+            let (_, data) = if prover.projected_rs {
+                crate::pcs::commit::commit_prs(&witness, &params)
+            } else {
+                commit(&witness, &params)
+            };
             Self {
                 prover,
                 verifier,
@@ -3086,6 +3248,26 @@ mod tests {
     }
 
     #[test]
+    fn prs_binds_code_and_projected_rows_at_every_level() {
+        let config = beep_prs_ladder(22, 2, 4, 100, 8, "sha256").unwrap();
+        let mut fixture = Fixture::with_ladder(config, |_, _| {}).early();
+        let mut proof = fixture.prove();
+        assert!(fixture.verify(&proof));
+        // Change just the code. Keep the root, DEEP points and query counts.
+        fixture.verifier.projected_rs = false;
+        assert!(!fixture.verify(&proof));
+        fixture.verifier.projected_rs = true;
+        proof.initial_proof.opened_rows[0][0] += Gf128::ONE;
+        assert!(!fixture.verify(&proof));
+        proof.initial_proof.opened_rows[0][0] += Gf128::ONE;
+        proof.recursive_proofs[0].opened_rows[0][0] += Gf128::ONE;
+        assert!(!fixture.verify(&proof));
+        proof.recursive_proofs[0].opened_rows[0][0] += Gf128::ONE;
+        proof.final_proof.opened_rows[0][0] += Gf128::ONE;
+        assert!(!fixture.verify(&proof));
+    }
+
+    #[test]
     fn tampered_proofs_are_rejected() {
         let m = 20;
         let flip = |v: &mut Gf128| *v += Gf128::ONE;
@@ -3209,7 +3391,7 @@ mod tests {
             );
             // Each fold's own exponent does at least as well as a shared one.
             for shared in 0..=28u32 {
-                let model = SampleModel::new(1, 17, 4, 0.001, 128.0);
+                let model = SampleModel::new(Decoding::johnson(1, 17, 0.001), 17, 4, 128.0);
                 if let Some(e) = model.sample_log(&points, &[0, shared, shared, shared], 28.0) {
                     assert!(-e <= bits.sample_bits + 1e-9);
                 }

@@ -238,6 +238,10 @@ required-features = ["span-metrics", "bench-internals"]
 # BITZ_SHA_PRODUCT_TS.
 
 [[example]]
+name = "sha256_ecdsa_sizes"
+required-features = ["ecdsa"]
+
+[[example]]
 name = "mul_corpus_export"
 # The operand corpus and assignment digest of one multiplication case, for
 # external workers (benchmarks/zinc-plus). No optional features needed.

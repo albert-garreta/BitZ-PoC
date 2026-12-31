@@ -479,6 +479,104 @@ fn security_profiles_cover_both_targets_for_all_shapes_legacy_entry_point() {
 }
 
 #[test]
+fn beep_schedule_binds_one_deep_batch_per_commitment() {
+    use crate::ligerito_flock::LigeritoSelection;
+    for target in [100, 128] {
+        for selection in [LigeritoSelection::BEEP, LigeritoSelection::BEEP_PRS] {
+            let prepared = prepare_sha256_ecdsa(5, target, OuterMode::Split)
+                .unwrap()
+                .with_ligerito(selection)
+                .unwrap();
+            let config = prepared.ligerito_configuration();
+            let security = prepared.security().unwrap();
+            assert!(security.compute_economic_security_bits() >= f64::from(target) - 1e-9);
+            assert_eq!(security.ood.unwrap().deep, config.deep_round());
+            assert!(!security.blocks.iter().any(|b| b.label == "bitz/ood-batch"));
+
+            // Level zero is sampled in Round 0. The next batch precedes
+            // queries to the previous level, and beta has its own block.
+            let mut blocks = security.flock.blocks.iter();
+            let levels = &config.security().levels;
+            for (i, level) in levels.iter().enumerate() {
+                let (fold, query) = level.paper_predicted_bits();
+                for j in 0..level.k_recursive {
+                    let block = blocks.next().unwrap();
+                    assert_eq!(block.label, format!("fold/{i}/{j}"));
+                    assert_eq!(
+                        block.native_bits.unwrap_or(0) as usize,
+                        level.fold_grinding_bits
+                    );
+                    assert_eq!(block.raw_error, 2f64.powf(-fold) + 2f64.powi(-127));
+                }
+                if let Some(next) = levels.get(i + 1) {
+                    let block = blocks.next().unwrap();
+                    assert_eq!(block.label, format!("deep/{}", i + 1));
+                    assert_eq!(
+                        block.raw_error,
+                        2f64.powf(-next.paper_predicted_ood_bits().unwrap())
+                    );
+                }
+                let block = blocks.next().unwrap();
+                assert_eq!(block.label, format!("queries/{i}"));
+                assert_eq!(block.raw_error, 2f64.powf(-query));
+                if i + 1 < levels.len() {
+                    assert_eq!(blocks.next().unwrap().label, format!("introduce/{i}"));
+                }
+            }
+            assert!(blocks.next().is_none());
+        }
+    }
+}
+
+#[test]
+fn beep_prs_sha256_ecdsa_roundtrip_and_profile_binding() {
+    use crate::{ligerito_flock::LigeritoSelection, transcript::Blake3Transcript};
+    let (statement, message) = fixture();
+    for target in [100, 128] {
+        let prepare = |name| {
+            prepare_sha256_ecdsa(3, target, OuterMode::Split)
+                .unwrap()
+                .with_ligerito(LigeritoSelection::parse(name, target as usize).unwrap())
+                .unwrap()
+        };
+        let prs = prepare("beep-prs:3:3");
+        let rs = prepare("beep:3:3");
+        let witness = generate_sha256_ecdsa_witness(&prs, &statement, &message).unwrap();
+        let hint = commit_sha256_ecdsa(&prs, &witness).unwrap();
+        let prove = |prepared| {
+            prove_sha256_ecdsa(
+                &mut Blake3Transcript::new(),
+                prepared,
+                &statement,
+                &witness,
+                &hint,
+                4,
+            )
+        };
+        let verify = |prepared: &PreparedSha256Ecdsa, proof: &Sha256EcdsaProof| {
+            verify_sha256_ecdsa(
+                &mut Blake3Transcript::new(),
+                prepared,
+                &statement,
+                &hint.commitment,
+                proof,
+            )
+        };
+        let bytes = prove(&prs).unwrap().to_bytes();
+        let mut decoded = Sha256EcdsaProof::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.to_bytes(), bytes);
+        verify(&prs, &decoded).unwrap();
+        assert!(prove(&rs).is_err());
+        assert!(verify(&rs, &decoded).is_err());
+        let round = decoded.opening.ood.as_mut().unwrap();
+        let shape = prs.ligerito_configuration().deep_round().unwrap();
+        assert_eq!(round.deep.len(), shape.answered as usize);
+        round.deep[0] += field::Gf128::ONE;
+        assert!(verify(&prs, &decoded).is_err());
+    }
+}
+
+#[test]
 fn strengthened_128_profile_proves_and_rejects_extra_nonce() {
     use crate::transcript::Blake3Transcript;
     let (statement, message) = fixture();

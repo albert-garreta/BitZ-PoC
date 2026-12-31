@@ -1182,6 +1182,7 @@ mod tests {
             fold_grinding_bits: fold_grinding_bits.clone(),
             ood_samples: ood_samples.clone(),
             deep_points: Vec::new(),
+            projected_rs: false,
             merkle_hash: Default::default(),
         };
         let v = VerifierConfig {
@@ -1197,6 +1198,7 @@ mod tests {
             fold_grinding_bits,
             ood_samples,
             deep_points: Vec::new(),
+            projected_rs: false,
             merkle_hash: Default::default(),
         };
         (p, v)

@@ -287,7 +287,7 @@ impl BitZOpener {
                 weakest = (query, "ligerito queries");
             }
             // A BEEP level's DEEP sampling round (no grinding covers it).
-            if level.regime == flock_core::pcs::ligerito::SoundnessRegime::Beep
+            if level.regime.is_beep()
                 && let Some(samples) = level.paper_predicted_ood_bits()
                 && samples < weakest.0
             {
@@ -1115,7 +1115,7 @@ mod tests {
         let rows: Vec<Vec<u64>> = (0..shape.columns())
             .map(|_| (0..shape.rows() / 64).map(|_| next()).collect())
             .collect();
-        for ladder in ["custom:1:4", "udr:1:4", "beep:1:4"] {
+        for ladder in ["custom:1:4", "udr:1:4", "beep:1:4", "beep-prs:1:4"] {
             let opener = BitZOpener::new(
                 shape.layout(),
                 BitZLigerito::parse(ladder, 100).unwrap(),
@@ -1160,6 +1160,54 @@ mod tests {
                 verify_standalone(&opener, &hint.commitment, claimed, &tampered).is_err(),
                 "{ladder}: a flipped byte"
             );
+        }
+    }
+
+    /// Same committed bits, lane counts, rate and residual size in each
+    /// pair. The transcript derives the claim separately for each root.
+    #[test]
+    fn beep_prs_standalone_roundtrip_and_profile_separation() {
+        let shape = Shape::reference(22).unwrap();
+        let mut seed = 0xa173_36e9_0b42_6711u64;
+        let rows: Vec<Vec<u64>> = (0..shape.columns())
+            .map(|_| {
+                (0..shape.rows() / 64)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        seed
+                    })
+                    .collect()
+            })
+            .collect();
+        for (rate, target) in [(1, 100), (3, 100), (1, 128)] {
+            let open = |family| {
+                let profile = format!("{family}:{rate}:4");
+                let ladder = BitZLigerito::parse(&profile, target).unwrap();
+                BitZOpener::new(shape.layout(), ladder, target).unwrap()
+            };
+            let rs = open("beep");
+            let prs = open("beep-prs");
+            let mut roots = Vec::new();
+            for (name, opener, other) in [("beep", &rs, &prs), ("beep-prs", &prs, &rs)] {
+                let hint = opener.commit(rows.clone()).unwrap();
+                roots.push(hint.commitment.root);
+                let claim = standalone_evaluation(opener, &hint).unwrap();
+                let proof = prove_standalone(opener, &hint, claim).unwrap();
+                let bytes = proof.to_bytes();
+                let decoded = BitZOpeningProof::from_bytes(&bytes).unwrap();
+                verify_standalone(opener, &hint.commitment, claim, &decoded).unwrap();
+                assert!(verify_standalone(other, &hint.commitment, claim, &decoded).is_err());
+                let other_claim = standalone_evaluation(other, &hint).unwrap();
+                assert!(prove_standalone(other, &hint, other_claim).is_err());
+                println!(
+                    "{name}:{rate}:4 target={target} queries={:?} opening_bytes={}",
+                    opener.pcs.verifier_config().queries,
+                    bytes.len(),
+                );
+            }
+            assert_ne!(roots[0], roots[1]);
         }
     }
 
@@ -2085,6 +2133,7 @@ pub(crate) fn pcs_from_config(
                 fold_grinding_bits: config.fold_grinding_bits().to_vec(),
                 ood_samples: config.ood_samples().to_vec(),
                 deep_points: config.deep_points().to_vec(),
+                projected_rs: config.projected_rs(),
                 merkle_hash: config.merkle_hash(),
             }
         };
