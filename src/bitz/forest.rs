@@ -48,6 +48,7 @@ use crate::{cfg_chunks_mut, cfg_into_iter};
 use field::Gf128 as Gf;
 
 mod nibble;
+mod carry;
 
 /// Levels below this run `MATERIALISED_LEVEL − ℓ` rounds off the bits;
 /// this level's own rounds read its tables; the levels above are
@@ -355,6 +356,10 @@ impl<'a> Forest<'a> {
         tables3: &mut Option<Tables>,
         spare_tables: &mut Vec<Gf>,
     ) -> (Point, Gf) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if self.jit() && ell >= 4 && ell + 1 < self.t && self.s >= 6 {
+            return self.dense_cross(ps, ell, point, arena, tables3.as_ref());
+        }
         if let Some(mut wnext) = levels[ell].take() {
             let mid = wnext.len() / 2;
             let (l, r) = wnext.split_at_mut(mid);
@@ -649,8 +654,21 @@ impl<'a> Forest<'a> {
         let s = self.s;
         let k = MATERIALISED_LEVEL - ell;
         let external: Vec<Gf> = point.iter().rev().copied().collect();
+        // The previous layer left its two *unweighted* closing values at
+        // the start of each half of this arena. No table has reused it yet.
         let (challenges, mut factor, mut next_point) =
-            self.bit_rounds(ps, ell, k, &point, &external);
+            if ell == 2 && s >= 6 && self.nibbles().is_some() {
+                let tick = std::time::Instant::now();
+                let z = point[0];
+                let prev = [arena[0], arena[arena.len() / 2]];
+                let (a, b) = self.level2_cross(&external, prev, z == Gf::zero());
+                super::trace("L2 bit round 1", tick);
+                ps.prover_message(&[a, b]);
+                let r: Gf = ps.native_scalar(super::grinding::Stage::GkrRound);
+                (vec![r], eq_factor(r, z), VecDeque::from([r]))
+            } else {
+                self.bit_rounds(ps, ell, k, &point, &external)
+            };
         let low_bits = t - ell - 1 - k;
         debug_assert!(low_bits >= 2);
 
@@ -667,7 +685,16 @@ impl<'a> Forest<'a> {
         let z = point[k];
         let send_one = z == Gf::zero();
         let eq_y = eq_table(&external[s..s + low_bits - 1]);
-        let (sum_endpoint, sum_inf) = self.jit_round_sums(&tables, ell, k, &eq_c, &eq_y, send_one);
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let carried = (ell == 3 && s >= 6).then(|| {
+            let prev = [arena[0], arena[arena.len() / 2]];
+            self.level3_diff(&tables, &eq_c, &eq_y, prev, send_one)
+        });
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        let carried: Option<(Gf, Gf)> = None;
+        let (sum_endpoint, sum_inf) = carried.unwrap_or_else(|| {
+            self.jit_round_sums(&tables, ell, k, &eq_c, &eq_y, send_one)
+        });
         super::trace(&format!("    L{ell} jit round"), started);
         ps.prover_message(&[factor * sum_endpoint, factor * sum_inf]);
         let r1: Gf = ps.native_scalar(super::grinding::Stage::GkrRound);
@@ -2139,6 +2166,43 @@ mod tests {
             .collect();
         let images = (0..1usize << t).map(|_| Gf::new(next(), next())).collect();
         (packed, images)
+    }
+
+    // A random GKR close almost never selects the other endpoint. Force
+    // both branches and compare the cross-only round to the full pass.
+    #[test]
+    fn carried_endpoints_match_both_first_round_messages() {
+        for (t, s) in [(7, 6), (9, 10)] {
+            let (packed, images) = random_grid(t, s, 197);
+            let forest = Forest::new(t, s, &packed, &images).with_patterns(PatternMode {
+                nibble: true,
+                nibble_from: 0,
+            });
+            let external = &images[..t + s - 3];
+            let both = [false, true].map(|one| forest.bit_round(2, 1, &[], external, one));
+            let prev = both.map(|(end, _)| end);
+            for one in [false, true] {
+                assert_eq!(
+                    forest.level2_cross(external, prev, one),
+                    both[usize::from(one)]
+                );
+            }
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            {
+                let tables = forest.fold_table(3, 0, &[]);
+                let wc = eq_table(&external[..s]);
+                let wy = eq_table(&external[s..t + s - 5]);
+                let both = [false, true]
+                    .map(|one| forest.jit_round_sums(&tables, 3, 0, &wc, &wy, one));
+                let prev = both.map(|(end, _)| end);
+                for one in [false, true] {
+                    assert_eq!(
+                        forest.level3_diff(&tables, &wc, &wy, prev, one),
+                        both[usize::from(one)]
+                    );
+                }
+            }
+        }
     }
 
     /// Every index the nibble rows produce — each level's JIT patterns and
