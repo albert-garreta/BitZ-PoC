@@ -32,6 +32,7 @@ use spongefish::Encoding;
 
 use super::params::{LinearClaimGf, SumClaimGf, Root, Shape};
 use super::sumcheck;
+use super::workspace::Workspace;
 use super::grinding::{Geometry, Policy, Schedule, Stage};
 use super::transcript::{ProverState, PublicTranscript, VerifierState};
 use crate::ligerito::xi_combined_rows_packed;
@@ -143,8 +144,14 @@ impl OpeningQuery {
 /// Ligerito configs. The profile is `Fast` on their k = 4 ladder — the
 /// crate's embedded `fast` TOML, the same file their `bitz-k4` branch
 /// carries.
+///
+/// At 2^32 bits, repeated openings through this PCS and its clones can
+/// retain up to 4 GiB of empty forest capacity and 512 MiB of empty column
+/// capacity. Dropping the last clone releases these spares. Clearing the
+/// buffers resets their lengths and does not securely erase their contents.
 #[derive(Clone, Debug)]
 pub struct Pcs {
+    pub(crate) workspace: Option<Arc<Workspace>>,
     params: PcsParams,
     prover_config: ProverConfig,
     verifier_config: VerifierConfig,
@@ -314,6 +321,7 @@ impl Pcs {
             .checked_shl(log_n as u32)
             .ok_or(ConfigError::Invalid("packed length overflow"))?;
         Ok(Self {
+            workspace: Workspace::for_log_bits(params.m),
             params,
             prover_config,
             verifier_config,
@@ -343,6 +351,13 @@ impl Pcs {
         let hint = commit_rs_ligerito_rows(&shape.layout(), rows, &self.prover_config);
         let root = Root(*hint.root());
         Ok((root, hint))
+    }
+
+    pub(super) fn workspace_for(&self, shape: &Shape) -> Option<&Arc<Workspace>> {
+        // With fewer than 64 columns, lane padding could exceed 512 MiB.
+        self.workspace
+            .as_ref()
+            .filter(|_| shape.log_bits() == self.params.m && shape.log_columns() >= 6)
     }
 
     pub fn bit_len(&self) -> usize {

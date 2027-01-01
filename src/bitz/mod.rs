@@ -39,6 +39,7 @@ pub mod split;
 pub mod sumcheck;
 pub mod transcript;
 pub mod virt;
+pub(crate) mod workspace;
 
 use crate::ligerito_flock::FlockCommitHint;
 use crate::utils::parallel::{wide_from, wide_if};
@@ -191,16 +192,19 @@ impl BitZProver {
         // The forest's nibble rows come first: the folds read them too.
         trace_start();
         let started = std::time::Instant::now();
-        let nibble = {
+        let workspace = pcs.workspace_for(&shape);
+        let (packed, nibble) = {
             let started = std::time::Instant::now();
             let nibble_wide = shape.log_rows() + shape.log_columns() >= wide_from::PASS_BITS;
-            let nibble = wide_if(nibble_wide, || {
-                forest::nibble_rows_for(shape.log_rows(), shape.log_columns(), hint.packed_cols())
+            let (packed, nibble) = wide_if(nibble_wide, || {
+                let packed = hint.packed_cols_with_workspace(workspace);
+                let nibble = forest::nibble_rows_for(shape.log_rows(), shape.log_columns(), packed);
+                (packed, nibble)
             });
             if nibble.is_some() {
                 trace("  nibble rows", started);
             }
-            nibble
+            (packed, nibble)
         };
         let shape = *self.params.shape();
         let binary = (shape.log_rows(), shape.log_columns());
@@ -213,8 +217,15 @@ impl BitZProver {
             .map_err(ProveError::Fold)?;
         trace("fold+images", started);
         let started = std::time::Instant::now();
-        let query = reduce::gkr_reduce_prove_with(transcript, &fold, &shape, hint, nibble)
-            .map_err(ProveError::Reduction)?;
+        let query = reduce::gkr_reduce_prove_with(
+            transcript,
+            &fold,
+            &shape,
+            packed,
+            nibble,
+            workspace.map(AsRef::as_ref),
+        )
+        .map_err(ProveError::Reduction)?;
         trace("gkr", started);
 
         // Step 6: inner-product sumcheck, ring switching, and the opening.

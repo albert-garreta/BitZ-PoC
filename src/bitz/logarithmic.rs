@@ -1077,7 +1077,9 @@ pub fn prove(
 
     // The folds, then a commitment to their bits.
     let started = std::time::Instant::now();
-    let nibble = forest::nibble_rows_for(t, s, hint.packed_cols());
+    let workspace = opener.base.pcs().workspace_for(&shape);
+    let packed = hint.packed_cols_with_workspace(workspace);
+    let nibble = forest::nibble_rows_for(t, s, packed);
     let folds = match &nibble {
         Some(nibble) => nibble.column_folds(t, &gamma, shape.columns()),
         None => fold::fold_columns(&shape, rows, &gamma),
@@ -1150,8 +1152,15 @@ pub fn prove(
         zeta: zeta.clone(),
         e0,
     };
-    let query_f = reduce::gkr_reduce_prove_with(transcript, &fold_f, &shape, hint, nibble)
-        .map_err(|e| LogError::Config(format!("first tree: {e:?}")))?;
+    let query_f = reduce::gkr_reduce_prove_with(
+        transcript,
+        &fold_f,
+        &shape,
+        packed,
+        nibble,
+        workspace.map(AsRef::as_ref),
+    )
+    .map_err(|e| LogError::Config(format!("first tree: {e:?}")))?;
     transcript.end_native().map_err(|_| LogError::Config("top schedule incomplete".into()))?;
     trace("log: gkr f", started);
     sizes.gkr_f = take(transcript).0;

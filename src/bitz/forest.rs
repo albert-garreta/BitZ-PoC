@@ -260,6 +260,15 @@ impl<'a> Forest<'a> {
     /// Their `gpgkr_prove` over this tree: from the claim at `zeta` on the
     /// roots down to the leaf point and the claimed leaf value.
     pub(crate) fn prove(&self, ps: &mut ProverState, zeta: &[Gf]) -> (Vec<Gf>, Gf) {
+        self.prove_with_workspace(ps, zeta, None)
+    }
+
+    pub(crate) fn prove_with_workspace(
+        &self,
+        ps: &mut ProverState,
+        zeta: &[Gf],
+        workspace: Option<&super::workspace::Workspace>,
+    ) -> (Vec<Gf>, Gf) {
         let t = self.t;
         let started = std::time::Instant::now();
         // The materialised path for tiny `t`: level 3 in full, the levels
@@ -285,7 +294,10 @@ impl<'a> Forest<'a> {
             let tables = self.fold_table(MATERIALISED_LEVEL, 0, &[]);
             super::trace("    L3 value tables", started);
             let started = std::time::Instant::now();
-            arena = Vec::with_capacity(1usize << (t - MATERIALISED_LEVEL - 1 + self.s));
+            if let Some(workspace) = workspace {
+                arena = workspace.take_arena();
+            }
+            arena.reserve_exact(1usize << (t - MATERIALISED_LEVEL - 1 + self.s));
             let fused = (t - MATERIALISED_LEVEL - 2).min(FUSED_UPPER_LEVELS);
             let build_wide = t + self.s >= wide_from::PASS_BITS;
             wide_if(build_wide, || {
@@ -336,6 +348,9 @@ impl<'a> Forest<'a> {
                 )
             });
             super::trace(&format!("  level {ell}"), started);
+        }
+        if let Some(workspace) = workspace {
+            workspace.return_arena(arena);
         }
         let mut point = Vec::from(point);
         point.reverse();

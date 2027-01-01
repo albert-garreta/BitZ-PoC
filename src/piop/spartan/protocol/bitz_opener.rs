@@ -1098,6 +1098,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dirty_workspace_preserves_opening_bytes() {
+        use crate::bitz::workspace::Workspace;
+
+        assert!(Workspace::for_log_bits(31).is_none());
+        assert!(Workspace::for_log_bits(33).is_none());
+        let workspace = Workspace::for_log_bits(32).unwrap();
+        // Exercise the same reuse path on a small grid so the test needs only a few MiB.
+        let shape = Shape::reference(22).unwrap();
+        let mut opener = BitZOpener::new(
+            shape.layout(),
+            BitZLigerito::parse("custom:3:4", 100).unwrap(),
+            100,
+        )
+        .unwrap();
+        let rows = |word| vec![vec![word; shape.rows() / 64]; shape.columns()];
+        let open = |opener: &BitZOpener, hint: &FlockCommitHint| {
+            let value = standalone_evaluation(opener, hint).unwrap();
+            let bytes = prove_standalone(opener, hint, value).unwrap().to_bytes();
+            let decoded = BitZOpeningProof::from_bytes(&bytes).unwrap();
+            verify_standalone(opener, &hint.commitment, value, &decoded).unwrap();
+            bytes
+        };
+
+        assert!(opener.pcs.workspace.is_none());
+        let expected = open(&opener, &opener.commit(rows(0)).unwrap());
+        opener.pcs.workspace = Some(workspace.clone());
+        let first = opener.commit(rows(u64::MAX)).unwrap();
+        open(&opener, &first);
+        let column = first.packed_cols()[0].as_ptr();
+        let groups = shape.columns().div_ceil(64);
+        assert!(workspace.take_columns(groups).is_empty());
+        drop(first);
+
+        let columns = workspace.take_columns(groups);
+        assert_eq!(columns.len(), groups);
+        assert!(columns.iter().all(Vec::is_empty));
+        workspace.return_columns(columns);
+        let mut arena = workspace.take_arena();
+        assert!(arena.is_empty());
+        assert_eq!(arena.capacity(), 1 << (shape.log_bits() - 4));
+        arena.resize(arena.capacity(), field::Gf128::ONE);
+        let storage = arena.as_ptr();
+        workspace.return_arena(arena);
+
+        let next = opener.commit(rows(0)).unwrap();
+        assert_eq!(open(&opener, &next), expected);
+        assert_eq!(next.packed_cols()[0].as_ptr(), column);
+        let returned = workspace.take_arena();
+        assert_eq!(returned.as_ptr(), storage);
+        drop(opener);
+        assert_eq!(std::sync::Arc::strong_count(&workspace), 1);
+    }
+
     /// The standalone claim (the CLI's raw claim through BitZ's scheme):
     /// Round 0 runs for a Johnson ladder and is absent for a unique-decoding
     /// one; the honest value verifies, and a different value, a changed
