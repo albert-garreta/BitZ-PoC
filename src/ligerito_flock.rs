@@ -1,6 +1,7 @@
 //! Shared Flock commitment, configuration, statement, and OOD support.
 //! Integer openings are implemented by `crate::bitz`.
 
+use crate::bitz::workspace::Workspace;
 use crate::ligerito::{LOG_PACKING, packed_vars, repack_leaf_bits, row_bit_vars};
 use crate::pcs::IntegerMatrixLayout;
 use crate::piop::spartan::grinding::{
@@ -21,6 +22,7 @@ use flock_core::pcs::ligerito::{
 };
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+use std::sync::{Arc, OnceLock, Weak};
 mod configuration;
 #[cfg(test)]
 mod coverage;
@@ -134,12 +136,27 @@ use crate::utils::blake3x4::{first_pow_nonce, pow_ok};
 // Commit
 // ---------------------------------------------------------------------
 
+// A hint owns its packed data until it is dropped. It must neither keep
+// the PCS alive nor prevent callers from moving out the public commitment.
+struct PackedColumns {
+    data: Vec<Vec<u64>>,
+    workspace: Weak<Workspace>,
+}
+
+impl Drop for PackedColumns {
+    fn drop(&mut self) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.return_columns(std::mem::take(&mut self.data));
+        }
+    }
+}
+
 /// Prover-side state of the flock-backed commitment.
 pub struct FlockCommitHint {
     /// Per-column bit rows (shared layout with the zinc backend).
     rows: std::sync::Arc<Vec<Vec<u64>>>,
     /// Materialize the alternate layout only for a consumer that needs it.
-    packed_cols: std::sync::OnceLock<Vec<Vec<u64>>>,
+    packed_cols: OnceLock<PackedColumns>,
     row_layout: IntegerMatrixLayout,
     /// The packed message in flock representation.
     p_msg: Vec<Gf128>,
@@ -170,16 +187,33 @@ impl FlockCommitHint {
     /// hint, which would block on the cell that worker is still filling.
     /// Callers that race each build it once; the cell keeps the first.
     pub fn packed_cols(&self) -> &[Vec<u64>] {
+        self.packed_cols_with_workspace(None)
+    }
+
+    pub(crate) fn packed_cols_with_workspace(
+        &self,
+        workspace: Option<&Arc<Workspace>>,
+    ) -> &[Vec<u64>] {
         if let Some(packed) = self.packed_cols.get() {
-            return packed;
+            return &packed.data;
         }
-        let packed = crate::ligerito::pack_columns_from_rows(&self.row_layout, &self.rows);
-        self.packed_cols.get_or_init(|| packed)
+        let data = match workspace {
+            Some(workspace) => {
+                let spare = workspace.take_columns(self.row_layout.cols().div_ceil(64));
+                crate::ligerito::pack_columns_with_spare(&self.row_layout, &self.rows, spare)
+            }
+            None => crate::ligerito::pack_columns_from_rows(&self.row_layout, &self.rows),
+        };
+        let packed = PackedColumns {
+            data,
+            workspace: workspace.map(Arc::downgrade).unwrap_or_default(),
+        };
+        &self.packed_cols.get_or_init(|| packed).data
     }
 
     /// That packing, when a consumer has built it already.
     pub(crate) fn packed_cols_if_built(&self) -> Option<&[Vec<u64>]> {
-        self.packed_cols.get().map(Vec::as_slice)
+        self.packed_cols.get().map(|packed| packed.data.as_slice())
     }
 
     /// The flock prover data (codeword + Merkle tree) behind the commitment.
@@ -341,7 +375,12 @@ fn commit_rs_flock_from_rows_in_pool(
     FlockCommitHint {
         rows,
         packed_cols: packed_cols
-            .map(std::sync::OnceLock::from)
+            .map(|data| {
+                OnceLock::from(PackedColumns {
+                    data,
+                    workspace: Weak::new(),
+                })
+            })
             .unwrap_or_default(),
         row_layout: *p,
         p_msg,

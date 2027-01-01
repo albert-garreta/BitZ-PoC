@@ -829,11 +829,21 @@ fn transpose_64x64_pair(lanes: &[&[u64]; 64], wi: usize, out: &mut [core::mem::M
 /// words and every other target take [`transpose_64x64`].
 #[allow(clippy::arithmetic_side_effects)]
 pub(crate) fn pack_columns_from_rows(p: &IntegerMatrixLayout, rows: &[Vec<u64>]) -> Vec<Vec<u64>> {
+    pack_columns_with_spare(p, rows, Vec::new())
+}
+
+#[allow(clippy::arithmetic_side_effects)]
+pub(crate) fn pack_columns_with_spare(
+    p: &IntegerMatrixLayout,
+    rows: &[Vec<u64>],
+    mut columns: Vec<Vec<u64>>,
+) -> Vec<Vec<u64>> {
     let row_len = p.rows();
     let words = row_len.div_ceil(64);
-    let num_groups = p.cols().div_ceil(64);
-    cfg_into_iter!(0..num_groups)
-        .map(|g| {
+    columns.resize_with(p.cols().div_ceil(64), Vec::new);
+    cfg_into_iter!(&mut columns)
+        .enumerate()
+        .for_each(|(g, out)| {
             // Lanes past the last column read a zero row.
             let zeros = if (g + 1) << 6 > p.cols() {
                 vec![0u64; words]
@@ -848,7 +858,8 @@ pub(crate) fn pack_columns_from_rows(p: &IntegerMatrixLayout, rows: &[Vec<u64>])
                     &zeros[..]
                 }
             });
-            let mut out: Vec<u64> = Vec::with_capacity(row_len);
+            out.clear();
+            out.reserve_exact(row_len);
             let dst = &mut out.spare_capacity_mut()[..row_len];
             let mut wi = 0usize;
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -872,9 +883,8 @@ pub(crate) fn pack_columns_from_rows(p: &IntegerMatrixLayout, rows: &[Vec<u64>])
             // `row_len` (the last one clipped to it), and the two loops
             // above wrote each of them.
             unsafe { out.set_len(row_len) };
-            out
-        })
-        .collect()
+        });
+    columns
 }
 
 /// Inverse of [`pack_columns_from_rows`]: rebuild the per-column bit rows

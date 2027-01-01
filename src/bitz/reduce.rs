@@ -9,7 +9,7 @@ use super::gkr::{eq_table, gpgkr_verify};
 use super::params::{ClaimError, LinearClaimGf, Shape};
 use super::pcs::OpeningQuery;
 use super::transcript::{ProverState, VerifierState};
-use crate::ligerito_flock::FlockCommitHint;
+use super::workspace::Workspace;
 use field::Gf128 as Gf;
 
 /// A reduction the verifier rejects.
@@ -104,34 +104,29 @@ pub(crate) fn gkr_exit_verify(
     Ok(exit_from_terminal(fold, point, claim))
 }
 
-pub(crate) fn gkr_reduce_prove(
-    transcript: &mut ProverState,
-    fold: &Fold,
-    shape: &Shape,
-    hint: &FlockCommitHint,
-) -> Result<OpeningQuery, ClaimError> {
-    gkr_reduce_prove_packed(transcript, fold, shape, hint.packed_cols())
-}
-
-/// [`gkr_reduce_prove`] with the committed grid's nibble rows already built
-/// ([`super::forest::nibble_rows_for`]).
+/// Reduce the committed grid, reusing the fold's nibble rows when present.
 pub(crate) fn gkr_reduce_prove_with(
     transcript: &mut ProverState,
     fold: &Fold,
     shape: &Shape,
-    hint: &FlockCommitHint,
+    packed_cols: &[Vec<u64>],
     nibble: Option<NibbleRows>,
+    workspace: Option<&Workspace>,
 ) -> Result<OpeningQuery, ClaimError> {
-    let Some(nibble) = nibble else {
-        return gkr_reduce_prove(transcript, fold, shape, hint);
-    };
-    let forest = Forest::new(shape.log_rows(), shape.log_columns(), hint.packed_cols(), &fold.row_images)
-        .with_nibble_rows(nibble);
-    let (point, claim) = forest.prove(transcript, &fold.zeta);
+    let mut forest = Forest::new(
+        shape.log_rows(),
+        shape.log_columns(),
+        packed_cols,
+        &fold.row_images,
+    );
+    if let Some(nibble) = nibble {
+        forest = forest.with_nibble_rows(nibble);
+    }
+    let (point, claim) = forest.prove_with_workspace(transcript, &fold.zeta, workspace);
     query_from_terminal(fold, shape, point, claim)
 }
 
-/// [`gkr_reduce_prove`] over any grid's 64-lane packed columns
+/// [`gkr_reduce_prove_with`] over any grid's 64-lane packed columns
 /// (`packed_cols[g][b]` = bit `b` of columns `64g..64g+63`): the committed
 /// rows' packing, or a derived grid's for a virtual opening.
 pub(crate) fn gkr_reduce_prove_packed(
@@ -140,14 +135,7 @@ pub(crate) fn gkr_reduce_prove_packed(
     shape: &Shape,
     packed_cols: &[Vec<u64>],
 ) -> Result<OpeningQuery, ClaimError> {
-    let forest = Forest::new(
-        shape.log_rows(),
-        shape.log_columns(),
-        packed_cols,
-        &fold.row_images,
-    );
-    let (point, claim) = forest.prove(transcript, &fold.zeta);
-    query_from_terminal(fold, shape, point, claim)
+    gkr_reduce_prove_with(transcript, fold, shape, packed_cols, None, None)
 }
 
 pub(crate) fn gkr_reduce_verify(
