@@ -767,6 +767,47 @@ pub(crate) mod neon {
         clmul_256, fold_x64, ld, mul_fixed_wide, pmull_hi, pmull_lo, prep_fixed, reduce_256,
     };
 
+    pub(crate) fn difference(
+        t: [&[Gf; 256]; 4],
+        p: &[[u8; 64]; 4],
+        weights: &[ColWeight],
+        sums: &mut Sums,
+    ) {
+        assert_eq!(weights.len(), 64);
+        // SAFETY: full column groups, byte indices into 256-element tables.
+        unsafe {
+            let g = vdupq_n_u64(0x87);
+            let z = vdupq_n_u64(0);
+            let mut acc = acc3_zero();
+            for m in 0..64 {
+                let lookup = |b: usize| ld(&t[b][p[b][m] as usize]);
+                let w = weights[m].load();
+                let l = mul_fixed(veorq_u64(lookup(0), lookup(1)), w.0, w.1, g, z);
+                let r = veorq_u64(lookup(2), lookup(3));
+                acc3_mul(&mut acc, l, r, swap(r));
+            }
+            let lo = veorq_u64(acc.0, vextq_u64::<1>(z, acc.1));
+            let hi = veorq_u64(acc.2, vextq_u64::<1>(acc.1, z));
+            acc_add(&mut sums.inf, (lo, hi));
+        }
+    }
+
+    pub(crate) fn dense_difference(e0: &[Gf], e1: &[Gf], o0: &[Gf], o1: &[Gf], w: &[Gf]) -> Gf {
+        assert!([e0, e1, o0, o1].iter().all(|a| a.len() == w.len()));
+        // SAFETY: all five slices span the same row or row tile.
+        unsafe {
+            let g = vdupq_n_u64(0x87);
+            let z = vdupq_n_u64(0);
+            let mut acc = acc3_zero();
+            for c in 0..w.len() {
+                let dl = veorq_u64(ld(&e0[c]), ld(&e1[c]));
+                let dr = veorq_u64(ld(&o0[c]), ld(&o1[c]));
+                acc3_mul(&mut acc, mul_red(dl, ld(&w[c]), g, z), dr, swap(dr));
+            }
+            to_elt3(acc)
+        }
+    }
+
     /// An unreduced 256-bit accumulator.
     pub(super) type Acc = (uint64x2_t, uint64x2_t);
 
